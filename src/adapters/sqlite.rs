@@ -165,15 +165,26 @@ impl StorePort for SqliteStore {
         playbook: &str,
         key: &ResourceKey,
     ) -> Result<Vec<Run>, StoreError> {
+        self.list_runs(Some(playbook), Some(key))
+    }
+
+    fn list_runs(
+        &self,
+        playbook: Option<&str>,
+        key: Option<&ResourceKey>,
+    ) -> Result<Vec<Run>, StoreError> {
+        let key_str = key.map(ToString::to_string);
         let mut statement = self
             .connection
             .prepare(&format!(
-                "SELECT {RUN_COLUMNS} FROM runs WHERE playbook = ?1 AND resource_key = ?2 \
+                "SELECT {RUN_COLUMNS} FROM runs \
+                 WHERE (?1 IS NULL OR playbook = ?1) \
+                   AND (?2 IS NULL OR resource_key = ?2) \
                  ORDER BY started_at, id"
             ))
             .map_err(store_error)?;
         let rows = statement
-            .query_map(params![playbook, key.to_string()], load_run_row)
+            .query_map(params![playbook, key_str.as_deref()], load_run_row)
             .map_err(store_error)?;
 
         let mut runs = Vec::new();

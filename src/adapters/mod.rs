@@ -2,7 +2,11 @@
 //!
 //! This is the only layer allowed to talk to the outside world.
 
+pub mod api;
 pub mod cli;
+pub mod daemon;
+pub mod http;
+pub mod http_client;
 pub mod lockfile;
 pub mod shell;
 pub mod sqlite;

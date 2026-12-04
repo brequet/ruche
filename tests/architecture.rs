@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 const INNER_LAYERS: [&str; 2] = ["domain", "app"];
 
 /// Crates owned by the adapter layer.
-const FORBIDDEN_CRATES: [&str; 4] = ["axum", "sqlx", "rusqlite", "reqwest"];
+const FORBIDDEN_CRATES: [&str; 5] = ["axum", "sqlx", "rusqlite", "reqwest", "tokio"];
 
 #[test]
 fn inner_layers_do_not_reach_outward() {

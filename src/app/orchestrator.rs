@@ -484,10 +484,21 @@ mod tests {
             playbook: &str,
             key: &ResourceKey,
         ) -> Result<Vec<Run>, StoreError> {
+            self.list_runs(Some(playbook), Some(key))
+        }
+
+        fn list_runs(
+            &self,
+            playbook: Option<&str>,
+            key: Option<&ResourceKey>,
+        ) -> Result<Vec<Run>, StoreError> {
             Ok(self
                 .runs
                 .iter()
-                .filter(|run| run.playbook() == playbook && run.resource_key() == key)
+                .filter(|run| {
+                    playbook.is_none_or(|name| run.playbook() == name)
+                        && key.is_none_or(|resource| run.resource_key() == resource)
+                })
                 .cloned()
                 .collect())
         }

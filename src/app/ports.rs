@@ -68,6 +68,13 @@ pub trait StorePort {
         key: &ResourceKey,
     ) -> Result<Vec<Run>, StoreError>;
 
+    /// Runs matching the optional Playbook and resource filters, in start order.
+    fn list_runs(
+        &self,
+        playbook: Option<&str>,
+        key: Option<&ResourceKey>,
+    ) -> Result<Vec<Run>, StoreError>;
+
     /// One Run by identity, when it exists.
     fn get_run(&self, id: &RunId) -> Result<Option<Run>, StoreError>;
 
