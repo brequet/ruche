@@ -8,7 +8,9 @@ Rust 2024, one Cargo package, three layers.
 - `nix develop` — dev shell: Rust 1.95, clippy, rustfmt, just, C compiler.
 - `just verify` — the gate: fmt check, clippy, tests, doctests.
 - `cargo test --test architecture` — layering guard only.
-- `cargo run` — the binary (currently prints its version).
+- `cargo run -- schema [--target playbook|config]` — print a JSON Schema.
+- `cargo run -- validate <paths...>` — check Playbooks and `config.yaml`
+  offline; exits non-zero on failure.
 
 The toolchain is pinned in `rust-toolchain.toml`; the flake reads it.
 With direnv + nix-direnv (already enabled), `.envrc` loads the shell on `cd`;
