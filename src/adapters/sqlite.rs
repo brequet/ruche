@@ -19,6 +19,10 @@ use crate::domain::{
 /// Name of the database file inside `.ruche/`.
 pub const DATABASE_FILE: &str = "ruche.sqlite3";
 
+/// How long SQLite waits for a competing writer before giving up, in
+/// milliseconds.
+pub const BUSY_TIMEOUT_MS: i64 = 5_000;
+
 /// Numbered migrations, applied in order by `PRAGMA user_version`.
 const MIGRATIONS: &[&str] = &[MIGRATION_001_INIT];
 
@@ -106,6 +110,7 @@ impl SqliteStore {
 }
 
 fn initialize(connection: &Connection) -> Result<(), SqliteStoreError> {
+    configure(connection)?;
     let applied: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     for (index, migration) in MIGRATIONS.iter().enumerate() {
         let version = index as i64 + 1;
@@ -115,6 +120,20 @@ fn initialize(connection: &Connection) -> Result<(), SqliteStoreError> {
         connection.execute_batch(migration)?;
         connection.pragma_update(None, "user_version", version)?;
     }
+    Ok(())
+}
+
+/// Apply the pragmas every connection needs before any migration runs.
+fn configure(connection: &Connection) -> Result<(), SqliteStoreError> {
+    // WAL lets a reader proceed while the Daemon writes, and a crash cannot
+    // leave the database needing a rollback journal replay. An in-memory
+    // database reports `memory` instead, which is not an error.
+    connection.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))?;
+    // SQLite leaves referential integrity off by default, per connection.
+    connection.pragma_update(None, "foreign_keys", true)?;
+    // The Daemon is the only writer, but a CLI client or a crash recovery pass
+    // may briefly overlap: wait for the file instead of failing on the spot.
+    connection.pragma_update(None, "busy_timeout", BUSY_TIMEOUT_MS)?;
     Ok(())
 }
 
@@ -907,6 +926,31 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn opening_a_database_applies_the_pragmas() {
+        let temp = TempDir::new();
+        let ruche_dir = temp.path.join(".ruche");
+
+        let store = SqliteStore::open(&ruche_dir).unwrap();
+
+        let journal_mode: String = store
+            .connection
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        let foreign_keys: bool = store
+            .connection
+            .pragma_query_value(None, "foreign_keys", |row| row.get(0))
+            .unwrap();
+        let busy_timeout: i64 = store
+            .connection
+            .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+            .unwrap();
+
+        assert_eq!(journal_mode, "wal");
+        assert!(foreign_keys);
+        assert_eq!(busy_timeout, BUSY_TIMEOUT_MS);
     }
 
     #[test]
