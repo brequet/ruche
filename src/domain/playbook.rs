@@ -3,12 +3,15 @@
 //! Parsing is the only constructor. The invariants a Playbook must satisfy are
 //! checked here, so an invalid Playbook cannot exist in memory.
 
+use std::str::FromStr;
+
 use schemars::JsonSchema;
 use schemars::schema::RootSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::duration::DurationSpec;
+use super::env::{self, EnvError};
 use super::template::{self, TemplateError};
 
 /// Default attempts on one StateFingerprint when the frontmatter omits it.
@@ -45,6 +48,10 @@ pub enum GitlabMrState {
 }
 
 /// Typed predicates on a GitLab merge request.
+///
+/// Conditions are OR predicates: a merge request matches when at least one of
+/// the declared conditions holds, and every matching condition is collected in
+/// the Candidate's `reasons`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum GitlabMrCondition {
@@ -76,7 +83,8 @@ pub enum TriggerSpec {
         /// Only act on merge requests authored by the configured persona.
         #[serde(default)]
         match_persona: Option<bool>,
-        /// Typed predicates that must all hold.
+        /// Typed predicates, OR-ed together: the merge request matches when at
+        /// least one holds, and every matching predicate is collected.
         #[serde(default)]
         conditions: Vec<GitlabMrCondition>,
         /// How far back to look for merge requests. Mandatory once `state` is
@@ -233,6 +241,40 @@ impl Playbook {
         &self.body
     }
 
+    /// Resolve every environment reference using `lookup`.
+    ///
+    /// The result is validated again, so a resolution that empties a required
+    /// field or introduces a `{{...}}` template is rejected.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlaybookParseError`] when a reference is missing or when a
+    /// resolved field is no longer valid.
+    pub fn resolve_env<F>(&self, lookup: F) -> Result<Self, PlaybookParseError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let mut resolved = self.clone();
+        for trigger in &mut resolved.triggers {
+            match trigger {
+                TriggerSpec::Jira { jql } => {
+                    *jql = env::resolve(jql, &lookup)?;
+                    ensure_resolved("on.jira.jql", jql)?;
+                }
+                TriggerSpec::GitlabMr { group, .. } => {
+                    *group = env::resolve(group, &lookup)?;
+                    ensure_resolved("on.gitlab.mr.group", group)?;
+                }
+                TriggerSpec::Cron { .. } => {}
+            }
+        }
+        if let Some(template) = &mut resolved.workspace_template {
+            *template = env::resolve(template, &lookup)?;
+            ensure_resolved("workspace_template", template)?;
+        }
+        Ok(resolved)
+    }
+
     fn from_frontmatter(raw: Frontmatter, body: &str) -> Result<Self, PlaybookParseError> {
         if !is_slug(&raw.name) {
             return Err(PlaybookParseError::InvalidName);
@@ -247,6 +289,11 @@ impl Playbook {
             trigger.validate()?;
         }
         raw.hooks.validate()?;
+        if let Some(template) = &raw.workspace_template {
+            ensure_non_empty("workspace_template", template)?;
+            ensure_no_template("workspace_template", template)?;
+            env::validate(template)?;
+        }
 
         match raw.runner {
             RunnerKind::Shell => {
@@ -275,7 +322,12 @@ impl Playbook {
 impl TriggerSpec {
     fn validate(&self) -> Result<(), PlaybookParseError> {
         match self {
-            Self::Jira { jql } => ensure_non_empty("on.jira.jql", jql),
+            Self::Jira { jql } => {
+                ensure_non_empty("on.jira.jql", jql)?;
+                ensure_no_template("on.jira.jql", jql)?;
+                env::validate(jql)?;
+                Ok(())
+            }
             Self::GitlabMr {
                 group,
                 state,
@@ -283,14 +335,36 @@ impl TriggerSpec {
                 ..
             } => {
                 ensure_non_empty("on.gitlab.mr.group", group)?;
+                ensure_no_template("on.gitlab.mr.group", group)?;
+                env::validate(group)?;
                 if *state == GitlabMrState::Merged && lookback_window.is_none() {
                     return Err(PlaybookParseError::MissingLookbackWindow);
                 }
                 Ok(())
             }
-            Self::Cron { schedule } => ensure_non_empty("on.cron.schedule", schedule),
+            Self::Cron { schedule } => {
+                ensure_non_empty("on.cron.schedule", schedule)?;
+                validate_cron(schedule)
+            }
         }
     }
+}
+
+/// Parse a cron expression, accepting both standard 5-field POSIX cron and the
+/// 6/7-field form with leading seconds that the `cron` crate expects.
+fn validate_cron(schedule: &str) -> Result<(), PlaybookParseError> {
+    let normalized = if schedule.split_whitespace().count() == 5 {
+        format!("0 {schedule}")
+    } else {
+        schedule.to_owned()
+    };
+    if let Err(error) = cron::Schedule::from_str(&normalized) {
+        return Err(PlaybookParseError::InvalidCron {
+            schedule: schedule.to_owned(),
+            reason: error.to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// The frontmatter as it appears on disk. Deserialized before validation.
@@ -324,6 +398,20 @@ fn ensure_non_empty(field: &'static str, value: &str) -> Result<(), PlaybookPars
         return Err(PlaybookParseError::EmptyField { field });
     }
     Ok(())
+}
+
+fn ensure_no_template(field: &'static str, value: &str) -> Result<(), PlaybookParseError> {
+    if template::opens_template(value) {
+        return Err(PlaybookParseError::TemplateForbidden { field });
+    }
+    Ok(())
+}
+
+/// Re-check a field after `$ENV_VAR` resolution: it must stay non-empty and
+/// must not have pulled a template expression in from the environment.
+fn ensure_resolved(field: &'static str, value: &str) -> Result<(), PlaybookParseError> {
+    ensure_non_empty(field, value)?;
+    ensure_no_template(field, value)
 }
 
 /// A Playbook name is a slug: ASCII letters and digits, plus `-`, `_` and `.`.
@@ -388,6 +476,17 @@ pub enum PlaybookParseError {
         /// The offending field path.
         field: &'static str,
     },
+    /// A cron expression could not be parsed.
+    #[error("`{schedule}` is not a valid cron schedule: {reason}")]
+    InvalidCron {
+        /// The rejected expression.
+        schedule: String,
+        /// Why the parser refused it.
+        reason: String,
+    },
+    /// An environment reference was malformed or could not be resolved.
+    #[error(transparent)]
+    Env(#[from] EnvError),
     /// A hook or shell body contained a template expression.
     #[error(
         "`{field}` must use environment variables (`$EVENT_*`, `$RUCHE_*`), never `{{{{...}}}}` templates"
@@ -424,7 +523,7 @@ hooks:
   before: ./scripts/prepare.sh
   after_success: ./scripts/open-pr.sh
   after_failure: ./scripts/report.sh
-workspace_template: "{{persona}}"
+workspace_template: "$RUCHE_WORKSPACE/implement"
 ---
 # Implement {{event.key}}
 
@@ -493,6 +592,10 @@ echo "deploying $EVENT_KEY from $EVENT_SOURCE_BRANCH"
         assert_eq!(
             playbook.hooks().after_failure(),
             Some("./scripts/report.sh")
+        );
+        assert_eq!(
+            playbook.workspace_template(),
+            Some("$RUCHE_WORKSPACE/implement")
         );
         assert!(playbook.body().contains("{{context.hydrated}}"));
     }
@@ -608,6 +711,82 @@ echo deploy
             Playbook::parse(markdown).unwrap_err(),
             PlaybookParseError::TemplateForbidden {
                 field: "hooks.after_success"
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_templates_in_workspace_template() {
+        let markdown = r#"---
+name: deploy
+runner: shell
+on:
+  - source: cron
+    schedule: "0 * * * *"
+workspace_template: "{{persona}}"
+---
+echo deploy
+"#;
+        assert_eq!(
+            Playbook::parse(markdown).unwrap_err(),
+            PlaybookParseError::TemplateForbidden {
+                field: "workspace_template"
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_an_empty_workspace_template() {
+        let markdown = r#"---
+name: deploy
+runner: shell
+on:
+  - source: cron
+    schedule: "0 * * * *"
+workspace_template: "  "
+---
+echo deploy
+"#;
+        assert_eq!(
+            Playbook::parse(markdown).unwrap_err(),
+            PlaybookParseError::EmptyField {
+                field: "workspace_template"
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_templates_in_trigger_fields() {
+        let jira = r#"---
+name: implement
+runner: shell
+on:
+  - source: jira
+    jql: "project = {{persona}}"
+---
+echo x
+"#;
+        assert_eq!(
+            Playbook::parse(jira).unwrap_err(),
+            PlaybookParseError::TemplateForbidden {
+                field: "on.jira.jql"
+            }
+        );
+
+        let gitlab = r#"---
+name: maintain
+runner: shell
+on:
+  - source: gitlab.mr
+    group: "{{persona}}"
+    state: opened
+---
+echo x
+"#;
+        assert_eq!(
+            Playbook::parse(gitlab).unwrap_err(),
+            PlaybookParseError::TemplateForbidden {
+                field: "on.gitlab.mr.group"
             }
         );
     }
@@ -729,6 +908,158 @@ echo x
     }
 
     #[test]
+    fn rejects_bad_environment_syntax_in_trigger_fields() {
+        let jira = r#"---
+name: implement
+runner: shell
+on:
+  - source: jira
+    jql: "${UNCLOSED"
+---
+echo x
+"#;
+        assert_eq!(
+            Playbook::parse(jira).unwrap_err(),
+            PlaybookParseError::Env(EnvError::Unclosed)
+        );
+
+        let gitlab = r#"---
+name: maintain
+runner: shell
+on:
+  - source: gitlab.mr
+    group: "${1BAD}"
+    state: opened
+---
+echo x
+"#;
+        assert_eq!(
+            Playbook::parse(gitlab).unwrap_err(),
+            PlaybookParseError::Env(EnvError::InvalidName {
+                name: "1BAD".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_bad_environment_syntax_in_workspace_template() {
+        let markdown = r#"---
+name: deploy
+runner: shell
+on:
+  - source: cron
+    schedule: "0 * * * *"
+workspace_template: "${UNCLOSED"
+---
+echo deploy
+"#;
+        assert_eq!(
+            Playbook::parse(markdown).unwrap_err(),
+            PlaybookParseError::Env(EnvError::Unclosed)
+        );
+    }
+
+    #[test]
+    fn resolves_environment_references() {
+        let markdown = r#"---
+name: implement
+runner: shell
+on:
+  - source: jira
+    jql: "$JQL"
+  - source: gitlab.mr
+    group: "${GROUP:-my-org/backend}"
+    state: opened
+workspace_template: "$RUCHE_WORKSPACE/implement"
+---
+echo deploy
+"#;
+        let playbook = Playbook::parse(markdown).unwrap();
+        let resolved = playbook
+            .resolve_env(|name| match name {
+                "JQL" => Some("project = SAM".to_owned()),
+                "RUCHE_WORKSPACE" => Some("/srv/runs".to_owned()),
+                _ => None,
+            })
+            .unwrap();
+
+        match &resolved.triggers()[0] {
+            TriggerSpec::Jira { jql } => assert_eq!(jql, "project = SAM"),
+            other => panic!("unexpected trigger: {other:?}"),
+        }
+        match &resolved.triggers()[1] {
+            TriggerSpec::GitlabMr { group, .. } => assert_eq!(group, "my-org/backend"),
+            other => panic!("unexpected trigger: {other:?}"),
+        }
+        assert_eq!(resolved.workspace_template(), Some("/srv/runs/implement"));
+        assert_eq!(
+            playbook.workspace_template(),
+            Some("$RUCHE_WORKSPACE/implement")
+        );
+    }
+
+    #[test]
+    fn reports_a_missing_environment_variable() {
+        let markdown = r#"---
+name: implement
+runner: shell
+on:
+  - source: jira
+    jql: "$JQL"
+---
+echo x
+"#;
+        let playbook = Playbook::parse(markdown).unwrap();
+        assert_eq!(
+            playbook.resolve_env(|_| None).unwrap_err(),
+            PlaybookParseError::Env(EnvError::MissingVariable {
+                name: "JQL".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_a_resolved_field_that_is_empty_or_a_template() {
+        let markdown = r#"---
+name: implement
+runner: shell
+on:
+  - source: jira
+    jql: "$JQL"
+workspace_template: "$RUCHE_WORKSPACE"
+---
+echo x
+"#;
+        let playbook = Playbook::parse(markdown).unwrap();
+
+        assert_eq!(
+            playbook
+                .resolve_env(|name| match name {
+                    "JQL" => Some("  ".to_owned()),
+                    "RUCHE_WORKSPACE" => Some("/srv/runs".to_owned()),
+                    _ => None,
+                })
+                .unwrap_err(),
+            PlaybookParseError::EmptyField {
+                field: "on.jira.jql"
+            }
+        );
+
+        assert_eq!(
+            playbook
+                .resolve_env(|name| match name {
+                    "JQL" => Some("project = SAM".to_owned()),
+                    "RUCHE_WORKSPACE" => Some("{{persona}}".to_owned()),
+                    _ => None,
+                })
+                .unwrap_err(),
+            PlaybookParseError::TemplateForbidden {
+                field: "workspace_template"
+            }
+        );
+    }
+
+    #[test]
     fn rejects_missing_and_unterminated_frontmatter() {
         assert_eq!(
             Playbook::parse("# no frontmatter").unwrap_err(),
@@ -794,6 +1125,44 @@ echo x
             Playbook::parse(markdown),
             Err(PlaybookParseError::Yaml(_))
         ));
+    }
+
+    #[test]
+    fn accepts_five_and_six_field_cron_schedules() {
+        for schedule in ["0 * * * *", "*/5 * * * *", "0 0 * * * *"] {
+            let markdown = format!(
+                r#"---
+name: scheduled
+runner: shell
+on:
+  - source: cron
+    schedule: "{schedule}"
+---
+echo tick
+"#
+            );
+            let playbook = parse(&markdown);
+            assert_eq!(playbook.triggers()[0].source(), "cron");
+        }
+    }
+
+    #[test]
+    fn rejects_an_invalid_cron_schedule() {
+        let markdown = r#"---
+name: scheduled
+runner: shell
+on:
+  - source: cron
+    schedule: "not a cron"
+---
+echo tick
+"#;
+        match Playbook::parse(markdown).unwrap_err() {
+            PlaybookParseError::InvalidCron { schedule, .. } => {
+                assert_eq!(schedule, "not a cron");
+            }
+            other => panic!("unexpected error: {other}"),
+        }
     }
 
     #[test]
