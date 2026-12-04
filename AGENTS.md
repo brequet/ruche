@@ -11,7 +11,8 @@ Rust 2024, one Cargo package, three layers.
 - `cargo run` — the binary (currently prints its version).
 
 The toolchain is pinned in `rust-toolchain.toml`; the flake reads it.
-With direnv + nix-direnv, `.envrc` loads the shell on `cd`.
+With direnv + nix-direnv (already enabled), `.envrc` loads the shell on `cd`;
+run `direnv allow` once per clone.
 Enable the hooks once per clone: `git config core.hooksPath .githooks`.
 The pre-commit hook checks formatting only; `just verify` remains the full gate.
 
