@@ -4,4 +4,5 @@
 
 pub mod cli;
 pub mod lockfile;
+pub mod shell;
 pub mod sqlite;

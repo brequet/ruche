@@ -1,0 +1,281 @@
+//! End-to-end vertical slice for `runner: shell`.
+//!
+//! Drives the real Playbook parser, the real SQLite store, the `.ruche/` lock,
+//! the real shell adapter and the orchestrator together, exactly as the Daemon
+//! will: no fakes.
+
+// Test helpers build fixtures; the workspace policy already allows `unwrap`
+// inside tests, and clippy only recognizes `#[test]` bodies, not helpers.
+#![allow(clippy::unwrap_used)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use ruche::adapters::lockfile::RucheLock;
+use ruche::adapters::shell::ShellRunner;
+use ruche::adapters::sqlite::SqliteStore;
+use ruche::app::{
+    CycleOutcome, CycleRequest, StorePort, evaluate_and_run_shell_playbook, recover_on_startup,
+};
+use ruche::domain::{
+    Candidate, DurationSpec, Playbook, ResourceKey, RunId, RunState, SkipReason, StateFingerprint,
+    TriggerDecision, TriggerPolicy,
+};
+
+const PLAYBOOK: &str = r#"---
+name: deploy-ticket
+runner: shell
+on:
+  - source: jira
+    jql: "project = SAM AND status = Done"
+max_attempts: 2
+hooks:
+  before: printf '%s|%s|%s|%s\n' "$EVENT_KEY" "$EVENT_TITLE" "$RUCHE_RUN_ID" "$RUCHE_RESOURCE_KEY" > before.txt; echo before >> order.txt
+  after_success: printf '%s|%s\n' "$EVENT_KEY" "$RUCHE_ATTEMPT" > after.txt; echo after_success >> order.txt
+---
+echo body >> order.txt
+echo "deployed $EVENT_KEY"
+"#;
+
+const SLOW_PLAYBOOK: &str = r#"---
+name: slow-ticket
+runner: shell
+on:
+  - source: jira
+    jql: "project = SAM"
+hooks:
+  after_failure: echo failed >> after_failure.txt
+---
+sleep 5
+"#;
+
+struct TempDir {
+    path: PathBuf,
+}
+
+static NEXT: AtomicU32 = AtomicU32::new(0);
+
+impl TempDir {
+    fn new() -> Self {
+        let unique = format!(
+            "ruche-e2e-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let path = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn jira_candidate(fingerprint: &str) -> Candidate {
+    let mut payload = BTreeMap::new();
+    payload.insert("key".to_owned(), "SAM-123".to_owned());
+    payload.insert("title".to_owned(), "Fix login [SAM-123]".to_owned());
+    Candidate::new(
+        ResourceKey::jira("SAM-123").unwrap(),
+        StateFingerprint::new(fingerprint).unwrap(),
+        vec!["status_changed".to_owned()],
+        payload,
+        String::new(),
+    )
+}
+
+fn request<'a>(
+    playbook: &'a Playbook,
+    candidate: &'a Candidate,
+    now: u64,
+    run_id: &str,
+) -> CycleRequest<'a> {
+    CycleRequest {
+        playbook,
+        candidate,
+        policy: TriggerPolicy::new(playbook.max_attempts(), 10, 0).unwrap(),
+        default_interpreter: "sh",
+        default_timeout: DurationSpec::from_secs(30),
+        now,
+        run_id: RunId::new(run_id).unwrap(),
+    }
+}
+
+#[test]
+fn a_shell_playbook_succeeds_once_and_skips_until_the_fingerprint_changes() {
+    let temp = TempDir::new();
+    let ruche_dir = temp.path.join(".ruche");
+    let lock = RucheLock::acquire(&ruche_dir).unwrap();
+    let mut store = SqliteStore::open(&ruche_dir).unwrap();
+    let mut shell = ShellRunner::under(&ruche_dir);
+    let playbook = Playbook::parse(PLAYBOOK).unwrap();
+    let candidate = jira_candidate("fp-1");
+
+    assert_eq!(recover_on_startup(&mut store, 50).unwrap(), 0);
+
+    // --- first cycle: fire and succeed ---------------------------------
+    let outcome = evaluate_and_run_shell_playbook(
+        &mut store,
+        &mut shell,
+        &request(&playbook, &candidate, 1_000, "run-1"),
+    )
+    .unwrap();
+    let CycleOutcome::Finished(run) = outcome else {
+        panic!("expected the first cycle to run, got {outcome:?}");
+    };
+    assert_eq!(run.id().as_str(), "run-1");
+    assert_eq!(
+        run.state(),
+        &RunState::Succeeded {
+            ended_at: 1_000,
+            summary: Some("deployed SAM-123".to_owned()),
+        }
+    );
+
+    let workspace = ruche_dir.join("runs").join("run-1");
+    assert!(workspace.is_dir(), "the run workspace must exist");
+    assert_eq!(
+        fs::read_to_string(workspace.join("order.txt")).unwrap(),
+        "before\nbody\nafter_success\n"
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.join("before.txt")).unwrap(),
+        "SAM-123|Fix login [SAM-123]|run-1|jira:SAM-123\n"
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.join("after.txt")).unwrap(),
+        "SAM-123|1\n"
+    );
+
+    let stored = store
+        .get_run(&RunId::new("run-1").unwrap())
+        .unwrap()
+        .expect("the run must be persisted");
+    assert_eq!(stored.state(), run.state());
+    assert_eq!(stored.playbook(), "deploy-ticket");
+    assert_eq!(stored.runner_kind(), "shell");
+    assert_eq!(
+        store
+            .list_runs_for_resource("deploy-ticket", &candidate.resource_key)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let audits = store.list_audits(Some("deploy-ticket")).unwrap();
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0].decision, TriggerDecision::Fire { attempt: 1 });
+    assert_eq!(audits[0].run_id.as_ref().map(RunId::as_str), Some("run-1"));
+
+    // --- second cycle, same fingerprint: skip without executing --------
+    let outcome = evaluate_and_run_shell_playbook(
+        &mut store,
+        &mut shell,
+        &request(&playbook, &candidate, 2_000, "run-2"),
+    )
+    .unwrap();
+    assert_eq!(outcome, CycleOutcome::Skipped(SkipReason::AlreadySucceeded));
+    assert_eq!(
+        fs::read_to_string(workspace.join("order.txt")).unwrap(),
+        "before\nbody\nafter_success\n",
+        "the shell script must not run again"
+    );
+    assert!(!ruche_dir.join("runs").join("run-2").exists());
+    assert_eq!(
+        store
+            .list_runs_for_resource("deploy-ticket", &candidate.resource_key)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let audits = store.list_audits(Some("deploy-ticket")).unwrap();
+    assert_eq!(audits.len(), 2);
+    assert_eq!(
+        audits[1].decision,
+        TriggerDecision::Skip(SkipReason::AlreadySucceeded)
+    );
+    assert_eq!(audits[1].run_id, None);
+    assert_eq!(audits[1].evaluated_at, 2_000);
+
+    // --- third cycle, new fingerprint: fire a fresh attempt 1 ----------
+    let updated = jira_candidate("fp-2");
+    let outcome = evaluate_and_run_shell_playbook(
+        &mut store,
+        &mut shell,
+        &request(&playbook, &updated, 3_000, "run-3"),
+    )
+    .unwrap();
+    let CycleOutcome::Finished(run) = outcome else {
+        panic!("expected the new fingerprint to run, got {outcome:?}");
+    };
+    assert_eq!(run.id().as_str(), "run-3");
+    assert!(matches!(run.state(), RunState::Succeeded { .. }));
+    assert_eq!(
+        fs::read_to_string(ruche_dir.join("runs/run-3/order.txt")).unwrap(),
+        "before\nbody\nafter_success\n"
+    );
+
+    let audits = store.list_audits(Some("deploy-ticket")).unwrap();
+    assert_eq!(audits.len(), 3);
+    assert_eq!(audits[2].decision, TriggerDecision::Fire { attempt: 1 });
+    assert_eq!(audits[2].run_id.as_ref().map(RunId::as_str), Some("run-3"));
+    assert_eq!(
+        store
+            .list_runs_for_resource("deploy-ticket", &updated.resource_key)
+            .unwrap()
+            .len(),
+        2
+    );
+
+    drop(lock);
+    assert!(!ruche_dir.join("ruche.lock").exists());
+}
+
+#[test]
+fn a_timed_out_shell_body_ends_timed_out_and_runs_after_failure() {
+    let temp = TempDir::new();
+    let ruche_dir = temp.path.join(".ruche");
+    let _lock = RucheLock::acquire(&ruche_dir).unwrap();
+    let mut store = SqliteStore::open(&ruche_dir).unwrap();
+    let mut shell = ShellRunner::under(&ruche_dir);
+    let playbook = Playbook::parse(SLOW_PLAYBOOK).unwrap();
+    let candidate = jira_candidate("fp-1");
+
+    let outcome = evaluate_and_run_shell_playbook(
+        &mut store,
+        &mut shell,
+        &CycleRequest {
+            default_timeout: DurationSpec::from_secs(1),
+            ..request(&playbook, &candidate, 1_000, "run-1")
+        },
+    )
+    .unwrap();
+
+    let CycleOutcome::Finished(run) = outcome else {
+        panic!("expected the cycle to run, got {outcome:?}");
+    };
+    assert!(matches!(
+        run.state(),
+        RunState::TimedOut {
+            ended_at: 1_000,
+            phase: ruche::domain::FailurePhase::Runner,
+        }
+    ));
+    assert_eq!(
+        fs::read_to_string(ruche_dir.join("runs/run-1/after_failure.txt")).unwrap(),
+        "failed\n"
+    );
+    assert_eq!(
+        store
+            .list_runs_for_resource("slow-ticket", &candidate.resource_key)
+            .unwrap()
+            .len(),
+        1
+    );
+}
