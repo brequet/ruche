@@ -5,11 +5,15 @@ Rust 2024, one Cargo package, three layers.
 
 ## Commands
 
+- `nix develop` — dev shell: Rust 1.95, clippy, rustfmt, just, C compiler.
 - `just verify` — the gate: fmt check, clippy, tests, doctests.
 - `cargo test --test architecture` — layering guard only.
 - `cargo run` — the binary (currently prints its version).
 
-Toolchain is pinned in `rust-toolchain.toml` (1.95.0, rustfmt + clippy).
+The toolchain is pinned in `rust-toolchain.toml`; the flake reads it.
+With direnv + nix-direnv, `.envrc` loads the shell on `cd`.
+Enable the hooks once per clone: `git config core.hooksPath .githooks`.
+The pre-commit hook checks formatting only; `just verify` remains the full gate.
 
 ## Layout
 

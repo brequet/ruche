@@ -1,5 +1,6 @@
 /target/
 /.ruche/
+/.direnv/
 .env
 .env.*
 !.env.example

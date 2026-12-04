@@ -1,0 +1,18 @@
+#!/bin/sh
+# Fail the commit when Rust sources are not rustfmt-clean.
+# Enable once per clone with:
+#   git config core.hooksPath .githooks
+#
+# Clippy and tests stay in `just verify`: too slow for every commit.
+set -eu
+
+files=$(git diff --cached --name-only --diff-filter=ACM -- '*.rs')
+[ -n "$files" ] || exit 0
+
+if command -v cargo >/dev/null 2>&1; then
+    cargo fmt --check
+elif command -v nix >/dev/null 2>&1; then
+    nix develop --command cargo fmt --check
+else
+    echo "pre-commit: no cargo or nix found, skipping rustfmt check" >&2
+fi
