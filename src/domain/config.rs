@@ -87,6 +87,7 @@ impl Config {
         F: Fn(&str) -> Option<String>,
     {
         let mut file = self.file.clone();
+        file.identity.persona = env::resolve(&file.identity.persona, &lookup)?;
         for source in [&mut file.sources.jira, &mut file.sources.gitlab]
             .into_iter()
             .flatten()
@@ -265,6 +266,7 @@ struct ConfigFile {
 
 fn validate(file: &ConfigFile) -> Result<(), ConfigParseError> {
     ensure_non_empty("identity.persona", &file.identity.persona)?;
+    env::validate(&file.identity.persona)?;
     if let Some(jira) = &file.sources.jira {
         validate_source("sources.jira", jira)?;
     }
@@ -500,6 +502,46 @@ sources:
         let yaml = "identity:\n  persona: \"  \"\n";
         assert_eq!(
             Config::parse(yaml).unwrap_err(),
+            ConfigParseError::EmptyField {
+                field: "identity.persona"
+            }
+        );
+    }
+
+    #[test]
+    fn validates_environment_syntax_in_the_persona() {
+        let yaml = "identity:\n  persona: \"${UNCLOSED\"\n";
+        assert_eq!(
+            Config::parse(yaml).unwrap_err(),
+            ConfigParseError::Env(EnvError::Unclosed)
+        );
+    }
+
+    #[test]
+    fn resolves_the_persona_environment_reference() {
+        let config = Config::parse("identity:\n  persona: $PERSONA\n").unwrap();
+        assert_eq!(config.identity().persona(), "$PERSONA");
+
+        let resolved = config
+            .resolve_env(lookup(&[("PERSONA", "ruche-bot")]))
+            .unwrap();
+        assert_eq!(resolved.identity().persona(), "ruche-bot");
+    }
+
+    #[test]
+    fn rejects_a_persona_that_resolves_to_whitespace() {
+        let config = Config::parse("identity:\n  persona: ${PERSONA:-bot}\n").unwrap();
+
+        assert_eq!(
+            config
+                .resolve_env(lookup(&[("PERSONA", "   ")]))
+                .unwrap_err(),
+            ConfigParseError::EmptyField {
+                field: "identity.persona"
+            }
+        );
+        assert_eq!(
+            config.resolve_env(lookup(&[("PERSONA", "")])).unwrap_err(),
             ConfigParseError::EmptyField {
                 field: "identity.persona"
             }
