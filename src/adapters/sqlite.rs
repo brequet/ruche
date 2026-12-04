@@ -1,0 +1,959 @@
+//! SQLite store: the Daemon's durable record of Runs, audits and Correlations.
+//!
+//! One database per state directory. The schema is versioned with
+//! `PRAGMA user_version`, so a new migration appends to [`MIGRATIONS`] and old
+//! files are upgraded on open.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use rusqlite::{Connection, OptionalExtension, params};
+use thiserror::Error;
+
+use crate::app::{StoreError, StorePort};
+use crate::domain::{
+    ActivePhase, Correlation, FailurePhase, ResourceKey, Run, RunId, RunSpec, RunState,
+    StateFingerprint, TriggerAudit, TriggerDecision,
+};
+
+/// Name of the database file inside `.ruche/`.
+pub const DATABASE_FILE: &str = "ruche.sqlite3";
+
+/// Numbered migrations, applied in order by `PRAGMA user_version`.
+const MIGRATIONS: &[&str] = &[MIGRATION_001_INIT];
+
+/// The initial schema: Runs, Correlations and trigger audits.
+const MIGRATION_001_INIT: &str = "
+CREATE TABLE runs (
+    id TEXT PRIMARY KEY,
+    playbook TEXT NOT NULL,
+    runner_kind TEXT NOT NULL,
+    harness_session_id TEXT,
+    state_kind TEXT NOT NULL,
+    phase TEXT,
+    resource_key TEXT NOT NULL,
+    state_fingerprint TEXT NOT NULL,
+    started_at INTEGER NOT NULL,
+    ended_at INTEGER,
+    summary TEXT,
+    error TEXT,
+    tokens INTEGER,
+    cost REAL
+);
+
+CREATE INDEX runs_by_resource ON runs (playbook, resource_key, started_at);
+
+CREATE TABLE correlations (
+    from_key TEXT NOT NULL,
+    to_key TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (from_key, to_key)
+);
+
+CREATE TABLE trigger_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    playbook TEXT NOT NULL,
+    resource_key TEXT NOT NULL,
+    state_fingerprint TEXT NOT NULL,
+    evaluated_at INTEGER NOT NULL,
+    decision_kind TEXT NOT NULL,
+    decision_detail TEXT NOT NULL,
+    run_id TEXT
+);
+";
+
+const RUN_COLUMNS: &str = "id, playbook, runner_kind, harness_session_id, state_kind, phase, \
+                           resource_key, state_fingerprint, started_at, ended_at, summary, error";
+
+/// The daemon's SQLite database.
+#[derive(Debug)]
+pub struct SqliteStore {
+    connection: Connection,
+}
+
+impl SqliteStore {
+    /// Open (or create) the database of a state directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteStoreError`] when the directory or the database cannot be
+    /// created, or when a migration fails.
+    pub fn open(ruche_dir: &Path) -> Result<Self, SqliteStoreError> {
+        fs::create_dir_all(ruche_dir).map_err(|source| SqliteStoreError::Directory {
+            path: ruche_dir.to_path_buf(),
+            source,
+        })?;
+
+        let path = ruche_dir.join(DATABASE_FILE);
+        let connection = Connection::open(&path).map_err(|source| SqliteStoreError::Open {
+            path: path.clone(),
+            source,
+        })?;
+        initialize(&connection)?;
+        Ok(Self { connection })
+    }
+
+    /// An empty database in memory, for tests.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteStoreError`] when the schema cannot be created.
+    pub fn in_memory() -> Result<Self, SqliteStoreError> {
+        let connection = Connection::open_in_memory()?;
+        initialize(&connection)?;
+        Ok(Self { connection })
+    }
+}
+
+fn initialize(connection: &Connection) -> Result<(), SqliteStoreError> {
+    let applied: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    for (index, migration) in MIGRATIONS.iter().enumerate() {
+        let version = index as i64 + 1;
+        if applied >= version {
+            continue;
+        }
+        connection.execute_batch(migration)?;
+        connection.pragma_update(None, "user_version", version)?;
+    }
+    Ok(())
+}
+
+impl StorePort for SqliteStore {
+    fn recover_interrupted_runs(&mut self, now: u64) -> Result<usize, StoreError> {
+        let now = i64::try_from(now)
+            .map_err(|_| StoreError::backend("timestamp does not fit a 64-bit integer"))?;
+        self.connection
+            .execute(
+                "UPDATE runs SET state_kind = 'interrupted', phase = NULL, ended_at = ?1 \
+                 WHERE state_kind = 'active'",
+                [now],
+            )
+            .map_err(store_error)
+    }
+
+    fn has_active_run(&self) -> Result<bool, StoreError> {
+        self.connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM runs WHERE state_kind = 'active')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(store_error)
+    }
+
+    fn list_runs_for_resource(
+        &self,
+        playbook: &str,
+        key: &ResourceKey,
+    ) -> Result<Vec<Run>, StoreError> {
+        let mut statement = self
+            .connection
+            .prepare(&format!(
+                "SELECT {RUN_COLUMNS} FROM runs WHERE playbook = ?1 AND resource_key = ?2 \
+                 ORDER BY started_at, id"
+            ))
+            .map_err(store_error)?;
+        let rows = statement
+            .query_map(params![playbook, key.to_string()], load_run_row)
+            .map_err(store_error)?;
+
+        let mut runs = Vec::new();
+        for row in rows {
+            runs.push(decode_run(row.map_err(store_error)?)?);
+        }
+        Ok(runs)
+    }
+
+    fn get_run(&self, id: &RunId) -> Result<Option<Run>, StoreError> {
+        let mut statement = self
+            .connection
+            .prepare(&format!("SELECT {RUN_COLUMNS} FROM runs WHERE id = ?1"))
+            .map_err(store_error)?;
+        let stored = statement
+            .query_row([id.as_str()], load_run_row)
+            .optional()
+            .map_err(store_error)?;
+        stored.map(decode_run).transpose()
+    }
+
+    fn save_run(&mut self, run: &Run) -> Result<(), StoreError> {
+        let stored = encode_run(run)?;
+        self.connection
+            .execute(
+                "INSERT INTO runs (id, playbook, runner_kind, harness_session_id, state_kind, \
+                 phase, resource_key, state_fingerprint, started_at, ended_at, summary, error, \
+                 tokens, cost) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, NULL) \
+                 ON CONFLICT(id) DO UPDATE SET \
+                 playbook = excluded.playbook, runner_kind = excluded.runner_kind, \
+                 harness_session_id = excluded.harness_session_id, \
+                 state_kind = excluded.state_kind, phase = excluded.phase, \
+                 resource_key = excluded.resource_key, \
+                 state_fingerprint = excluded.state_fingerprint, \
+                 started_at = excluded.started_at, ended_at = excluded.ended_at, \
+                 summary = excluded.summary, error = excluded.error",
+                params![
+                    stored.id,
+                    stored.playbook,
+                    stored.runner_kind,
+                    stored.harness_session_id,
+                    stored.state_kind,
+                    stored.phase,
+                    stored.resource_key,
+                    stored.state_fingerprint,
+                    stored.started_at,
+                    stored.ended_at,
+                    stored.summary,
+                    stored.error,
+                ],
+            )
+            .map_err(store_error)?;
+        Ok(())
+    }
+
+    fn record_audit(&mut self, audit: &TriggerAudit) -> Result<(), StoreError> {
+        self.connection
+            .execute(
+                "INSERT INTO trigger_audit (playbook, resource_key, state_fingerprint, \
+                 evaluated_at, decision_kind, decision_detail, run_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    audit.playbook,
+                    audit.resource_key.to_string(),
+                    audit.state_fingerprint.to_string(),
+                    i64::try_from(audit.evaluated_at)
+                        .map_err(|_| StoreError::backend("audit time does not fit"))?,
+                    decision_kind(&audit.decision),
+                    serde_json::to_string(&audit.decision)
+                        .map_err(|error| StoreError::corrupt(error.to_string()))?,
+                    audit.run_id.as_ref().map(RunId::as_str),
+                ],
+            )
+            .map_err(store_error)?;
+        Ok(())
+    }
+
+    fn list_audits(&self, playbook: Option<&str>) -> Result<Vec<TriggerAudit>, StoreError> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT playbook, resource_key, state_fingerprint, evaluated_at, \
+                 decision_kind, decision_detail, run_id FROM trigger_audit \
+                 WHERE ?1 IS NULL OR playbook = ?1 ORDER BY id",
+            )
+            .map_err(store_error)?;
+        let rows = statement
+            .query_map([playbook], load_audit_row)
+            .map_err(store_error)?;
+
+        let mut audits = Vec::new();
+        for row in rows {
+            audits.push(decode_audit(row.map_err(store_error)?)?);
+        }
+        Ok(audits)
+    }
+
+    fn save_correlation(&mut self, correlation: &Correlation) -> Result<(), StoreError> {
+        self.connection
+            .execute(
+                "INSERT INTO correlations (from_key, to_key, created_at) \
+                 VALUES (?1, ?2, unixepoch()) \
+                 ON CONFLICT(from_key, to_key) DO NOTHING",
+                params![correlation.from.to_string(), correlation.to.to_string()],
+            )
+            .map_err(store_error)?;
+        Ok(())
+    }
+
+    fn list_correlations(&self, key: &ResourceKey) -> Result<Vec<Correlation>, StoreError> {
+        let key = key.to_string();
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT from_key, to_key FROM correlations WHERE from_key = ?1 OR to_key = ?1 \
+                 ORDER BY created_at, from_key, to_key",
+            )
+            .map_err(store_error)?;
+        let rows = statement
+            .query_map([key.as_str()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(store_error)?;
+
+        let mut correlations = Vec::new();
+        for row in rows {
+            let (from, to) = row.map_err(store_error)?;
+            correlations.push(Correlation::new(
+                from.parse::<ResourceKey>()
+                    .map_err(|error| StoreError::corrupt(format!("correlation source: {error}")))?,
+                to.parse::<ResourceKey>()
+                    .map_err(|error| StoreError::corrupt(format!("correlation target: {error}")))?,
+            ));
+        }
+        Ok(correlations)
+    }
+}
+
+/// Why the database could not be opened or migrated.
+#[derive(Debug, Error)]
+pub enum SqliteStoreError {
+    /// The state directory could not be created.
+    #[error("cannot create the state directory `{path}`: {source}")]
+    Directory {
+        /// The offending path.
+        path: PathBuf,
+        /// The underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// The database file could not be opened.
+    #[error("cannot open `{path}`: {source}")]
+    Open {
+        /// The offending path.
+        path: PathBuf,
+        /// The underlying SQLite error.
+        #[source]
+        source: rusqlite::Error,
+    },
+    /// SQLite refused a statement or a migration.
+    #[error("SQLite failed: {0}")]
+    Database(#[from] rusqlite::Error),
+}
+
+/// One Run as it travels to and from the table.
+struct StoredRun {
+    id: String,
+    playbook: String,
+    runner_kind: String,
+    harness_session_id: Option<String>,
+    state_kind: &'static str,
+    phase: Option<&'static str>,
+    resource_key: String,
+    state_fingerprint: String,
+    started_at: i64,
+    ended_at: Option<i64>,
+    summary: Option<String>,
+    error: Option<String>,
+}
+
+fn encode_run(run: &Run) -> Result<StoredRun, StoreError> {
+    let state = run.state();
+    let (summary, error) = match state {
+        RunState::Succeeded { summary, .. } => (summary.clone(), None),
+        RunState::CompletedWithHookError {
+            summary,
+            hook_error,
+            ..
+        } => (summary.clone(), Some(hook_error.clone())),
+        RunState::Failed { error, .. } => (None, Some(error.clone())),
+        _ => (None, None),
+    };
+    let phase = match state {
+        RunState::Active { phase } => Some(phase.as_str()),
+        RunState::Failed { phase, .. } | RunState::TimedOut { phase, .. } => Some(phase.as_str()),
+        _ => None,
+    };
+
+    Ok(StoredRun {
+        id: run.id().to_string(),
+        playbook: run.playbook().to_owned(),
+        runner_kind: run.runner_kind().to_owned(),
+        harness_session_id: run.harness_session_id().map(str::to_owned),
+        state_kind: state.label(),
+        phase,
+        resource_key: run.resource_key().to_string(),
+        state_fingerprint: run.state_fingerprint().to_string(),
+        started_at: i64::try_from(run.started_at())
+            .map_err(|_| StoreError::corrupt("started_at does not fit a 64-bit integer"))?,
+        ended_at: state
+            .ended_at()
+            .map(|ended| {
+                i64::try_from(ended)
+                    .map_err(|_| StoreError::corrupt("ended_at does not fit a 64-bit integer"))
+            })
+            .transpose()?,
+        summary,
+        error,
+    })
+}
+
+fn load_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRunRow> {
+    Ok(StoredRunRow {
+        id: row.get(0)?,
+        playbook: row.get(1)?,
+        runner_kind: row.get(2)?,
+        harness_session_id: row.get(3)?,
+        state_kind: row.get(4)?,
+        phase: row.get(5)?,
+        resource_key: row.get(6)?,
+        state_fingerprint: row.get(7)?,
+        started_at: row.get(8)?,
+        ended_at: row.get(9)?,
+        summary: row.get(10)?,
+        error: row.get(11)?,
+    })
+}
+
+/// The raw columns of a `runs` row, before validation.
+struct StoredRunRow {
+    id: String,
+    playbook: String,
+    runner_kind: String,
+    harness_session_id: Option<String>,
+    state_kind: String,
+    phase: Option<String>,
+    resource_key: String,
+    state_fingerprint: String,
+    started_at: i64,
+    ended_at: Option<i64>,
+    summary: Option<String>,
+    error: Option<String>,
+}
+
+fn decode_run(stored: StoredRunRow) -> Result<Run, StoreError> {
+    let StoredRunRow {
+        id,
+        playbook,
+        runner_kind,
+        harness_session_id,
+        state_kind,
+        phase,
+        resource_key,
+        state_fingerprint,
+        started_at,
+        ended_at,
+        summary,
+        error,
+    } = stored;
+
+    let run_id = RunId::new(&id).map_err(|source| corrupt_run(&id, source))?;
+    let key: ResourceKey = resource_key
+        .parse()
+        .map_err(|source| corrupt_run(&id, source))?;
+    let fingerprint =
+        StateFingerprint::new(&state_fingerprint).map_err(|source| corrupt_run(&id, source))?;
+    let state = decode_state(&id, &state_kind, phase.as_deref(), ended_at, summary, error)?;
+
+    Ok(Run::restore(
+        RunSpec {
+            id: run_id,
+            playbook: &playbook,
+            runner_kind: &runner_kind,
+            harness_session_id: harness_session_id.as_deref(),
+            resource_key: key,
+            state_fingerprint: fingerprint,
+            started_at: u64::try_from(started_at)
+                .map_err(|_| corrupt_run(&id, "started_at is negative"))?,
+        },
+        state,
+    ))
+}
+
+fn decode_state(
+    id: &str,
+    kind: &str,
+    phase: Option<&str>,
+    ended_at: Option<i64>,
+    summary: Option<String>,
+    error: Option<String>,
+) -> Result<RunState, StoreError> {
+    let ended = || {
+        ended_at
+            .ok_or_else(|| corrupt_run(id, "missing ended_at"))
+            .and_then(|value| {
+                u64::try_from(value).map_err(|_| corrupt_run(id, "ended_at is negative"))
+            })
+    };
+
+    Ok(match kind {
+        "active" => RunState::Active {
+            phase: parse_active_phase(id, phase)?,
+        },
+        "succeeded" => RunState::Succeeded {
+            ended_at: ended()?,
+            summary,
+        },
+        "completed_with_hook_error" => RunState::CompletedWithHookError {
+            ended_at: ended()?,
+            summary,
+            hook_error: error.ok_or_else(|| corrupt_run(id, "missing hook error"))?,
+        },
+        "failed" => RunState::Failed {
+            ended_at: ended()?,
+            phase: parse_failure_phase(id, phase)?,
+            error: error.unwrap_or_default(),
+        },
+        "timed_out" => RunState::TimedOut {
+            ended_at: ended()?,
+            phase: parse_failure_phase(id, phase)?,
+        },
+        "interrupted" => RunState::Interrupted { ended_at: ended()? },
+        "cancelled" => RunState::Cancelled { ended_at: ended()? },
+        other => return Err(corrupt_run(id, format!("unknown state `{other}`"))),
+    })
+}
+
+fn parse_active_phase(id: &str, phase: Option<&str>) -> Result<ActivePhase, StoreError> {
+    let Some(label) = phase else {
+        return Err(corrupt_run(id, "missing active phase"));
+    };
+    ActivePhase::parse(label)
+        .ok_or_else(|| corrupt_run(id, format!("unknown active phase `{label}`")))
+}
+
+fn parse_failure_phase(id: &str, phase: Option<&str>) -> Result<FailurePhase, StoreError> {
+    let Some(label) = phase else {
+        return Err(corrupt_run(id, "missing failure phase"));
+    };
+    FailurePhase::parse(label)
+        .ok_or_else(|| corrupt_run(id, format!("unknown failure phase `{label}`")))
+}
+
+fn corrupt_run(id: &str, message: impl std::fmt::Display) -> StoreError {
+    StoreError::corrupt(format!("run `{id}`: {message}"))
+}
+
+/// One audit row, as read from the table.
+struct StoredAuditRow {
+    playbook: String,
+    resource_key: String,
+    state_fingerprint: String,
+    evaluated_at: i64,
+    decision_kind: String,
+    decision_detail: String,
+    run_id: Option<String>,
+}
+
+fn load_audit_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredAuditRow> {
+    Ok(StoredAuditRow {
+        playbook: row.get(0)?,
+        resource_key: row.get(1)?,
+        state_fingerprint: row.get(2)?,
+        evaluated_at: row.get(3)?,
+        decision_kind: row.get(4)?,
+        decision_detail: row.get(5)?,
+        run_id: row.get(6)?,
+    })
+}
+
+fn decode_audit(stored: StoredAuditRow) -> Result<TriggerAudit, StoreError> {
+    let decision: TriggerDecision = serde_json::from_str(&stored.decision_detail)
+        .map_err(|error| StoreError::corrupt(format!("trigger audit decision: {error}")))?;
+    if stored.decision_kind != decision_kind(&decision) {
+        return Err(StoreError::corrupt(format!(
+            "trigger audit says `{}` but stores a `{}` decision",
+            stored.decision_kind,
+            decision_kind(&decision)
+        )));
+    }
+
+    Ok(TriggerAudit::new(
+        stored.playbook,
+        stored
+            .resource_key
+            .parse()
+            .map_err(|error| StoreError::corrupt(format!("trigger audit resource: {error}")))?,
+        StateFingerprint::new(&stored.state_fingerprint)
+            .map_err(|error| StoreError::corrupt(format!("trigger audit fingerprint: {error}")))?,
+        u64::try_from(stored.evaluated_at)
+            .map_err(|_| StoreError::corrupt("trigger audit time is negative"))?,
+        decision,
+        stored
+            .run_id
+            .map(RunId::new)
+            .transpose()
+            .map_err(|error| StoreError::corrupt(format!("trigger audit run id: {error}")))?,
+    ))
+}
+
+fn decision_kind(decision: &TriggerDecision) -> &'static str {
+    match decision {
+        TriggerDecision::Fire { .. } => "fire",
+        TriggerDecision::Skip(_) => "skip",
+    }
+}
+
+fn store_error(error: impl std::fmt::Display) -> StoreError {
+    StoreError::backend(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use super::*;
+    use crate::adapters::lockfile::RucheLock;
+    use crate::domain::ActivePhase;
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+
+    impl TempDir {
+        fn new() -> Self {
+            let unique = format!(
+                "ruche-sqlite-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            );
+            let path = std::env::temp_dir().join(unique);
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn run(
+        id: &str,
+        playbook: &str,
+        resource: &str,
+        fingerprint: &str,
+        started_at: u64,
+        state: RunState,
+    ) -> Run {
+        Run::restore(
+            RunSpec {
+                id: RunId::new(id).unwrap(),
+                playbook,
+                runner_kind: "shell",
+                harness_session_id: Some("session-1"),
+                resource_key: ResourceKey::jira(resource).unwrap(),
+                state_fingerprint: StateFingerprint::new(fingerprint).unwrap(),
+                started_at,
+            },
+            state,
+        )
+    }
+
+    fn simple(id: &str, state: RunState) -> Run {
+        run(id, "deploy", "SAM-1", "fp-1", 100, state)
+    }
+
+    fn active(id: &str) -> Run {
+        simple(
+            id,
+            RunState::Active {
+                phase: ActivePhase::Executing,
+            },
+        )
+    }
+
+    fn every_state() -> Vec<RunState> {
+        vec![
+            RunState::Active {
+                phase: ActivePhase::HookBefore,
+            },
+            RunState::Active {
+                phase: ActivePhase::Executing,
+            },
+            RunState::Active {
+                phase: ActivePhase::HookAfter,
+            },
+            RunState::Succeeded {
+                ended_at: 110,
+                summary: Some("done".to_owned()),
+            },
+            RunState::Succeeded {
+                ended_at: 110,
+                summary: None,
+            },
+            RunState::CompletedWithHookError {
+                ended_at: 120,
+                summary: Some("deployed".to_owned()),
+                hook_error: "hook exited 2".to_owned(),
+            },
+            RunState::Failed {
+                ended_at: 130,
+                phase: FailurePhase::HookBefore,
+                error: "before failed".to_owned(),
+            },
+            RunState::Failed {
+                ended_at: 130,
+                phase: FailurePhase::Runner,
+                error: "runner failed".to_owned(),
+            },
+            RunState::TimedOut {
+                ended_at: 140,
+                phase: FailurePhase::HookBefore,
+            },
+            RunState::TimedOut {
+                ended_at: 140,
+                phase: FailurePhase::Runner,
+            },
+            RunState::Interrupted { ended_at: 150 },
+            RunState::Cancelled { ended_at: 160 },
+        ]
+    }
+
+    #[test]
+    fn round_trips_every_run_state() {
+        let mut store = SqliteStore::in_memory().unwrap();
+        let states = every_state();
+
+        for (index, state) in states.iter().enumerate() {
+            let saved = simple(&format!("run-{index}"), state.clone());
+            store.save_run(&saved).unwrap();
+
+            let loaded = store
+                .get_run(saved.id())
+                .unwrap()
+                .expect("the run must exist");
+            assert_eq!(loaded.state(), state, "state {state:?} did not round-trip");
+            assert_eq!(loaded.playbook(), "deploy");
+            assert_eq!(loaded.runner_kind(), "shell");
+            assert_eq!(loaded.harness_session_id(), Some("session-1"));
+            assert_eq!(loaded.resource_key().to_string(), "jira:SAM-1");
+            assert_eq!(loaded.state_fingerprint().to_string(), "fp-1");
+            assert_eq!(loaded.started_at(), 100);
+        }
+
+        assert_eq!(
+            store
+                .list_runs_for_resource("deploy", &key())
+                .unwrap()
+                .len(),
+            states.len()
+        );
+    }
+
+    fn key() -> ResourceKey {
+        ResourceKey::jira("SAM-1").unwrap()
+    }
+
+    #[test]
+    fn saving_a_run_twice_updates_it_in_place() {
+        let mut store = SqliteStore::in_memory().unwrap();
+        let mut saved = active("run-1");
+        store.save_run(&saved).unwrap();
+
+        saved.enter_hook_after().unwrap();
+        saved.succeed(200, Some("done".to_owned())).unwrap();
+        store.save_run(&saved).unwrap();
+
+        assert_eq!(
+            store.get_run(saved.id()).unwrap().unwrap().state(),
+            saved.state()
+        );
+        assert_eq!(
+            store
+                .list_runs_for_resource("deploy", &key())
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn lists_only_the_runs_of_one_playbook_and_resource_in_start_order() {
+        let mut store = SqliteStore::in_memory().unwrap();
+        let other_key = ResourceKey::jira("SAM-2").unwrap();
+        let failed = |id: &str, resource: &str, started_at: u64| {
+            run(
+                id,
+                "deploy",
+                resource,
+                "fp-1",
+                started_at,
+                RunState::Failed {
+                    ended_at: started_at + 1,
+                    phase: FailurePhase::Runner,
+                    error: "boom".to_owned(),
+                },
+            )
+        };
+
+        let first = failed("run-1", "SAM-1", 100);
+        let second = failed("run-2", "SAM-1", 200);
+        store.save_run(&second).unwrap();
+        store.save_run(&first).unwrap();
+        store
+            .save_run(&failed("run-other-key", "SAM-2", 150))
+            .unwrap();
+        store
+            .save_run(&run(
+                "run-other-playbook",
+                "maintain",
+                "SAM-1",
+                "fp-1",
+                150,
+                RunState::Cancelled { ended_at: 151 },
+            ))
+            .unwrap();
+        assert_ne!(first.resource_key(), &other_key);
+
+        let runs = store.list_runs_for_resource("deploy", &key()).unwrap();
+        assert_eq!(
+            runs.iter().map(Run::id).collect::<Vec<&RunId>>(),
+            vec![first.id(), second.id()]
+        );
+    }
+
+    #[test]
+    fn has_active_run_tracks_the_execution_slot() {
+        let mut store = SqliteStore::in_memory().unwrap();
+        assert!(!store.has_active_run().unwrap());
+
+        store.save_run(&active("run-1")).unwrap();
+        assert!(store.has_active_run().unwrap());
+
+        let mut finished = active("run-1");
+        finished.succeed(200, None).unwrap();
+        store.save_run(&finished).unwrap();
+        assert!(!store.has_active_run().unwrap());
+    }
+
+    #[test]
+    fn recovery_interrupts_every_active_run_and_nothing_else() {
+        let mut store = SqliteStore::in_memory().unwrap();
+        store.save_run(&active("run-active")).unwrap();
+        let finished = simple(
+            "run-finished",
+            RunState::Succeeded {
+                ended_at: 110,
+                summary: None,
+            },
+        );
+        store.save_run(&finished).unwrap();
+
+        assert_eq!(store.recover_interrupted_runs(500).unwrap(), 1);
+        assert_eq!(
+            store.get_run(finished.id()).unwrap().unwrap().state(),
+            finished.state()
+        );
+        assert_eq!(
+            store
+                .get_run(&RunId::new("run-active").unwrap())
+                .unwrap()
+                .unwrap()
+                .state(),
+            &RunState::Interrupted { ended_at: 500 }
+        );
+        assert!(!store.has_active_run().unwrap());
+        assert_eq!(store.recover_interrupted_runs(600).unwrap(), 0);
+    }
+
+    fn audit(playbook: &str, evaluated_at: u64, decision: TriggerDecision) -> TriggerAudit {
+        let run_id = match decision_kind(&decision) {
+            "fire" => Some(RunId::new("run-1").unwrap()),
+            _ => None,
+        };
+        TriggerAudit::new(
+            playbook,
+            key(),
+            StateFingerprint::new("fp-1").unwrap(),
+            evaluated_at,
+            decision,
+            run_id,
+        )
+    }
+
+    #[test]
+    fn round_trips_every_audit_decision() {
+        let mut store = SqliteStore::in_memory().unwrap();
+        let audits = [
+            audit("deploy", 100, TriggerDecision::Fire { attempt: 2 }),
+            audit(
+                "deploy",
+                200,
+                TriggerDecision::Skip(crate::domain::SkipReason::AttemptsExhausted {
+                    attempts: 3,
+                    max_attempts: 3,
+                }),
+            ),
+            audit(
+                "deploy",
+                300,
+                TriggerDecision::Skip(crate::domain::SkipReason::InCooldown { until: 400 }),
+            ),
+        ];
+        for recorded in &audits {
+            store.record_audit(recorded).unwrap();
+        }
+
+        assert_eq!(store.list_audits(None).unwrap(), audits);
+        assert_eq!(store.list_audits(Some("deploy")).unwrap(), audits);
+        assert!(store.list_audits(Some("maintain")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn correlations_are_readable_from_both_sides() {
+        let mut store = SqliteStore::in_memory().unwrap();
+
+        let jira = ResourceKey::jira("SAM-1").unwrap();
+        let merge_request = ResourceKey::gitlab_mr("group/project", 7).unwrap();
+        let correlation = Correlation::new(jira.clone(), merge_request.clone());
+        store.save_correlation(&correlation).unwrap();
+        store.save_correlation(&correlation).unwrap();
+
+        assert_eq!(
+            store.list_correlations(&jira).unwrap(),
+            vec![correlation.clone()]
+        );
+        assert_eq!(
+            store.list_correlations(&merge_request).unwrap(),
+            vec![correlation.clone()]
+        );
+        assert!(
+            store
+                .list_correlations(&ResourceKey::jira("SAM-2").unwrap())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_state_directory_survives_a_crash_and_recovery() {
+        let temp = TempDir::new();
+        let ruche_dir = temp.path.join(".ruche");
+        let lock = RucheLock::acquire(&ruche_dir).unwrap();
+
+        {
+            let mut store = SqliteStore::open(&ruche_dir).unwrap();
+            store.save_run(&active("run-crashed")).unwrap();
+        }
+
+        assert!(ruche_dir.join(DATABASE_FILE).is_file());
+        drop(lock);
+        assert!(
+            !ruche_dir
+                .join(crate::adapters::lockfile::LOCK_FILE)
+                .exists()
+        );
+
+        let mut store = SqliteStore::open(&ruche_dir).unwrap();
+        assert!(store.has_active_run().unwrap());
+        assert_eq!(store.recover_interrupted_runs(700).unwrap(), 1);
+        assert_eq!(
+            store
+                .get_run(&RunId::new("run-crashed").unwrap())
+                .unwrap()
+                .unwrap()
+                .state(),
+            &RunState::Interrupted { ended_at: 700 }
+        );
+    }
+
+    #[test]
+    fn a_corrupt_row_is_reported_as_corrupt() {
+        let mut store = SqliteStore::in_memory().unwrap();
+        store.save_run(&active("run-1")).unwrap();
+        store
+            .connection
+            .execute(
+                "UPDATE runs SET state_kind = 'exploded' WHERE id = 'run-1'",
+                [],
+            )
+            .unwrap();
+
+        let error = store.get_run(&RunId::new("run-1").unwrap()).unwrap_err();
+        assert!(matches!(error, StoreError::Corrupt(_)));
+    }
+}
