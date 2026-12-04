@@ -433,10 +433,7 @@ fn check_failure_phase(active: ActivePhase, failure: FailurePhase) -> Result<(),
     let allowed = matches!(
         (active, failure),
         (ActivePhase::HookBefore, FailurePhase::HookBefore)
-            | (
-                ActivePhase::Executing | ActivePhase::HookAfter,
-                FailurePhase::Runner
-            )
+            | (ActivePhase::Executing, FailurePhase::Runner)
     );
     if allowed {
         Ok(())
@@ -625,6 +622,31 @@ mod tests {
                 phase: FailurePhase::Runner
             }
         );
+    }
+
+    #[test]
+    fn the_success_hook_cannot_report_a_runner_failure() {
+        let mut run = jira_run("fp-1");
+        run.enter_executing().unwrap();
+        run.enter_hook_after().unwrap();
+
+        let mismatch = RunError::PhaseMismatch {
+            active: ActivePhase::HookAfter,
+            failure: FailurePhase::Runner,
+        };
+        assert_eq!(
+            run.fail(200, FailurePhase::Runner, "boom"),
+            Err(mismatch.clone())
+        );
+        assert_eq!(run.timeout(200, FailurePhase::Runner), Err(mismatch));
+        assert_eq!(
+            run.state(),
+            &RunState::Active {
+                phase: ActivePhase::HookAfter
+            }
+        );
+
+        run.succeed(200, Some("done".to_owned())).unwrap();
     }
 
     #[test]
