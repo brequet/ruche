@@ -1,11 +1,13 @@
 //! The `.ruche/` daemon lock.
 //!
-//! Only one Daemon may own a state directory. The lock is an atomically
-//! created file holding the owner's process id; it disappears when the
-//! [`RucheLock`] is dropped, so a clean shutdown leaves no trace.
+//! Only one Daemon may own a state directory. The lock is an OS advisory lock
+//! on `.ruche/ruche.lock`, held for as long as the [`RucheLock`] lives. A crash
+//! or a `SIGKILL` releases the lock with the process, so a file left on disk by
+//! a dead Daemon never blocks the next one. The file itself only records the
+//! owner's process id for diagnostics, and a clean shutdown removes it.
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
@@ -18,14 +20,19 @@ pub const LOCK_FILE: &str = "ruche.lock";
 pub struct RucheLock {
     directory: PathBuf,
     path: PathBuf,
+    /// Holding the open file is what holds the advisory lock.
+    file: File,
 }
 
 impl RucheLock {
     /// Take the lock of `ruche_dir`, creating the directory if needed.
     ///
+    /// The lock file is opened without truncating it, so a process that loses
+    /// the race cannot wipe the owner's process id before it fails.
+    ///
     /// # Errors
     ///
-    /// Returns [`LockError::Held`] when another process already holds the lock,
+    /// Returns [`LockError::Held`] when another live process holds the lock,
     /// and [`LockError::Directory`] or [`LockError::Create`] on I/O failure.
     pub fn acquire(ruche_dir: &Path) -> Result<Self, LockError> {
         fs::create_dir_all(ruche_dir).map_err(|source| LockError::Directory {
@@ -34,19 +41,40 @@ impl RucheLock {
         })?;
 
         let path = ruche_dir.join(LOCK_FILE);
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut file) => {
-                let _ = writeln!(file, "{}", std::process::id());
-                Ok(Self {
-                    directory: ruche_dir.to_path_buf(),
-                    path,
-                })
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|source| LockError::Create {
+                path: path.clone(),
+                source,
+            })?;
+
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(LockError::Held { path }),
+            Err(TryLockError::Error(source)) => {
+                return Err(LockError::Create { path, source });
             }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                Err(LockError::Held { path })
-            }
-            Err(source) => Err(LockError::Create { path, source }),
         }
+
+        // The lock is ours: replace whatever a dead owner left behind.
+        let write = |source| LockError::Create {
+            path: path.clone(),
+            source,
+        };
+        file.set_len(0).map_err(write)?;
+        file.seek(SeekFrom::Start(0)).map_err(write)?;
+        writeln!(file, "{}", std::process::id()).map_err(write)?;
+        file.flush().map_err(write)?;
+
+        Ok(Self {
+            directory: ruche_dir.to_path_buf(),
+            path,
+            file,
+        })
     }
 
     /// The state directory this lock protects.
@@ -62,7 +90,10 @@ impl RucheLock {
 
 impl Drop for RucheLock {
     fn drop(&mut self) {
+        // Unlink first, while the lock still excludes competitors, then let
+        // the OS release the advisory lock with the file handle.
         let _ = fs::remove_file(&self.path);
+        let _ = self.file.unlock();
     }
 }
 
@@ -76,22 +107,22 @@ pub enum LockError {
         path: PathBuf,
         /// The underlying I/O error.
         #[source]
-        source: io::Error,
+        source: std::io::Error,
     },
     /// Another process owns the state directory.
-    #[error("another daemon holds `{path}`; stop it, or remove the file if it is stale")]
+    #[error("another daemon holds `{path}`; stop it before starting a new one")]
     Held {
         /// The lock file that is already present.
         path: PathBuf,
     },
-    /// The lock file could not be created.
-    #[error("cannot create the lock file `{path}`: {source}")]
+    /// The lock file could not be opened, locked or written.
+    #[error("cannot create or update the lock file `{path}`: {source}")]
     Create {
         /// The offending path.
         path: PathBuf,
         /// The underlying I/O error.
         #[source]
-        source: io::Error,
+        source: std::io::Error,
     },
 }
 
@@ -146,11 +177,28 @@ mod tests {
         let temp = TempDir::new();
         let ruche_dir = temp.path.join(".ruche");
 
-        let _held = RucheLock::acquire(&ruche_dir).unwrap();
+        let held = RucheLock::acquire(&ruche_dir).unwrap();
         let error = RucheLock::acquire(&ruche_dir).unwrap_err();
 
         assert!(matches!(error, LockError::Held { .. }));
         assert!(ruche_dir.join(LOCK_FILE).is_file());
+        let pid = fs::read_to_string(held.path()).unwrap();
+        assert_eq!(pid.trim(), std::process::id().to_string());
+    }
+
+    #[test]
+    fn a_stale_lock_file_is_reclaimed_and_its_pid_replaced() {
+        let temp = TempDir::new();
+        let ruche_dir = temp.path.join(".ruche");
+        fs::create_dir_all(&ruche_dir).unwrap();
+        let path = ruche_dir.join(LOCK_FILE);
+        // No live file lock backs this file: a dead Daemon left it behind.
+        fs::write(&path, b"999999\n").unwrap();
+
+        let lock = RucheLock::acquire(&ruche_dir).unwrap();
+
+        let pid = fs::read_to_string(lock.path()).unwrap();
+        assert_eq!(pid.trim(), std::process::id().to_string());
     }
 
     #[test]
