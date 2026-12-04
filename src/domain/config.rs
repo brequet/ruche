@@ -1,0 +1,578 @@
+//! `config.yaml`: identity, sources, repositories and global limits.
+//!
+//! Like Playbooks, configuration is parsed into a value that cannot be
+//! invalid. Secrets are referenced with `$NAME` or `${NAME:-default}` and
+//! resolved by the caller, never by the domain.
+
+use schemars::JsonSchema;
+use schemars::schema::RootSchema;
+use serde::Deserialize;
+use thiserror::Error;
+
+use super::duration::DurationSpec;
+use super::env::{self, EnvError};
+
+/// Default number of Runs allowed at once.
+const DEFAULT_MAX_CONCURRENT_RUNS: u32 = 1;
+/// Default number of Runs allowed for one resource.
+const DEFAULT_MAX_RUNS_PER_RESOURCE: u32 = 10;
+/// Default shell interpreter for `runner: shell`.
+const DEFAULT_SHELL: &str = "sh";
+/// Default runner timeout for an agent Harness.
+const DEFAULT_OPENCODE_TIMEOUT_SECS: u64 = 60 * 60;
+/// Default runner timeout for a shell script.
+const DEFAULT_SHELL_TIMEOUT_SECS: u64 = 5 * 60;
+
+/// A validated `config.yaml`.
+#[derive(Clone)]
+pub struct Config {
+    file: ConfigFile,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Config")
+            .field("persona", &self.file.identity.persona)
+            .field("repos", &self.file.repos.len())
+            .field("limits", &self.file.limits)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Config {
+    /// Parse and validate a configuration document.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigParseError`] when the YAML is malformed, when a required
+    /// value is empty, or when an environment reference is badly formed.
+    pub fn parse(yaml: &str) -> Result<Self, ConfigParseError> {
+        let file: ConfigFile = serde_yaml::from_str(yaml)?;
+        validate(&file)?;
+        Ok(Self { file })
+    }
+
+    /// The JSON Schema of the configuration accepted by [`Config::parse`].
+    pub fn json_schema() -> RootSchema {
+        schemars::schema_for!(ConfigFile)
+    }
+
+    /// The configured identity.
+    pub fn identity(&self) -> &Identity {
+        &self.file.identity
+    }
+
+    /// The configured sources.
+    pub fn sources(&self) -> &Sources {
+        &self.file.sources
+    }
+
+    /// The configured repositories.
+    pub fn repos(&self) -> &[RepoEntry] {
+        &self.file.repos
+    }
+
+    /// The global limits.
+    pub fn limits(&self) -> &Limits {
+        &self.file.limits
+    }
+
+    /// Resolve every environment reference using `lookup`.
+    ///
+    /// The result is validated again, so a resolution that empties a required
+    /// field is rejected.
+    pub fn resolve_env<F>(&self, lookup: F) -> Result<Self, ConfigParseError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let mut file = self.file.clone();
+        for source in [&mut file.sources.jira, &mut file.sources.gitlab]
+            .into_iter()
+            .flatten()
+        {
+            source.url = env::resolve(&source.url, &lookup)?;
+            source.token = env::resolve(&source.token, &lookup)?;
+        }
+        for repo in &mut file.repos {
+            repo.path = env::resolve(&repo.path, &lookup)?;
+        }
+        validate(&file)?;
+        Ok(Self { file })
+    }
+}
+
+/// The agent identity Ruche presents to sources.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Identity {
+    /// Name the agent uses, and the default `match_persona` comparison.
+    persona: String,
+    #[serde(default)]
+    ignored_authors: Vec<String>,
+    #[serde(default)]
+    service_username: Option<String>,
+}
+
+impl Identity {
+    /// The configured persona.
+    pub fn persona(&self) -> &str {
+        &self.persona
+    }
+
+    /// Authors whose resources are never acted on.
+    pub fn ignored_authors(&self) -> &[String] {
+        &self.ignored_authors
+    }
+
+    /// Optional service account username.
+    pub fn service_username(&self) -> Option<&str> {
+        self.service_username.as_deref()
+    }
+}
+
+/// Per-source connection settings.
+#[derive(Clone, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Sources {
+    #[serde(default)]
+    jira: Option<SourceConnection>,
+    #[serde(default)]
+    gitlab: Option<SourceConnection>,
+}
+
+impl Sources {
+    /// The Jira connection, when configured.
+    pub fn jira(&self) -> Option<&SourceConnection> {
+        self.jira.as_ref()
+    }
+
+    /// The GitLab connection, when configured.
+    pub fn gitlab(&self) -> Option<&SourceConnection> {
+        self.gitlab.as_ref()
+    }
+}
+
+/// Connection settings for one source.
+#[derive(Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SourceConnection {
+    url: String,
+    token: String,
+    poll_interval: DurationSpec,
+}
+
+impl SourceConnection {
+    /// The base URL, possibly an environment reference.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// The token, possibly an environment reference. Never log this value.
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// How often the source is polled.
+    pub const fn poll_interval(&self) -> DurationSpec {
+        self.poll_interval
+    }
+}
+
+/// One local repository the agent may work in.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RepoEntry {
+    name: String,
+    path: String,
+    #[serde(default)]
+    description: String,
+}
+
+impl RepoEntry {
+    /// The repository name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The path, possibly an environment reference.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// A short description shown to the agent.
+    pub fn description(&self) -> &str {
+        &self.description
+    }
+}
+
+/// Global limits applied to every Playbook.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    #[serde(default = "default_max_concurrent_runs")]
+    max_concurrent_runs: u32,
+    #[serde(default = "default_max_runs_per_resource")]
+    max_runs_per_resource: u32,
+    #[serde(default = "default_shell")]
+    default_shell: String,
+    #[serde(default = "default_timeout_opencode")]
+    default_timeout_opencode: DurationSpec,
+    #[serde(default = "default_timeout_shell")]
+    default_timeout_shell: DurationSpec,
+}
+
+impl Limits {
+    /// How many Runs may execute at once.
+    pub const fn max_concurrent_runs(&self) -> u32 {
+        self.max_concurrent_runs
+    }
+
+    /// How many Runs one resource may consume.
+    pub const fn max_runs_per_resource(&self) -> u32 {
+        self.max_runs_per_resource
+    }
+
+    /// The default shell interpreter.
+    pub fn default_shell(&self) -> &str {
+        &self.default_shell
+    }
+
+    /// The default timeout for an agent Harness.
+    pub const fn default_timeout_opencode(&self) -> DurationSpec {
+        self.default_timeout_opencode
+    }
+
+    /// The default timeout for a shell script.
+    pub const fn default_timeout_shell(&self) -> DurationSpec {
+        self.default_timeout_shell
+    }
+}
+
+/// The configuration document as it appears on disk.
+#[derive(Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(title = "Config")]
+struct ConfigFile {
+    identity: Identity,
+    #[serde(default)]
+    sources: Sources,
+    #[serde(default)]
+    repos: Vec<RepoEntry>,
+    #[serde(default)]
+    limits: Limits,
+}
+
+fn validate(file: &ConfigFile) -> Result<(), ConfigParseError> {
+    ensure_non_empty("identity.persona", &file.identity.persona)?;
+    if let Some(jira) = &file.sources.jira {
+        validate_source("sources.jira", jira)?;
+    }
+    if let Some(gitlab) = &file.sources.gitlab {
+        validate_source("sources.gitlab", gitlab)?;
+    }
+    for repo in &file.repos {
+        ensure_non_empty("repos.name", &repo.name)?;
+        ensure_non_empty("repos.path", &repo.path)?;
+        env::validate(&repo.path)?;
+    }
+    if file.limits.max_concurrent_runs < 1 {
+        return Err(ConfigParseError::InvalidConcurrency);
+    }
+    if file.limits.max_runs_per_resource < 1 {
+        return Err(ConfigParseError::InvalidResourceBudget);
+    }
+    ensure_non_empty("limits.default_shell", &file.limits.default_shell)?;
+    Ok(())
+}
+
+fn validate_source(field: &'static str, source: &SourceConnection) -> Result<(), ConfigParseError> {
+    ensure_non_empty(field, &source.url)?;
+    ensure_non_empty(field, &source.token)?;
+    env::validate(&source.url)?;
+    env::validate(&source.token)?;
+    Ok(())
+}
+
+fn ensure_non_empty(field: &'static str, value: &str) -> Result<(), ConfigParseError> {
+    if value.trim().is_empty() {
+        return Err(ConfigParseError::EmptyField { field });
+    }
+    Ok(())
+}
+
+fn default_max_concurrent_runs() -> u32 {
+    DEFAULT_MAX_CONCURRENT_RUNS
+}
+
+fn default_max_runs_per_resource() -> u32 {
+    DEFAULT_MAX_RUNS_PER_RESOURCE
+}
+
+fn default_shell() -> String {
+    DEFAULT_SHELL.to_owned()
+}
+
+fn default_timeout_opencode() -> DurationSpec {
+    DurationSpec::from_secs(DEFAULT_OPENCODE_TIMEOUT_SECS)
+}
+
+fn default_timeout_shell() -> DurationSpec {
+    DurationSpec::from_secs(DEFAULT_SHELL_TIMEOUT_SECS)
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_concurrent_runs: default_max_concurrent_runs(),
+            max_runs_per_resource: default_max_runs_per_resource(),
+            default_shell: default_shell(),
+            default_timeout_opencode: default_timeout_opencode(),
+            default_timeout_shell: default_timeout_shell(),
+        }
+    }
+}
+
+/// Why a configuration document was rejected.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ConfigParseError {
+    /// The document is not valid YAML for the configuration schema.
+    #[error("invalid configuration: {0}")]
+    Yaml(String),
+    /// A required field was empty.
+    #[error("`{field}` must not be empty")]
+    EmptyField {
+        /// The offending field path.
+        field: &'static str,
+    },
+    /// `max_concurrent_runs` was zero.
+    #[error("`limits.max_concurrent_runs` must be at least 1")]
+    InvalidConcurrency,
+    /// `max_runs_per_resource` was zero.
+    #[error("`limits.max_runs_per_resource` must be at least 1")]
+    InvalidResourceBudget,
+    /// An environment reference was malformed.
+    #[error(transparent)]
+    Env(#[from] EnvError),
+}
+
+impl From<serde_yaml::Error> for ConfigParseError {
+    fn from(error: serde_yaml::Error) -> Self {
+        Self::Yaml(error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    const CONFIG: &str = r#"identity:
+  persona: ruche-bot
+  ignored_authors:
+    - dependabot
+  service_username: ruche-service
+sources:
+  jira:
+    url: $JIRA_URL
+    token: ${JIRA_TOKEN}
+    poll_interval: 60s
+  gitlab:
+    url: https://gitlab.example.com
+    token: $GITLAB_TOKEN
+    poll_interval: 30s
+repos:
+  - name: backend
+    path: /srv/backend
+    description: The backend service
+limits:
+  max_concurrent_runs: 2
+  max_runs_per_resource: 5
+  default_shell: bash
+  default_timeout_opencode: 1h
+  default_timeout_shell: 5m
+"#;
+
+    fn lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let table: BTreeMap<String, String> = pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect();
+        move |name: &str| table.get(name).cloned()
+    }
+
+    #[test]
+    fn parses_a_full_configuration() {
+        let config = Config::parse(CONFIG).unwrap();
+        assert_eq!(config.identity().persona(), "ruche-bot");
+        assert_eq!(
+            config.identity().ignored_authors(),
+            ["dependabot"].map(str::to_owned)
+        );
+        assert_eq!(config.identity().service_username(), Some("ruche-service"));
+
+        let jira = config.sources().jira().unwrap();
+        assert_eq!(jira.url(), "$JIRA_URL");
+        assert_eq!(jira.token(), "${JIRA_TOKEN}");
+        assert_eq!(jira.poll_interval().as_secs(), 60);
+
+        let gitlab = config.sources().gitlab().unwrap();
+        assert_eq!(gitlab.poll_interval().as_secs(), 30);
+
+        assert_eq!(config.repos().len(), 1);
+        assert_eq!(config.repos()[0].name(), "backend");
+        assert_eq!(config.repos()[0].path(), "/srv/backend");
+        assert_eq!(config.repos()[0].description(), "The backend service");
+
+        assert_eq!(config.limits().max_concurrent_runs(), 2);
+        assert_eq!(config.limits().max_runs_per_resource(), 5);
+        assert_eq!(config.limits().default_shell(), "bash");
+        assert_eq!(config.limits().default_timeout_opencode().as_secs(), 3_600);
+        assert_eq!(config.limits().default_timeout_shell().as_secs(), 300);
+    }
+
+    #[test]
+    fn applies_documented_defaults() {
+        let config = Config::parse("identity:\n  persona: bot\n").unwrap();
+        assert!(config.sources().jira().is_none());
+        assert!(config.sources().gitlab().is_none());
+        assert!(config.repos().is_empty());
+        assert_eq!(config.limits().max_concurrent_runs(), 1);
+        assert_eq!(config.limits().max_runs_per_resource(), 10);
+        assert_eq!(config.limits().default_shell(), "sh");
+        assert_eq!(config.limits().default_timeout_opencode().as_secs(), 3_600);
+        assert_eq!(config.limits().default_timeout_shell().as_secs(), 300);
+    }
+
+    #[test]
+    fn resolves_environment_references() {
+        let config = Config::parse(CONFIG).unwrap();
+        let resolved = config
+            .resolve_env(lookup(&[
+                ("JIRA_URL", "https://jira.example.com"),
+                ("JIRA_TOKEN", "jira-token"),
+                ("GITLAB_TOKEN", "gitlab-token"),
+            ]))
+            .unwrap();
+
+        assert_eq!(
+            resolved.sources().jira().unwrap().url(),
+            "https://jira.example.com"
+        );
+        assert_eq!(resolved.sources().jira().unwrap().token(), "jira-token");
+        assert_eq!(resolved.sources().gitlab().unwrap().token(), "gitlab-token");
+    }
+
+    #[test]
+    fn uses_environment_fallbacks() {
+        let yaml = r#"identity:
+  persona: bot
+sources:
+  gitlab:
+    url: ${GITLAB_URL:-https://gitlab.com}
+    token: $GITLAB_TOKEN
+    poll_interval: 30s
+"#;
+        let config = Config::parse(yaml).unwrap();
+        let resolved = config
+            .resolve_env(lookup(&[("GITLAB_TOKEN", "token")]))
+            .unwrap();
+        assert_eq!(
+            resolved.sources().gitlab().unwrap().url(),
+            "https://gitlab.com"
+        );
+    }
+
+    #[test]
+    fn reports_a_missing_environment_variable() {
+        let config = Config::parse(CONFIG).unwrap();
+        assert_eq!(
+            config.resolve_env(lookup(&[])).unwrap_err(),
+            ConfigParseError::Env(EnvError::MissingVariable {
+                name: "JIRA_URL".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_an_empty_persona() {
+        let yaml = "identity:\n  persona: \"  \"\n";
+        assert_eq!(
+            Config::parse(yaml).unwrap_err(),
+            ConfigParseError::EmptyField {
+                field: "identity.persona"
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_zero_limits() {
+        let concurrency = "identity:\n  persona: bot\nlimits:\n  max_concurrent_runs: 0\n";
+        assert_eq!(
+            Config::parse(concurrency).unwrap_err(),
+            ConfigParseError::InvalidConcurrency
+        );
+
+        let budget = "identity:\n  persona: bot\nlimits:\n  max_runs_per_resource: 0\n";
+        assert_eq!(
+            Config::parse(budget).unwrap_err(),
+            ConfigParseError::InvalidResourceBudget
+        );
+    }
+
+    #[test]
+    fn rejects_missing_identity_and_unknown_fields() {
+        assert!(matches!(
+            Config::parse("repos: []\n"),
+            Err(ConfigParseError::Yaml(_))
+        ));
+        assert!(matches!(
+            Config::parse("identity:\n  persona: bot\nextra: true\n"),
+            Err(ConfigParseError::Yaml(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_bad_environment_syntax() {
+        let yaml = r#"identity:
+  persona: bot
+sources:
+  gitlab:
+    url: https://gitlab.com
+    token: ${UNCLOSED
+    poll_interval: 30s
+"#;
+        assert!(matches!(
+            Config::parse(yaml),
+            Err(ConfigParseError::Env(EnvError::Unclosed))
+        ));
+    }
+
+    #[test]
+    fn empty_url_or_token_is_rejected() {
+        let yaml = r#"identity:
+  persona: bot
+sources:
+  jira:
+    url: ""
+    token: $JIRA_TOKEN
+    poll_interval: 60s
+"#;
+        assert_eq!(
+            Config::parse(yaml).unwrap_err(),
+            ConfigParseError::EmptyField {
+                field: "sources.jira"
+            }
+        );
+    }
+
+    #[test]
+    fn schema_is_json_serializable() {
+        let schema = Config::json_schema();
+        let json = serde_json::to_value(schema).unwrap();
+        assert!(json.get("properties").is_some());
+        assert!(json["properties"].get("identity").is_some());
+        assert!(json["properties"].get("limits").is_some());
+    }
+}
