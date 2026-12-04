@@ -1,0 +1,52 @@
+# Ruche
+
+Single-binary, hexagonal orchestrator for agentic engineering playbooks.
+Rust 2024, one Cargo package, three layers.
+
+## Commands
+
+- `just verify` — the gate: fmt check, clippy, tests, doctests.
+- `cargo test --test architecture` — layering guard only.
+- `cargo run` — the binary (currently prints its version).
+
+Toolchain is pinned in `rust-toolchain.toml` (1.95.0, rustfmt + clippy).
+
+## Layout
+
+| Path | Role |
+|---|---|
+| `src/domain/` | Pure types, invariants, state machines. No I/O. |
+| `src/app/` | Use cases; orchestrates the domain through ports. |
+| `src/adapters/` | HTTP API, SQLite, sources, harnesses. All I/O. |
+| `src/main.rs` | Wiring only: parse args, build adapters, start the app. |
+| `tests/architecture.rs` | Fails if an inner layer imports outward. |
+
+Dependencies point inward: `main -> adapters -> app -> domain`.
+
+## Invariants
+
+- `domain` and `app` never import `crate::adapters` or an I/O crate
+  (`axum`, `sqlx`, `rusqlite`, `reqwest`). The architecture test enforces it.
+- One Cargo package, one deliverable binary. Do not split crates in v1.
+- `unsafe` is forbidden. `unwrap` is denied in production code; tests may use
+  unwrap, expect and panic. Prefer typed errors with context.
+- No business logic in `main.rs`; no I/O in `domain`.
+- SQLite is owned by the daemon alone; clients go through the HTTP API.
+- Secrets are read from the environment by reference; never log or commit one.
+- Playbook config: `$ENV_VAR` only. Hooks and shell runners: environment
+  variables only, never `{{...}}`. Agent prompts: validated `{{...}}` only.
+- Parse, don't validate: an invalid Playbook must not exist in memory.
+
+## Vocabulary
+
+`GLOSSARY.md` is canonical. Use `Playbook`, `Run`, `Source`, `Candidate`,
+`ResourceKey`, `StateFingerprint`, `Hydration`, `Harness`, `Workspace`,
+`Correlation`, `Attempt`, `Cooldown`. The command is `ruche`, state lives in
+`.ruche/`, the daemon URL is `$RUCHE_URL`.
+
+## Working rules
+
+- Run `just verify` before concluding a change; fix lints, do not silence them.
+- New dependencies: mature, widely known crates only (stable, LLM-friendly).
+- Keep modules deep: small public interfaces, implementation hidden.
+- Do not create empty placeholder directories.

@@ -1,0 +1,4 @@
+# Production code denies these lints (see Cargo.toml); tests may use them freely.
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-unwrap-in-tests = true

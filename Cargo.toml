@@ -1,0 +1,20 @@
+[package]
+name = "ruche"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Playbook orchestrator for agentic engineering"
+publish = false
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "deny", priority = -1 }
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"

@@ -1,0 +1,5 @@
+/target/
+/.ruche/
+.env
+.env.*
+!.env.example
