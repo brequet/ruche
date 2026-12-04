@@ -31,6 +31,16 @@ impl ActivePhase {
             Self::HookAfter => "hook_after",
         }
     }
+
+    /// Parse a phase name written by [`ActivePhase::as_str`].
+    pub fn parse(label: &str) -> Option<Self> {
+        match label {
+            "hook_before" => Some(Self::HookBefore),
+            "executing" => Some(Self::Executing),
+            "hook_after" => Some(Self::HookAfter),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for ActivePhase {
@@ -54,6 +64,15 @@ impl FailurePhase {
         match self {
             Self::HookBefore => "hook_before",
             Self::Runner => "runner",
+        }
+    }
+
+    /// Parse a phase name written by [`FailurePhase::as_str`].
+    pub fn parse(label: &str) -> Option<Self> {
+        match label {
+            "hook_before" => Some(Self::HookBefore),
+            "runner" => Some(Self::Runner),
+            _ => None,
         }
     }
 }
@@ -668,5 +687,21 @@ mod tests {
         assert!(ended.is_terminal());
         assert_eq!(ended.ended_at(), Some(10));
         assert_eq!(ended.label(), "succeeded");
+    }
+
+    #[test]
+    fn phase_labels_round_trip() {
+        for phase in [
+            ActivePhase::HookBefore,
+            ActivePhase::Executing,
+            ActivePhase::HookAfter,
+        ] {
+            assert_eq!(ActivePhase::parse(phase.as_str()), Some(phase));
+        }
+        for phase in [FailurePhase::HookBefore, FailurePhase::Runner] {
+            assert_eq!(FailurePhase::parse(phase.as_str()), Some(phase));
+        }
+        assert_eq!(ActivePhase::parse("later"), None);
+        assert_eq!(FailurePhase::parse("hook_after"), None);
     }
 }

@@ -2,3 +2,15 @@
 //!
 //! Ports are traits declared here or in [`crate::domain`]. Implementations live
 //! in the outer adapters layer and are injected from `main.rs`.
+
+pub mod orchestrator;
+pub mod ports;
+
+pub use orchestrator::{
+    CycleOutcome, CycleRequest, OrchestratorError, evaluate_and_run_shell_playbook,
+    recover_on_startup,
+};
+pub use ports::{
+    Clock, IdGenerator, ShellCommand, ShellError, ShellOutcome, ShellPort, SourceError, SourcePort,
+    StoreError, StorePort, Workspace,
+};

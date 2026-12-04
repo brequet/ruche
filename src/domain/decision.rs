@@ -4,9 +4,11 @@
 //! the single execution slot and the history of past Runs for the same
 //! Playbook and resource. It never performs I/O.
 
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
 use super::candidate::Candidate;
 use super::run::{Run, RunState};
-use thiserror::Error;
 
 /// Limits that bound how often a Playbook may fire for one resource.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,7 +69,8 @@ pub enum TriggerPolicyError {
 }
 
 /// What the core decided for one Candidate.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TriggerDecision {
     /// Start a Run, as the given 1-based Attempt on the candidate fingerprint.
     Fire {
@@ -79,7 +82,8 @@ pub enum TriggerDecision {
 }
 
 /// Why the core decided not to fire.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SkipReason {
     /// An active Run already holds the execution slot.
     SlotBusy,

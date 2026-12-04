@@ -3,6 +3,7 @@
 //! Nothing here performs I/O or imports an adapter. The canonical vocabulary is
 //! defined in `GLOSSARY.md`; keep identifiers aligned with it.
 
+pub mod audit;
 pub mod candidate;
 pub mod config;
 pub mod decision;
@@ -13,6 +14,7 @@ pub mod playbook;
 pub mod run;
 pub mod template;
 
+pub use audit::TriggerAudit;
 pub use candidate::{Candidate, Correlation};
 pub use config::{
     Config, ConfigParseError, Identity, Limits, RepoEntry, SourceConnection, Sources,
