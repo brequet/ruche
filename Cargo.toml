@@ -7,6 +7,13 @@ description = "Playbook orchestrator for agentic engineering"
 publish = false
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+schemars = "0.8"
+thiserror = "2"
+clap = { version = "4", features = ["derive"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -1,0 +1,541 @@
+//! The pure trigger decision: should this Candidate start a Run, or not?
+//!
+//! The engine looks at the Candidate, the Playbook's limits, the current time,
+//! the single execution slot and the history of past Runs for the same
+//! Playbook and resource. It never performs I/O.
+
+use super::candidate::Candidate;
+use super::run::{Run, RunState};
+use thiserror::Error;
+
+/// Limits that bound how often a Playbook may fire for one resource.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TriggerPolicy {
+    /// Attempts allowed on one StateFingerprint.
+    pub max_attempts: u32,
+    /// Runs allowed across every StateFingerprint of one resource.
+    pub max_runs_per_resource: u32,
+    /// Minimum delay after the latest terminal Run, in seconds.
+    pub cooldown_secs: u64,
+}
+
+impl TriggerPolicy {
+    /// Build a policy, refusing limits that would make progress impossible.
+    pub fn new(
+        max_attempts: u32,
+        max_runs_per_resource: u32,
+        cooldown_secs: u64,
+    ) -> Result<Self, TriggerPolicyError> {
+        if max_attempts == 0 {
+            return Err(TriggerPolicyError::ZeroAttempts);
+        }
+        if max_runs_per_resource == 0 {
+            return Err(TriggerPolicyError::ZeroRunBudget);
+        }
+        Ok(Self {
+            max_attempts,
+            max_runs_per_resource,
+            cooldown_secs,
+        })
+    }
+
+    /// Attempts allowed on one StateFingerprint.
+    pub const fn max_attempts(self) -> u32 {
+        self.max_attempts
+    }
+
+    /// Runs allowed across every StateFingerprint of one resource.
+    pub const fn max_runs_per_resource(self) -> u32 {
+        self.max_runs_per_resource
+    }
+
+    /// Minimum delay after the latest terminal Run.
+    pub const fn cooldown_secs(self) -> u64 {
+        self.cooldown_secs
+    }
+}
+
+/// Why a policy is unusable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum TriggerPolicyError {
+    /// `max_attempts` was zero.
+    #[error("max_attempts must be at least 1")]
+    ZeroAttempts,
+    /// `max_runs_per_resource` was zero.
+    #[error("max_runs_per_resource must be at least 1")]
+    ZeroRunBudget,
+}
+
+/// What the core decided for one Candidate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TriggerDecision {
+    /// Start a Run, as the given 1-based Attempt on the candidate fingerprint.
+    Fire {
+        /// Attempt number for the current StateFingerprint.
+        attempt: u32,
+    },
+    /// Do not start a Run, for the given reason.
+    Skip(SkipReason),
+}
+
+/// Why the core decided not to fire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkipReason {
+    /// An active Run already holds the execution slot.
+    SlotBusy,
+    /// This StateFingerprint already produced a successful Run.
+    ///
+    /// A Run that completed with a failed `after_success` hook counts: the
+    /// agent already did its work and must not be retried.
+    AlreadySucceeded,
+    /// This StateFingerprint was cancelled by a human.
+    Cancelled,
+    /// Failed and timed-out Attempts on this StateFingerprint reached the cap.
+    AttemptsExhausted {
+        /// Attempts already consumed.
+        attempts: u32,
+        /// Attempts allowed.
+        max_attempts: u32,
+    },
+    /// The resource already consumed its whole Run budget.
+    ResourceBudgetExhausted {
+        /// Non-interrupted Runs already recorded for the resource.
+        total_runs: u32,
+        /// Runs allowed for the resource.
+        max_runs_per_resource: u32,
+    },
+    /// The latest terminal Run is too recent.
+    InCooldown {
+        /// Earliest time, in seconds since the epoch, when firing is allowed.
+        until: u64,
+    },
+}
+
+/// Decide whether to fire, in this order:
+///
+/// 1. the execution slot is free;
+/// 2. the current StateFingerprint did not already succeed or get cancelled;
+/// 3. its failed Attempts are below `max_attempts`;
+/// 4. the resource still has Run budget;
+/// 5. the Cooldown after the latest terminal Run has elapsed.
+///
+/// A new StateFingerprint starts a fresh Attempt count. An `Interrupted` Run
+/// consumes neither an Attempt nor Run budget.
+pub fn decide(
+    candidate: &Candidate,
+    policy: TriggerPolicy,
+    now: u64,
+    has_active_run: bool,
+    history: &[Run],
+) -> TriggerDecision {
+    let mut scoped: Vec<&Run> = history
+        .iter()
+        .filter(|run| run.resource_key() == &candidate.resource_key)
+        .collect();
+    scoped.sort_by_key(|run| run.started_at());
+
+    if has_active_run || scoped.iter().any(|run| run.state().is_active()) {
+        return TriggerDecision::Skip(SkipReason::SlotBusy);
+    }
+
+    let same_fingerprint: Vec<&Run> = scoped
+        .iter()
+        .copied()
+        .filter(|run| run.state_fingerprint() == &candidate.state_fingerprint)
+        .collect();
+
+    match latest_terminal(&same_fingerprint).map(|run| run.state()) {
+        Some(RunState::Succeeded { .. } | RunState::CompletedWithHookError { .. }) => {
+            return TriggerDecision::Skip(SkipReason::AlreadySucceeded);
+        }
+        Some(RunState::Cancelled { .. }) => {
+            return TriggerDecision::Skip(SkipReason::Cancelled);
+        }
+        _ => {}
+    }
+
+    let attempts = same_fingerprint
+        .iter()
+        .filter(|run| {
+            matches!(
+                run.state(),
+                RunState::Failed { .. } | RunState::TimedOut { .. }
+            )
+        })
+        .count() as u32;
+    if attempts >= policy.max_attempts {
+        return TriggerDecision::Skip(SkipReason::AttemptsExhausted {
+            attempts,
+            max_attempts: policy.max_attempts,
+        });
+    }
+
+    let total_runs = scoped
+        .iter()
+        .filter(|run| !matches!(run.state(), RunState::Interrupted { .. }))
+        .count() as u32;
+    if total_runs >= policy.max_runs_per_resource {
+        return TriggerDecision::Skip(SkipReason::ResourceBudgetExhausted {
+            total_runs,
+            max_runs_per_resource: policy.max_runs_per_resource,
+        });
+    }
+
+    if let Some(run) = latest_terminal(&scoped)
+        && let Some(ended_at) = run.state().ended_at()
+        && now.saturating_sub(ended_at) < policy.cooldown_secs
+    {
+        return TriggerDecision::Skip(SkipReason::InCooldown {
+            until: ended_at.saturating_add(policy.cooldown_secs),
+        });
+    }
+
+    TriggerDecision::Fire {
+        attempt: attempts + 1,
+    }
+}
+
+fn latest_terminal<'a>(runs: &[&'a Run]) -> Option<&'a Run> {
+    runs.iter()
+        .rev()
+        .copied()
+        .find(|run| run.state().is_terminal())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::domain::ids::{ResourceKey, RunId, StateFingerprint};
+    use crate::domain::run::{ActivePhase, FailurePhase, Run, RunSpec, RunState, StartPhase};
+
+    fn key() -> ResourceKey {
+        ResourceKey::jira("SAM-1").unwrap()
+    }
+
+    fn candidate(fingerprint: &str) -> Candidate {
+        Candidate::new(
+            key(),
+            StateFingerprint::new(fingerprint).unwrap(),
+            vec!["ci_failed".to_owned()],
+            BTreeMap::new(),
+            String::new(),
+        )
+    }
+
+    fn policy(max_attempts: u32, max_runs: u32, cooldown_secs: u64) -> TriggerPolicy {
+        TriggerPolicy::new(max_attempts, max_runs, cooldown_secs).unwrap()
+    }
+
+    fn run(sequence: usize, fingerprint: &str, state: RunState) -> Run {
+        let resource = key();
+        Run::restore(
+            RunSpec {
+                id: RunId::new(format!("run-{sequence}")).unwrap(),
+                playbook: "implement-ticket",
+                runner_kind: "opencode",
+                harness_session_id: None,
+                resource_key: resource,
+                state_fingerprint: StateFingerprint::new(fingerprint).unwrap(),
+                started_at: 100 + sequence as u64,
+            },
+            state,
+        )
+    }
+
+    fn failed(sequence: usize, fingerprint: &str) -> Run {
+        run(
+            sequence,
+            fingerprint,
+            RunState::Failed {
+                ended_at: 200,
+                phase: FailurePhase::Runner,
+                error: "boom".to_owned(),
+            },
+        )
+    }
+
+    fn timed_out(sequence: usize, fingerprint: &str) -> Run {
+        run(
+            sequence,
+            fingerprint,
+            RunState::TimedOut {
+                ended_at: 200,
+                phase: FailurePhase::Runner,
+            },
+        )
+    }
+
+    fn succeeded(sequence: usize, fingerprint: &str) -> Run {
+        run(
+            sequence,
+            fingerprint,
+            RunState::Succeeded {
+                ended_at: 200,
+                summary: None,
+            },
+        )
+    }
+
+    fn terminal_at(sequence: usize, fingerprint: &str, started_at: u64, state: RunState) -> Run {
+        Run::restore(
+            RunSpec {
+                id: RunId::new(format!("run-{sequence}")).unwrap(),
+                playbook: "implement-ticket",
+                runner_kind: "opencode",
+                harness_session_id: None,
+                resource_key: key(),
+                state_fingerprint: StateFingerprint::new(fingerprint).unwrap(),
+                started_at,
+            },
+            state,
+        )
+    }
+
+    #[test]
+    fn fires_first_attempt_for_a_new_fingerprint() {
+        let decision = decide(&candidate("fp-a"), policy(3, 10, 0), 1_000, false, &[]);
+        assert_eq!(decision, TriggerDecision::Fire { attempt: 1 });
+    }
+
+    #[test]
+    fn fires_a_second_attempt_after_one_failure() {
+        let history = [failed(1, "fp-a")];
+        let decision = decide(&candidate("fp-a"), policy(3, 10, 0), 1_000, false, &history);
+        assert_eq!(decision, TriggerDecision::Fire { attempt: 2 });
+    }
+
+    #[test]
+    fn fires_a_third_attempt_after_failure_and_timeout() {
+        let history = [failed(1, "fp-a"), timed_out(2, "fp-a")];
+        let decision = decide(&candidate("fp-a"), policy(3, 10, 0), 1_000, false, &history);
+        assert_eq!(decision, TriggerDecision::Fire { attempt: 3 });
+    }
+
+    #[test]
+    fn skips_when_attempts_are_exhausted() {
+        let history = [failed(1, "fp-a"), timed_out(2, "fp-a"), failed(3, "fp-a")];
+        let decision = decide(&candidate("fp-a"), policy(3, 10, 0), 1_000, false, &history);
+        assert_eq!(
+            decision,
+            TriggerDecision::Skip(SkipReason::AttemptsExhausted {
+                attempts: 3,
+                max_attempts: 3
+            })
+        );
+    }
+
+    #[test]
+    fn a_single_attempt_budget_is_exhausted_by_one_failure() {
+        let history = [failed(1, "fp-a")];
+        let decision = decide(&candidate("fp-a"), policy(1, 10, 0), 1_000, false, &history);
+        assert_eq!(
+            decision,
+            TriggerDecision::Skip(SkipReason::AttemptsExhausted {
+                attempts: 1,
+                max_attempts: 1
+            })
+        );
+    }
+
+    #[test]
+    fn skips_an_already_succeeded_fingerprint() {
+        let history = [succeeded(1, "fp-a")];
+        let decision = decide(&candidate("fp-a"), policy(3, 10, 0), 1_000, false, &history);
+        assert_eq!(
+            decision,
+            TriggerDecision::Skip(SkipReason::AlreadySucceeded)
+        );
+    }
+
+    #[test]
+    fn a_hook_error_does_not_retry_the_agent() {
+        let history = [run(
+            1,
+            "fp-a",
+            RunState::CompletedWithHookError {
+                ended_at: 200,
+                summary: None,
+                hook_error: "after_success exited 1".to_owned(),
+            },
+        )];
+        let decision = decide(&candidate("fp-a"), policy(3, 10, 0), 1_000, false, &history);
+        assert_eq!(
+            decision,
+            TriggerDecision::Skip(SkipReason::AlreadySucceeded)
+        );
+    }
+
+    #[test]
+    fn skips_a_cancelled_fingerprint() {
+        let history = [run(1, "fp-a", RunState::Cancelled { ended_at: 200 })];
+        let decision = decide(&candidate("fp-a"), policy(3, 10, 0), 1_000, false, &history);
+        assert_eq!(decision, TriggerDecision::Skip(SkipReason::Cancelled));
+    }
+
+    #[test]
+    fn a_cancelled_run_does_not_consume_an_attempt_on_another_fingerprint() {
+        let history = [run(1, "fp-a", RunState::Cancelled { ended_at: 200 })];
+        let decision = decide(&candidate("fp-b"), policy(3, 10, 0), 1_000, false, &history);
+        assert_eq!(decision, TriggerDecision::Fire { attempt: 1 });
+    }
+
+    #[test]
+    fn a_new_fingerprint_resets_the_attempt_count() {
+        let history = [failed(1, "fp-a"), succeeded(2, "fp-a")];
+        let decision = decide(&candidate("fp-b"), policy(3, 10, 0), 1_000, false, &history);
+        assert_eq!(decision, TriggerDecision::Fire { attempt: 1 });
+    }
+
+    #[test]
+    fn an_interrupted_run_does_not_consume_an_attempt() {
+        let history = [run(1, "fp-a", RunState::Interrupted { ended_at: 200 })];
+        let decision = decide(&candidate("fp-a"), policy(3, 10, 0), 1_000, false, &history);
+        assert_eq!(decision, TriggerDecision::Fire { attempt: 1 });
+    }
+
+    #[test]
+    fn skips_when_the_execution_slot_is_busy() {
+        let decision = decide(&candidate("fp-a"), policy(3, 10, 0), 1_000, true, &[]);
+        assert_eq!(decision, TriggerDecision::Skip(SkipReason::SlotBusy));
+    }
+
+    #[test]
+    fn skips_when_the_history_holds_an_active_run() {
+        let history = [run(
+            1,
+            "fp-a",
+            RunState::Active {
+                phase: ActivePhase::Executing,
+            },
+        )];
+        let decision = decide(&candidate("fp-a"), policy(3, 10, 0), 1_000, false, &history);
+        assert_eq!(decision, TriggerDecision::Skip(SkipReason::SlotBusy));
+    }
+
+    #[test]
+    fn skips_when_the_resource_budget_is_exhausted() {
+        let history = [succeeded(1, "fp-a"), succeeded(2, "fp-b")];
+        let decision = decide(&candidate("fp-c"), policy(3, 2, 0), 1_000, false, &history);
+        assert_eq!(
+            decision,
+            TriggerDecision::Skip(SkipReason::ResourceBudgetExhausted {
+                total_runs: 2,
+                max_runs_per_resource: 2
+            })
+        );
+    }
+
+    #[test]
+    fn interrupted_runs_do_not_consume_the_resource_budget() {
+        let history = [
+            run(1, "fp-a", RunState::Interrupted { ended_at: 200 }),
+            failed(2, "fp-a"),
+        ];
+        let decision = decide(&candidate("fp-a"), policy(3, 2, 0), 1_000, false, &history);
+        assert_eq!(decision, TriggerDecision::Fire { attempt: 2 });
+    }
+
+    #[test]
+    fn skips_during_the_cooldown() {
+        let history = [succeeded(1, "fp-a")];
+        let decision = decide(&candidate("fp-b"), policy(3, 10, 60), 250, false, &history);
+        assert_eq!(
+            decision,
+            TriggerDecision::Skip(SkipReason::InCooldown { until: 260 })
+        );
+    }
+
+    #[test]
+    fn fires_once_the_cooldown_elapsed() {
+        let history = [succeeded(1, "fp-a")];
+        let decision = decide(&candidate("fp-b"), policy(3, 10, 60), 260, false, &history);
+        assert_eq!(decision, TriggerDecision::Fire { attempt: 1 });
+    }
+
+    #[test]
+    fn cooldown_uses_the_latest_terminal_run() {
+        let older = terminal_at(
+            1,
+            "fp-a",
+            10,
+            RunState::Succeeded {
+                ended_at: 20,
+                summary: None,
+            },
+        );
+        let newer = terminal_at(2, "fp-b", 100, RunState::Interrupted { ended_at: 150 });
+        let decision = decide(
+            &candidate("fp-c"),
+            policy(3, 10, 100),
+            200,
+            false,
+            &[older, newer],
+        );
+        assert_eq!(
+            decision,
+            TriggerDecision::Skip(SkipReason::InCooldown { until: 250 })
+        );
+    }
+
+    #[test]
+    fn ignores_runs_of_another_resource() {
+        let other = ResourceKey::gitlab_mr("group/project", 7).unwrap();
+        let history = [Run::restore(
+            RunSpec {
+                id: RunId::new("run-other").unwrap(),
+                playbook: "implement-ticket",
+                runner_kind: "opencode",
+                harness_session_id: None,
+                resource_key: other,
+                state_fingerprint: StateFingerprint::new("fp-a").unwrap(),
+                started_at: 100,
+            },
+            RunState::Succeeded {
+                ended_at: 200,
+                summary: None,
+            },
+        )];
+        let decision = decide(&candidate("fp-a"), policy(3, 10, 0), 1_000, false, &history);
+        assert_eq!(decision, TriggerDecision::Fire { attempt: 1 });
+    }
+
+    #[test]
+    fn start_phase_is_usable_from_a_decision_test() {
+        let mut run = Run::start(
+            RunSpec {
+                id: RunId::new("run-x").unwrap(),
+                playbook: "implement-ticket",
+                runner_kind: "opencode",
+                harness_session_id: None,
+                resource_key: key(),
+                state_fingerprint: StateFingerprint::new("fp-a").unwrap(),
+                started_at: 1,
+            },
+            StartPhase::HookBefore,
+        );
+        run.enter_executing().unwrap();
+        assert_eq!(run.state().phase(), Some(ActivePhase::Executing));
+    }
+
+    #[test]
+    fn policies_refuse_zero_limits() {
+        assert_eq!(
+            TriggerPolicy::new(0, 10, 0),
+            Err(TriggerPolicyError::ZeroAttempts)
+        );
+        assert_eq!(
+            TriggerPolicy::new(3, 0, 0),
+            Err(TriggerPolicyError::ZeroRunBudget)
+        );
+    }
+
+    #[test]
+    fn policy_getters_expose_the_limits() {
+        let policy = policy(2, 5, 30);
+        assert_eq!(policy.max_attempts(), 2);
+        assert_eq!(policy.max_runs_per_resource(), 5);
+        assert_eq!(policy.cooldown_secs(), 30);
+    }
+}

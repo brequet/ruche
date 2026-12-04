@@ -1,0 +1,346 @@
+//! Canonical identities: resources, state fingerprints and run ids.
+
+use std::fmt;
+use std::str::FromStr;
+
+use thiserror::Error;
+
+/// Namespaces whose canonical form contains a colon of their own.
+const KNOWN_NAMESPACES: [&str; 3] = ["gitlab:mr", "jira", "cron"];
+
+/// Canonical, source-owned identity of a resource: `jira:<key>`,
+/// `gitlab:mr:<path>!<iid>` or `cron:<playbook>`.
+///
+/// A `ResourceKey` is always a valid `<namespace>:<id>` pair; it can only be
+/// created through the constructors or through fallible parsing.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ResourceKey {
+    namespace: String,
+    id: String,
+}
+
+impl ResourceKey {
+    /// A Jira issue key, such as `SAM-123`.
+    pub fn jira(key: impl Into<String>) -> Result<Self, ResourceKeyError> {
+        Self::new("jira", key.into())
+    }
+
+    /// A merge request in a GitLab project path, such as `group/project!42`.
+    pub fn gitlab_mr(path: impl Into<String>, iid: u64) -> Result<Self, ResourceKeyError> {
+        let path = path.into();
+        if path.is_empty() {
+            return Err(ResourceKeyError::EmptyId);
+        }
+        Self::new("gitlab:mr", format!("{path}!{iid}"))
+    }
+
+    /// A cron trigger owned by one Playbook.
+    pub fn cron(playbook: impl Into<String>) -> Result<Self, ResourceKeyError> {
+        Self::new("cron", playbook.into())
+    }
+
+    fn new(namespace: impl Into<String>, id: impl Into<String>) -> Result<Self, ResourceKeyError> {
+        let namespace = namespace.into();
+        let id = id.into();
+        if namespace.is_empty() {
+            return Err(ResourceKeyError::EmptyNamespace);
+        }
+        if id.is_empty() {
+            return Err(ResourceKeyError::EmptyId);
+        }
+        if !is_token(&namespace) || !is_token(&id) {
+            return Err(ResourceKeyError::InvalidCharacter);
+        }
+        Ok(Self { namespace, id })
+    }
+
+    /// The source namespace, such as `jira`, `gitlab:mr` or `cron`.
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    /// The source-owned identifier inside the namespace.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl fmt::Display for ResourceKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}:{}", self.namespace, self.id)
+    }
+}
+
+impl FromStr for ResourceKey {
+    type Err = ResourceKeyError;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        let (namespace, id) = split(input).ok_or(ResourceKeyError::MissingSeparator)?;
+        Self::new(namespace, id)
+    }
+}
+
+impl TryFrom<String> for ResourceKey {
+    type Error = ResourceKeyError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+impl TryFrom<&str> for ResourceKey {
+    type Error = ResourceKeyError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+/// Split a canonical key into its namespace and id, preferring the known
+/// namespaces that themselves contain a colon.
+fn split(input: &str) -> Option<(&str, &str)> {
+    for namespace in KNOWN_NAMESPACES {
+        if let Some(rest) = input
+            .strip_prefix(namespace)
+            .and_then(|rest| rest.strip_prefix(':'))
+        {
+            return Some((namespace, rest));
+        }
+    }
+    input.split_once(':')
+}
+
+/// Values used as tokens must be non-empty and free of whitespace and control
+/// characters.
+fn is_token(value: &str) -> bool {
+    !value.is_empty() && !value.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// Why a string is not a valid [`ResourceKey`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ResourceKeyError {
+    /// The input had no `:` at all.
+    #[error("a resource key must look like `<namespace>:<id>`")]
+    MissingSeparator,
+    /// The part before the `:` was empty.
+    #[error("a resource key namespace must not be empty")]
+    EmptyNamespace,
+    /// The part after the `:` was empty.
+    #[error("a resource key id must not be empty")]
+    EmptyId,
+    /// The value contained whitespace or control characters.
+    #[error("a resource key must not contain whitespace or control characters")]
+    InvalidCharacter,
+}
+
+/// Hash of the observed state that matters for triggering.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StateFingerprint(String);
+
+impl StateFingerprint {
+    /// Validate a fingerprint.
+    pub fn new(value: impl Into<String>) -> Result<Self, StateFingerprintError> {
+        let value = value.into();
+        if value.is_empty() {
+            return Err(StateFingerprintError::Empty);
+        }
+        if !is_token(&value) {
+            return Err(StateFingerprintError::InvalidCharacter);
+        }
+        Ok(Self(value))
+    }
+
+    /// The fingerprint as a string.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for StateFingerprint {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl FromStr for StateFingerprint {
+    type Err = StateFingerprintError;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        Self::new(input)
+    }
+}
+
+impl TryFrom<String> for StateFingerprint {
+    type Error = StateFingerprintError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+/// Why a string is not a valid [`StateFingerprint`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum StateFingerprintError {
+    /// The fingerprint was empty.
+    #[error("a state fingerprint must not be empty")]
+    Empty,
+    /// The fingerprint contained whitespace or control characters.
+    #[error("a state fingerprint must not contain whitespace or control characters")]
+    InvalidCharacter,
+}
+
+/// Identifier of one Run.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RunId(String);
+
+impl RunId {
+    /// Validate a run id.
+    pub fn new(value: impl Into<String>) -> Result<Self, RunIdError> {
+        let value = value.into();
+        if value.is_empty() {
+            return Err(RunIdError::Empty);
+        }
+        if !is_token(&value) {
+            return Err(RunIdError::InvalidCharacter);
+        }
+        Ok(Self(value))
+    }
+
+    /// The id as a string.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for RunId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl FromStr for RunId {
+    type Err = RunIdError;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        Self::new(input)
+    }
+}
+
+impl TryFrom<String> for RunId {
+    type Error = RunIdError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+/// Why a string is not a valid [`RunId`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum RunIdError {
+    /// The id was empty.
+    #[error("a run id must not be empty")]
+    Empty,
+    /// The id contained whitespace or control characters.
+    #[error("a run id must not contain whitespace or control characters")]
+    InvalidCharacter,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_canonical_keys() {
+        assert_eq!(
+            ResourceKey::jira("SAM-123").unwrap().to_string(),
+            "jira:SAM-123"
+        );
+        assert_eq!(
+            ResourceKey::gitlab_mr("group/project", 42)
+                .unwrap()
+                .to_string(),
+            "gitlab:mr:group/project!42"
+        );
+        assert_eq!(
+            ResourceKey::cron("implement-ticket").unwrap().to_string(),
+            "cron:implement-ticket"
+        );
+    }
+
+    #[test]
+    fn parses_canonical_keys() {
+        let key: ResourceKey = "jira:SAM-123".parse().unwrap();
+        assert_eq!(key.namespace(), "jira");
+        assert_eq!(key.id(), "SAM-123");
+
+        let key: ResourceKey = "gitlab:mr:group/project!42".parse().unwrap();
+        assert_eq!(key.namespace(), "gitlab:mr");
+        assert_eq!(key.id(), "group/project!42");
+
+        let key: ResourceKey = "cron:nightly".parse().unwrap();
+        assert_eq!(key.namespace(), "cron");
+        assert_eq!(key.id(), "nightly");
+
+        let key = ResourceKey::try_from(String::from("jira:SAM-9")).unwrap();
+        assert_eq!(key.to_string(), "jira:SAM-9");
+    }
+
+    #[test]
+    fn rejects_invalid_keys() {
+        assert_eq!(
+            "jira".parse::<ResourceKey>(),
+            Err(ResourceKeyError::MissingSeparator)
+        );
+        assert_eq!(
+            ":SAM-1".parse::<ResourceKey>(),
+            Err(ResourceKeyError::EmptyNamespace)
+        );
+        assert_eq!(
+            "jira:".parse::<ResourceKey>(),
+            Err(ResourceKeyError::EmptyId)
+        );
+        assert_eq!(
+            "jira:SAM 1".parse::<ResourceKey>(),
+            Err(ResourceKeyError::InvalidCharacter)
+        );
+        assert_eq!(
+            ResourceKey::jira("").unwrap_err(),
+            ResourceKeyError::EmptyId
+        );
+        assert_eq!(
+            ResourceKey::gitlab_mr("", 1).unwrap_err(),
+            ResourceKeyError::EmptyId
+        );
+        assert_eq!(
+            ResourceKey::gitlab_mr("group /project", 1).unwrap_err(),
+            ResourceKeyError::InvalidCharacter
+        );
+    }
+
+    #[test]
+    fn validates_fingerprints() {
+        assert_eq!(StateFingerprint::new("abc123").unwrap().as_str(), "abc123");
+        assert_eq!(
+            StateFingerprint::new("").unwrap_err(),
+            StateFingerprintError::Empty
+        );
+        assert_eq!(
+            StateFingerprint::new("a b").unwrap_err(),
+            StateFingerprintError::InvalidCharacter
+        );
+        assert_eq!(
+            "deadbeef".parse::<StateFingerprint>().unwrap().to_string(),
+            "deadbeef"
+        );
+    }
+
+    #[test]
+    fn validates_run_ids() {
+        assert_eq!(RunId::new("run-1").unwrap().as_str(), "run-1");
+        assert_eq!(RunId::new("").unwrap_err(), RunIdError::Empty);
+        assert_eq!(
+            RunId::new("run 1").unwrap_err(),
+            RunIdError::InvalidCharacter
+        );
+    }
+}

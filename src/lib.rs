@@ -6,7 +6,7 @@
 //! main -> adapters -> app -> domain
 //! ```
 //!
-//! - [`domain`] holds pure types and rules. No I/O, no external crates.
+//! - [`domain`] holds pure types and rules. No I/O, no adapter.
 //! - [`app`] orchestrates use cases through ports declared inward.
 //! - [`adapters`] implements those ports (HTTP, SQLite, harnesses, sources).
 //!

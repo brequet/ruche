@@ -1,0 +1,672 @@
+//! The Run state machine.
+//!
+//! A Run is active while it works and ends in exactly one terminal state.
+//! Transitions are methods: an impossible transition is a typed error, and an
+//! active phase that cannot exist after the Run ended simply is not
+//! representable.
+
+use std::fmt;
+
+use thiserror::Error;
+
+use super::ids::{ResourceKey, RunId, StateFingerprint};
+
+/// Where an active Run currently is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ActivePhase {
+    /// Running the `before` hook, or starting the runner when there is none.
+    HookBefore,
+    /// The runner (agent prompt or shell script) is executing.
+    Executing,
+    /// Running the `after_success` hook.
+    HookAfter,
+}
+
+impl ActivePhase {
+    /// The phase name as it appears in logs and storage.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HookBefore => "hook_before",
+            Self::Executing => "executing",
+            Self::HookAfter => "hook_after",
+        }
+    }
+}
+
+impl fmt::Display for ActivePhase {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// The phase a `Failed` or `TimedOut` Run was in when it stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FailurePhase {
+    /// The `before` hook failed or timed out.
+    HookBefore,
+    /// The runner failed or timed out.
+    Runner,
+}
+
+impl FailurePhase {
+    /// The phase name as it appears in logs and storage.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HookBefore => "hook_before",
+            Self::Runner => "runner",
+        }
+    }
+}
+
+impl fmt::Display for FailurePhase {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// The initial active phase a Run may start in.
+///
+/// A Run starts at the `before` hook or directly in the runner; it can never
+/// start after its own success hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StartPhase {
+    /// Start by running the `before` hook.
+    HookBefore,
+    /// Start directly in the runner.
+    Executing,
+}
+
+impl StartPhase {
+    /// The matching active phase.
+    pub const fn as_active_phase(self) -> ActivePhase {
+        match self {
+            Self::HookBefore => ActivePhase::HookBefore,
+            Self::Executing => ActivePhase::Executing,
+        }
+    }
+}
+
+/// The state of one Run. An active Run has no end time; a terminal Run has
+/// exactly one end time and a discriminator for why it ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunState {
+    /// The Run is still working.
+    Active {
+        /// The phase it is in.
+        phase: ActivePhase,
+    },
+    /// The runner succeeded and the success hook either passed or was absent.
+    Succeeded {
+        /// When the Run ended, in seconds since the epoch.
+        ended_at: u64,
+        /// Optional one-line outcome reported by the runner.
+        summary: Option<String>,
+    },
+    /// The runner succeeded but the `after_success` hook failed.
+    ///
+    /// The agent is not retried: its work is already done.
+    CompletedWithHookError {
+        /// When the Run ended, in seconds since the epoch.
+        ended_at: u64,
+        /// Optional one-line outcome reported by the runner.
+        summary: Option<String>,
+        /// Why the `after_success` hook failed.
+        hook_error: String,
+    },
+    /// The Run failed and may be retried up to the Playbook's `max_attempts`.
+    Failed {
+        /// When the Run ended, in seconds since the epoch.
+        ended_at: u64,
+        /// The phase that failed.
+        phase: FailurePhase,
+        /// The failure message.
+        error: String,
+    },
+    /// The Run exceeded its timeout and may be retried up to `max_attempts`.
+    TimedOut {
+        /// When the Run ended, in seconds since the epoch.
+        ended_at: u64,
+        /// The phase that timed out.
+        phase: FailurePhase,
+    },
+    /// The daemon stopped while the Run was active.
+    ///
+    /// The slot is released and the Run may be retried; it does not consume a
+    /// failed Attempt.
+    Interrupted {
+        /// When the Run was recovered, in seconds since the epoch.
+        ended_at: u64,
+    },
+    /// A human cancelled the Run. It is not retried.
+    Cancelled {
+        /// When the Run ended, in seconds since the epoch.
+        ended_at: u64,
+    },
+}
+
+impl RunState {
+    /// Is the Run still working?
+    pub const fn is_active(&self) -> bool {
+        matches!(self, Self::Active { .. })
+    }
+
+    /// Has the Run ended?
+    pub const fn is_terminal(&self) -> bool {
+        !self.is_active()
+    }
+
+    /// The active phase, when the Run is active.
+    pub const fn phase(&self) -> Option<ActivePhase> {
+        match self {
+            Self::Active { phase } => Some(*phase),
+            _ => None,
+        }
+    }
+
+    /// When the Run ended, when it has ended.
+    pub const fn ended_at(&self) -> Option<u64> {
+        match self {
+            Self::Active { .. } => None,
+            Self::Succeeded { ended_at, .. }
+            | Self::CompletedWithHookError { ended_at, .. }
+            | Self::Failed { ended_at, .. }
+            | Self::TimedOut { ended_at, .. }
+            | Self::Interrupted { ended_at }
+            | Self::Cancelled { ended_at } => Some(*ended_at),
+        }
+    }
+
+    /// A stable label for the state, for logs and storage.
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::Active { .. } => "active",
+            Self::Succeeded { .. } => "succeeded",
+            Self::CompletedWithHookError { .. } => "completed_with_hook_error",
+            Self::Failed { .. } => "failed",
+            Self::TimedOut { .. } => "timed_out",
+            Self::Interrupted { .. } => "interrupted",
+            Self::Cancelled { .. } => "cancelled",
+        }
+    }
+}
+
+/// Everything needed to assemble a Run.
+#[derive(Debug, Clone)]
+pub struct RunSpec<'a> {
+    /// Identity of this Run.
+    pub id: RunId,
+    /// Playbook name.
+    pub playbook: &'a str,
+    /// Runner kind, such as `opencode` or `shell`.
+    pub runner_kind: &'a str,
+    /// Session id inside the Harness, once known.
+    pub harness_session_id: Option<&'a str>,
+    /// Resource the Run works on.
+    pub resource_key: ResourceKey,
+    /// Observed state that triggered the Run.
+    pub state_fingerprint: StateFingerprint,
+    /// When the Run started, in seconds since the epoch.
+    pub started_at: u64,
+}
+
+/// One execution of a Playbook against one resource.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Run {
+    id: RunId,
+    playbook: String,
+    runner_kind: String,
+    harness_session_id: Option<String>,
+    resource_key: ResourceKey,
+    state_fingerprint: StateFingerprint,
+    started_at: u64,
+    state: RunState,
+}
+
+impl Run {
+    /// Start a Run in one of its valid initial phases.
+    pub fn start(spec: RunSpec<'_>, phase: StartPhase) -> Self {
+        Self::restore(
+            spec,
+            RunState::Active {
+                phase: phase.as_active_phase(),
+            },
+        )
+    }
+
+    /// Rebuild a Run from persisted fields, including a terminal state.
+    pub fn restore(spec: RunSpec<'_>, state: RunState) -> Self {
+        Self {
+            id: spec.id,
+            playbook: spec.playbook.to_owned(),
+            runner_kind: spec.runner_kind.to_owned(),
+            harness_session_id: spec.harness_session_id.map(str::to_owned),
+            resource_key: spec.resource_key,
+            state_fingerprint: spec.state_fingerprint,
+            started_at: spec.started_at,
+            state,
+        }
+    }
+
+    /// Identity of this Run.
+    pub fn id(&self) -> &RunId {
+        &self.id
+    }
+
+    /// The Playbook this Run executes.
+    pub fn playbook(&self) -> &str {
+        &self.playbook
+    }
+
+    /// The runner kind, such as `opencode` or `shell`.
+    pub fn runner_kind(&self) -> &str {
+        &self.runner_kind
+    }
+
+    /// The Harness session, once one exists.
+    pub fn harness_session_id(&self) -> Option<&str> {
+        self.harness_session_id.as_deref()
+    }
+
+    /// The resource this Run works on.
+    pub fn resource_key(&self) -> &ResourceKey {
+        &self.resource_key
+    }
+
+    /// The observed state that triggered this Run.
+    pub fn state_fingerprint(&self) -> &StateFingerprint {
+        &self.state_fingerprint
+    }
+
+    /// When the Run started, in seconds since the epoch.
+    pub fn started_at(&self) -> u64 {
+        self.started_at
+    }
+
+    /// The current state.
+    pub fn state(&self) -> &RunState {
+        &self.state
+    }
+
+    /// Has the Run ended?
+    pub fn is_terminal(&self) -> bool {
+        self.state.is_terminal()
+    }
+
+    /// Advance from the `before` hook to the runner.
+    pub fn enter_executing(&mut self) -> Result<(), RunError> {
+        match self.active_phase()? {
+            ActivePhase::HookBefore => {
+                self.state = RunState::Active {
+                    phase: ActivePhase::Executing,
+                };
+                Ok(())
+            }
+            actual => Err(RunError::UnexpectedPhase {
+                expected: ActivePhase::HookBefore,
+                actual,
+            }),
+        }
+    }
+
+    /// Advance from the runner to the `after_success` hook.
+    pub fn enter_hook_after(&mut self) -> Result<(), RunError> {
+        match self.active_phase()? {
+            ActivePhase::Executing => {
+                self.state = RunState::Active {
+                    phase: ActivePhase::HookAfter,
+                };
+                Ok(())
+            }
+            actual => Err(RunError::UnexpectedPhase {
+                expected: ActivePhase::Executing,
+                actual,
+            }),
+        }
+    }
+
+    /// End the Run as succeeded, from the runner or its success hook.
+    pub fn succeed(&mut self, ended_at: u64, summary: Option<String>) -> Result<(), RunError> {
+        match self.active_phase()? {
+            ActivePhase::Executing | ActivePhase::HookAfter => {
+                self.state = RunState::Succeeded { ended_at, summary };
+                Ok(())
+            }
+            actual @ ActivePhase::HookBefore => Err(RunError::UnexpectedPhase {
+                expected: ActivePhase::Executing,
+                actual,
+            }),
+        }
+    }
+
+    /// End the Run as succeeded by the runner but failed by the success hook.
+    ///
+    /// Only reachable from the success hook: the hook must have run to fail.
+    pub fn complete_with_hook_error(
+        &mut self,
+        ended_at: u64,
+        summary: Option<String>,
+        hook_error: impl Into<String>,
+    ) -> Result<(), RunError> {
+        match self.active_phase()? {
+            ActivePhase::HookAfter => {
+                self.state = RunState::CompletedWithHookError {
+                    ended_at,
+                    summary,
+                    hook_error: hook_error.into(),
+                };
+                Ok(())
+            }
+            actual => Err(RunError::UnexpectedPhase {
+                expected: ActivePhase::HookAfter,
+                actual,
+            }),
+        }
+    }
+
+    /// End the Run as failed in a phase that matches its active phase.
+    pub fn fail(
+        &mut self,
+        ended_at: u64,
+        phase: FailurePhase,
+        error: impl Into<String>,
+    ) -> Result<(), RunError> {
+        let active = self.active_phase()?;
+        check_failure_phase(active, phase)?;
+        self.state = RunState::Failed {
+            ended_at,
+            phase,
+            error: error.into(),
+        };
+        Ok(())
+    }
+
+    /// End the Run as timed out in a phase that matches its active phase.
+    pub fn timeout(&mut self, ended_at: u64, phase: FailurePhase) -> Result<(), RunError> {
+        let active = self.active_phase()?;
+        check_failure_phase(active, phase)?;
+        self.state = RunState::TimedOut { ended_at, phase };
+        Ok(())
+    }
+
+    /// Mark an active Run as interrupted, for example after a daemon crash.
+    pub fn interrupt(&mut self, ended_at: u64) -> Result<(), RunError> {
+        self.active_phase()?;
+        self.state = RunState::Interrupted { ended_at };
+        Ok(())
+    }
+
+    /// Mark an active Run as cancelled by a human.
+    pub fn cancel(&mut self, ended_at: u64) -> Result<(), RunError> {
+        self.active_phase()?;
+        self.state = RunState::Cancelled { ended_at };
+        Ok(())
+    }
+
+    fn active_phase(&self) -> Result<ActivePhase, RunError> {
+        match &self.state {
+            RunState::Active { phase } => Ok(*phase),
+            _ => Err(RunError::NotActive),
+        }
+    }
+}
+
+fn check_failure_phase(active: ActivePhase, failure: FailurePhase) -> Result<(), RunError> {
+    let allowed = matches!(
+        (active, failure),
+        (ActivePhase::HookBefore, FailurePhase::HookBefore)
+            | (
+                ActivePhase::Executing | ActivePhase::HookAfter,
+                FailurePhase::Runner
+            )
+    );
+    if allowed {
+        Ok(())
+    } else {
+        Err(RunError::PhaseMismatch { active, failure })
+    }
+}
+
+/// Why a Run transition was refused.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum RunError {
+    /// The Run already ended.
+    #[error("the run is no longer active")]
+    NotActive,
+    /// The transition needed another active phase.
+    #[error("the run is in `{actual}` but this transition requires `{expected}`")]
+    UnexpectedPhase {
+        /// The phase the transition required.
+        expected: ActivePhase,
+        /// The phase the Run is actually in.
+        actual: ActivePhase,
+    },
+    /// A failure phase cannot happen in the current active phase.
+    #[error("a `{failure}` failure cannot happen while the run is in `{active}`")]
+    PhaseMismatch {
+        /// The current active phase.
+        active: ActivePhase,
+        /// The failure phase that was requested.
+        failure: FailurePhase,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(resource: ResourceKey, fingerprint: &str) -> RunSpec<'static> {
+        RunSpec {
+            id: RunId::new("run-1").unwrap(),
+            playbook: "implement-ticket",
+            runner_kind: "opencode",
+            harness_session_id: None,
+            resource_key: resource,
+            state_fingerprint: StateFingerprint::new(fingerprint).unwrap(),
+            started_at: 100,
+        }
+    }
+
+    fn key() -> ResourceKey {
+        ResourceKey::jira("SAM-1").unwrap()
+    }
+
+    fn jira_run(fingerprint: &str) -> Run {
+        Run::start(spec(key(), fingerprint), StartPhase::HookBefore)
+    }
+
+    #[test]
+    fn starts_in_a_valid_phase_and_advances() {
+        let mut run = jira_run("fp-1");
+        assert_eq!(
+            run.state(),
+            &RunState::Active {
+                phase: ActivePhase::HookBefore
+            }
+        );
+
+        run.enter_executing().unwrap();
+        assert_eq!(
+            run.state(),
+            &RunState::Active {
+                phase: ActivePhase::Executing
+            }
+        );
+
+        run.enter_hook_after().unwrap();
+        assert_eq!(
+            run.state(),
+            &RunState::Active {
+                phase: ActivePhase::HookAfter
+            }
+        );
+
+        run.succeed(200, Some("done".to_owned())).unwrap();
+        assert_eq!(
+            run.state(),
+            &RunState::Succeeded {
+                ended_at: 200,
+                summary: Some("done".to_owned())
+            }
+        );
+        assert!(run.is_terminal());
+    }
+
+    #[test]
+    fn can_start_directly_in_the_runner() {
+        let mut run = Run::start(spec(key(), "fp-1"), StartPhase::Executing);
+        run.succeed(200, None).unwrap();
+        assert!(run.is_terminal());
+    }
+
+    #[test]
+    fn rejects_out_of_order_advances() {
+        let mut run = jira_run("fp-1");
+
+        assert_eq!(
+            run.enter_hook_after(),
+            Err(RunError::UnexpectedPhase {
+                expected: ActivePhase::Executing,
+                actual: ActivePhase::HookBefore
+            })
+        );
+
+        let mut executing = Run::start(spec(key(), "fp-1"), StartPhase::Executing);
+        assert_eq!(
+            executing.enter_executing(),
+            Err(RunError::UnexpectedPhase {
+                expected: ActivePhase::HookBefore,
+                actual: ActivePhase::Executing
+            })
+        );
+
+        assert_eq!(
+            run.succeed(200, None),
+            Err(RunError::UnexpectedPhase {
+                expected: ActivePhase::Executing,
+                actual: ActivePhase::HookBefore
+            })
+        );
+    }
+
+    #[test]
+    fn hook_error_completes_without_retrying_the_agent() {
+        let mut run = jira_run("fp-1");
+        run.enter_executing().unwrap();
+        run.enter_hook_after().unwrap();
+        run.complete_with_hook_error(200, Some("pr opened".to_owned()), "hook exited 1")
+            .unwrap();
+
+        assert!(matches!(
+            run.state(),
+            RunState::CompletedWithHookError { ended_at: 200, .. }
+        ));
+        assert!(run.is_terminal());
+    }
+
+    #[test]
+    fn hook_error_is_only_reachable_from_the_success_hook() {
+        let mut run = jira_run("fp-1");
+        run.enter_executing().unwrap();
+        assert_eq!(
+            run.complete_with_hook_error(200, None, "boom"),
+            Err(RunError::UnexpectedPhase {
+                expected: ActivePhase::HookAfter,
+                actual: ActivePhase::Executing
+            })
+        );
+    }
+
+    #[test]
+    fn failure_phase_must_match_the_active_phase() {
+        let mut before = jira_run("fp-1");
+        assert_eq!(
+            before.fail(200, FailurePhase::Runner, "boom"),
+            Err(RunError::PhaseMismatch {
+                active: ActivePhase::HookBefore,
+                failure: FailurePhase::Runner
+            })
+        );
+        before
+            .fail(200, FailurePhase::HookBefore, "hook boom")
+            .unwrap();
+
+        let mut executing = Run::start(spec(key(), "fp-1"), StartPhase::Executing);
+        assert_eq!(
+            executing.timeout(200, FailurePhase::HookBefore),
+            Err(RunError::PhaseMismatch {
+                active: ActivePhase::Executing,
+                failure: FailurePhase::HookBefore
+            })
+        );
+        executing.timeout(200, FailurePhase::Runner).unwrap();
+        assert_eq!(
+            executing.state(),
+            &RunState::TimedOut {
+                ended_at: 200,
+                phase: FailurePhase::Runner
+            }
+        );
+    }
+
+    #[test]
+    fn terminal_states_refuse_every_transition() {
+        let mut run = jira_run("fp-1");
+        run.enter_executing().unwrap();
+        run.succeed(200, None).unwrap();
+
+        assert_eq!(run.enter_executing(), Err(RunError::NotActive));
+        assert_eq!(run.enter_hook_after(), Err(RunError::NotActive));
+        assert_eq!(run.succeed(201, None), Err(RunError::NotActive));
+        assert_eq!(
+            run.complete_with_hook_error(201, None, "boom"),
+            Err(RunError::NotActive)
+        );
+        assert_eq!(
+            run.fail(201, FailurePhase::Runner, "boom"),
+            Err(RunError::NotActive)
+        );
+        assert_eq!(
+            run.timeout(201, FailurePhase::Runner),
+            Err(RunError::NotActive)
+        );
+        assert_eq!(run.interrupt(201), Err(RunError::NotActive));
+        assert_eq!(run.cancel(201), Err(RunError::NotActive));
+    }
+
+    #[test]
+    fn interrupt_recovers_any_active_phase() {
+        for phase in [StartPhase::HookBefore, StartPhase::Executing] {
+            let mut run = Run::start(spec(key(), "fp-1"), phase);
+            if phase == StartPhase::Executing {
+                run.enter_hook_after().unwrap();
+            }
+            run.interrupt(300).unwrap();
+            assert_eq!(run.state(), &RunState::Interrupted { ended_at: 300 });
+        }
+    }
+
+    #[test]
+    fn cancel_ends_an_active_run() {
+        let mut run = jira_run("fp-1");
+        run.cancel(400).unwrap();
+        assert_eq!(run.state(), &RunState::Cancelled { ended_at: 400 });
+    }
+
+    #[test]
+    fn state_helpers_report_time_and_activity() {
+        let active = RunState::Active {
+            phase: ActivePhase::Executing,
+        };
+        assert!(active.is_active());
+        assert_eq!(active.ended_at(), None);
+        assert_eq!(active.phase(), Some(ActivePhase::Executing));
+
+        let ended = RunState::Succeeded {
+            ended_at: 10,
+            summary: None,
+        };
+        assert!(ended.is_terminal());
+        assert_eq!(ended.ended_at(), Some(10));
+        assert_eq!(ended.label(), "succeeded");
+    }
+}
