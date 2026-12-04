@@ -8,6 +8,7 @@
 // inside tests, and clippy only recognizes `#[test]` bodies, not helpers.
 #![allow(clippy::unwrap_used)]
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
@@ -17,7 +18,8 @@ use ruche::adapters::lockfile::RucheLock;
 use ruche::adapters::shell::ShellRunner;
 use ruche::adapters::sqlite::SqliteStore;
 use ruche::app::{
-    CycleOutcome, CycleRequest, StorePort, evaluate_and_run_shell_playbook, recover_on_startup,
+    Clock, CycleOutcome, CycleRequest, StorePort, evaluate_and_run_shell_playbook,
+    recover_on_startup,
 };
 use ruche::domain::{
     Candidate, DurationSpec, Playbook, ResourceKey, RunId, RunState, SkipReason, StateFingerprint,
@@ -76,6 +78,29 @@ impl Drop for TempDir {
     }
 }
 
+/// A deterministic clock: returns `start`, then adds `step` on every read.
+struct FakeClock {
+    now: Cell<u64>,
+    step: u64,
+}
+
+impl FakeClock {
+    fn advancing(start: u64, step: u64) -> Self {
+        Self {
+            now: Cell::new(start),
+            step,
+        }
+    }
+}
+
+impl Clock for FakeClock {
+    fn now_secs(&self) -> u64 {
+        let now = self.now.get();
+        self.now.set(now + self.step);
+        now
+    }
+}
+
 fn jira_candidate(fingerprint: &str) -> Candidate {
     let mut payload = BTreeMap::new();
     payload.insert("key".to_owned(), "SAM-123".to_owned());
@@ -89,19 +114,13 @@ fn jira_candidate(fingerprint: &str) -> Candidate {
     )
 }
 
-fn request<'a>(
-    playbook: &'a Playbook,
-    candidate: &'a Candidate,
-    now: u64,
-    run_id: &str,
-) -> CycleRequest<'a> {
+fn request<'a>(playbook: &'a Playbook, candidate: &'a Candidate, run_id: &str) -> CycleRequest<'a> {
     CycleRequest {
         playbook,
         candidate,
         policy: TriggerPolicy::new(playbook.max_attempts(), 10, 0).unwrap(),
         default_interpreter: "sh",
         default_timeout: DurationSpec::from_secs(30),
-        now,
         run_id: RunId::new(run_id).unwrap(),
     }
 }
@@ -119,20 +138,23 @@ fn a_shell_playbook_succeeds_once_and_skips_until_the_fingerprint_changes() {
     assert_eq!(recover_on_startup(&mut store, 50).unwrap(), 0);
 
     // --- first cycle: fire and succeed ---------------------------------
+    let clock = FakeClock::advancing(1_000, 50);
     let outcome = evaluate_and_run_shell_playbook(
         &mut store,
         &mut shell,
-        &request(&playbook, &candidate, 1_000, "run-1"),
+        &clock,
+        &request(&playbook, &candidate, "run-1"),
     )
     .unwrap();
     let CycleOutcome::Finished(run) = outcome else {
         panic!("expected the first cycle to run, got {outcome:?}");
     };
     assert_eq!(run.id().as_str(), "run-1");
+    assert_eq!(run.started_at(), 1_000);
     assert_eq!(
         run.state(),
         &RunState::Succeeded {
-            ended_at: 1_000,
+            ended_at: 1_050,
             summary: Some("deployed SAM-123".to_owned()),
         }
     );
@@ -171,12 +193,14 @@ fn a_shell_playbook_succeeds_once_and_skips_until_the_fingerprint_changes() {
     assert_eq!(audits.len(), 1);
     assert_eq!(audits[0].decision, TriggerDecision::Fire { attempt: 1 });
     assert_eq!(audits[0].run_id.as_ref().map(RunId::as_str), Some("run-1"));
+    assert_eq!(audits[0].evaluated_at, 1_000);
 
     // --- second cycle, same fingerprint: skip without executing --------
     let outcome = evaluate_and_run_shell_playbook(
         &mut store,
         &mut shell,
-        &request(&playbook, &candidate, 2_000, "run-2"),
+        &FakeClock::advancing(2_000, 50),
+        &request(&playbook, &candidate, "run-2"),
     )
     .unwrap();
     assert_eq!(outcome, CycleOutcome::Skipped(SkipReason::AlreadySucceeded));
@@ -205,17 +229,26 @@ fn a_shell_playbook_succeeds_once_and_skips_until_the_fingerprint_changes() {
 
     // --- third cycle, new fingerprint: fire a fresh attempt 1 ----------
     let updated = jira_candidate("fp-2");
+    let clock = FakeClock::advancing(3_000, 25);
     let outcome = evaluate_and_run_shell_playbook(
         &mut store,
         &mut shell,
-        &request(&playbook, &updated, 3_000, "run-3"),
+        &clock,
+        &request(&playbook, &updated, "run-3"),
     )
     .unwrap();
     let CycleOutcome::Finished(run) = outcome else {
         panic!("expected the new fingerprint to run, got {outcome:?}");
     };
     assert_eq!(run.id().as_str(), "run-3");
-    assert!(matches!(run.state(), RunState::Succeeded { .. }));
+    assert_eq!(run.started_at(), 3_000);
+    assert_eq!(
+        run.state(),
+        &RunState::Succeeded {
+            ended_at: 3_025,
+            summary: Some("deployed SAM-123".to_owned()),
+        }
+    );
     assert_eq!(
         fs::read_to_string(ruche_dir.join("runs/run-3/order.txt")).unwrap(),
         "before\nbody\nafter_success\n"
@@ -225,6 +258,7 @@ fn a_shell_playbook_succeeds_once_and_skips_until_the_fingerprint_changes() {
     assert_eq!(audits.len(), 3);
     assert_eq!(audits[2].decision, TriggerDecision::Fire { attempt: 1 });
     assert_eq!(audits[2].run_id.as_ref().map(RunId::as_str), Some("run-3"));
+    assert_eq!(audits[2].evaluated_at, 3_000);
     assert_eq!(
         store
             .list_runs_for_resource("deploy-ticket", &updated.resource_key)
@@ -246,13 +280,15 @@ fn a_timed_out_shell_body_ends_timed_out_and_runs_after_failure() {
     let mut shell = ShellRunner::under(&ruche_dir);
     let playbook = Playbook::parse(SLOW_PLAYBOOK).unwrap();
     let candidate = jira_candidate("fp-1");
+    let clock = FakeClock::advancing(1_000, 50);
 
     let outcome = evaluate_and_run_shell_playbook(
         &mut store,
         &mut shell,
+        &clock,
         &CycleRequest {
             default_timeout: DurationSpec::from_secs(1),
-            ..request(&playbook, &candidate, 1_000, "run-1")
+            ..request(&playbook, &candidate, "run-1")
         },
     )
     .unwrap();
@@ -260,10 +296,11 @@ fn a_timed_out_shell_body_ends_timed_out_and_runs_after_failure() {
     let CycleOutcome::Finished(run) = outcome else {
         panic!("expected the cycle to run, got {outcome:?}");
     };
+    assert_eq!(run.started_at(), 1_000);
     assert!(matches!(
         run.state(),
         RunState::TimedOut {
-            ended_at: 1_000,
+            ended_at: 1_050,
             phase: ruche::domain::FailurePhase::Runner,
         }
     ));

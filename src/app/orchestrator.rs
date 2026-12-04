@@ -9,7 +9,9 @@ use std::collections::BTreeMap;
 
 use thiserror::Error;
 
-use super::ports::{ShellCommand, ShellOutcome, ShellPort, StoreError, StorePort, Workspace};
+use super::ports::{
+    Clock, ShellCommand, ShellOutcome, ShellPort, StoreError, StorePort, Workspace,
+};
 use crate::domain::{
     Candidate, DurationSpec, FailurePhase, Playbook, Run, RunError, RunId, RunSpec, RunnerKind,
     SkipReason, StartPhase, TriggerAudit, TriggerDecision, TriggerPolicy, decide,
@@ -17,8 +19,9 @@ use crate::domain::{
 
 /// Everything one orchestration cycle needs.
 ///
-/// The cycle is explicit about time and identity: the caller reads the clock
-/// and allocates the RunId, which keeps the use case deterministic.
+/// The cycle is explicit about identity: the caller allocates the RunId, while
+/// time comes from the injected [`Clock`], which keeps the use case
+/// deterministic and lets `started_at` and `ended_at` reflect elapsed work.
 #[derive(Debug, Clone)]
 pub struct CycleRequest<'a> {
     /// The Playbook being evaluated and, if it fires, executed.
@@ -31,8 +34,6 @@ pub struct CycleRequest<'a> {
     pub default_interpreter: &'a str,
     /// Timeout used when the Playbook declares none.
     pub default_timeout: DurationSpec,
-    /// Current time, in seconds since the epoch.
-    pub now: u64,
     /// Identity allocated for the Run this cycle may start.
     pub run_id: RunId,
 }
@@ -84,14 +85,16 @@ pub fn recover_on_startup<S: StorePort>(
 /// Returns [`OrchestratorError::UnsupportedRunner`] when the Playbook does not
 /// declare `runner: shell`, and a store or transition error when the Run cannot
 /// be persisted or advanced.
-pub fn evaluate_and_run_shell_playbook<S, H>(
+pub fn evaluate_and_run_shell_playbook<S, H, C>(
     store: &mut S,
     shell: &mut H,
+    clock: &C,
     request: &CycleRequest<'_>,
 ) -> Result<CycleOutcome, OrchestratorError>
 where
     S: StorePort,
     H: ShellPort,
+    C: Clock,
 {
     if request.playbook.runner() != RunnerKind::Shell {
         return Err(OrchestratorError::UnsupportedRunner {
@@ -99,13 +102,14 @@ where
         });
     }
 
+    let now = clock.now_secs();
     let has_active_run = store.has_active_run()?;
     let history =
         store.list_runs_for_resource(request.playbook.name(), &request.candidate.resource_key)?;
     let decision = decide(
         request.candidate,
         request.policy,
-        request.now,
+        now,
         has_active_run,
         &history,
     );
@@ -117,7 +121,7 @@ where
                 request.playbook.name(),
                 request.candidate.resource_key.clone(),
                 request.candidate.state_fingerprint.clone(),
-                request.now,
+                now,
                 decision.clone(),
                 None,
             ))?;
@@ -138,7 +142,7 @@ where
             harness_session_id: None,
             resource_key: request.candidate.resource_key.clone(),
             state_fingerprint: request.candidate.state_fingerprint.clone(),
-            started_at: request.now,
+            started_at: now,
         },
         start,
     );
@@ -147,7 +151,7 @@ where
         request.playbook.name(),
         request.candidate.resource_key.clone(),
         request.candidate.state_fingerprint.clone(),
-        request.now,
+        now,
         decision.clone(),
         Some(request.run_id.clone()),
     ))?;
@@ -177,17 +181,21 @@ where
                 return end_failed(
                     store,
                     shell,
+                    clock,
                     &mut run,
                     request,
                     &target,
-                    FailurePhase::HookBefore,
-                    exit_message(exit_code, &stderr),
+                    Failure {
+                        phase: FailurePhase::HookBefore,
+                        error: exit_message(exit_code, &stderr),
+                    },
                 );
             }
             Ok(ShellOutcome::TimedOut) => {
                 return end_timed_out(
                     store,
                     shell,
+                    clock,
                     &mut run,
                     request,
                     &target,
@@ -198,11 +206,14 @@ where
                 return end_failed(
                     store,
                     shell,
+                    clock,
                     &mut run,
                     request,
                     &target,
-                    FailurePhase::HookBefore,
-                    error.to_string(),
+                    Failure {
+                        phase: FailurePhase::HookBefore,
+                        error: error.to_string(),
+                    },
                 );
             }
         }
@@ -216,24 +227,24 @@ where
                 run.enter_hook_after()?;
                 store.save_run(&run)?;
                 match shell.run(target.command(script)) {
-                    Ok(ShellOutcome::Success { .. }) => run.succeed(request.now, summary)?,
+                    Ok(ShellOutcome::Success { .. }) => run.succeed(clock.now_secs(), summary)?,
                     Ok(ShellOutcome::Failed { exit_code, stderr }) => run
                         .complete_with_hook_error(
-                            request.now,
+                            clock.now_secs(),
                             summary,
                             exit_message(exit_code, &stderr),
                         )?,
                     Ok(ShellOutcome::TimedOut) => run.complete_with_hook_error(
-                        request.now,
+                        clock.now_secs(),
                         summary,
                         "the after_success hook timed out".to_owned(),
                     )?,
                     Err(error) => {
-                        run.complete_with_hook_error(request.now, summary, error.to_string())?;
+                        run.complete_with_hook_error(clock.now_secs(), summary, error.to_string())?;
                     }
                 }
             } else {
-                run.succeed(request.now, summary)?;
+                run.succeed(clock.now_secs(), summary)?;
             }
             store.save_run(&run)?;
             Ok(CycleOutcome::Finished(Box::new(run)))
@@ -241,15 +252,19 @@ where
         Ok(ShellOutcome::Failed { exit_code, stderr }) => end_failed(
             store,
             shell,
+            clock,
             &mut run,
             request,
             &target,
-            FailurePhase::Runner,
-            exit_message(exit_code, &stderr),
+            Failure {
+                phase: FailurePhase::Runner,
+                error: exit_message(exit_code, &stderr),
+            },
         ),
         Ok(ShellOutcome::TimedOut) => end_timed_out(
             store,
             shell,
+            clock,
             &mut run,
             request,
             &target,
@@ -258,13 +273,22 @@ where
         Err(error) => end_failed(
             store,
             shell,
+            clock,
             &mut run,
             request,
             &target,
-            FailurePhase::Runner,
-            error.to_string(),
+            Failure {
+                phase: FailurePhase::Runner,
+                error: error.to_string(),
+            },
         ),
     }
+}
+
+/// A terminal failure to record: where it happened and what went wrong.
+struct Failure {
+    phase: FailurePhase,
+    error: String,
 }
 
 /// A command template: everything but the script, which varies per step.
@@ -289,28 +313,30 @@ impl Target<'_> {
     }
 }
 
-fn end_failed<S, H>(
+fn end_failed<S, H, C>(
     store: &mut S,
     shell: &mut H,
+    clock: &C,
     run: &mut Run,
     request: &CycleRequest<'_>,
     target: &Target<'_>,
-    phase: FailurePhase,
-    error: String,
+    failure: Failure,
 ) -> Result<CycleOutcome, OrchestratorError>
 where
     S: StorePort,
     H: ShellPort,
+    C: Clock,
 {
-    run.fail(request.now, phase, error)?;
+    run.fail(clock.now_secs(), failure.phase, failure.error)?;
     store.save_run(run)?;
     run_after_failure(shell, request.playbook, target);
     Ok(CycleOutcome::Finished(Box::new(run.clone())))
 }
 
-fn end_timed_out<S, H>(
+fn end_timed_out<S, H, C>(
     store: &mut S,
     shell: &mut H,
+    clock: &C,
     run: &mut Run,
     request: &CycleRequest<'_>,
     target: &Target<'_>,
@@ -319,8 +345,9 @@ fn end_timed_out<S, H>(
 where
     S: StorePort,
     H: ShellPort,
+    C: Clock,
 {
-    run.timeout(request.now, phase)?;
+    run.timeout(clock.now_secs(), phase)?;
     store.save_run(run)?;
     run_after_failure(shell, request.playbook, target);
     Ok(CycleOutcome::Finished(Box::new(run.clone())))
@@ -390,6 +417,7 @@ fn exit_message(exit_code: Option<i32>, stderr: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::collections::VecDeque;
 
     use super::*;
@@ -398,6 +426,33 @@ mod tests {
     use crate::app::ports::ShellError;
 
     // --- fakes -----------------------------------------------------------
+
+    /// A clock that returns `start`, then advances by `step` on every read.
+    struct FakeClock {
+        now: Cell<u64>,
+        step: u64,
+    }
+
+    impl FakeClock {
+        fn starting_at(start: u64) -> Self {
+            Self::advancing(start, 1)
+        }
+
+        fn advancing(start: u64, step: u64) -> Self {
+            Self {
+                now: Cell::new(start),
+                step,
+            }
+        }
+    }
+
+    impl Clock for FakeClock {
+        fn now_secs(&self) -> u64 {
+            let now = self.now.get();
+            self.now.set(now + self.step);
+            now
+        }
+    }
 
     #[derive(Default)]
     struct FakeStore {
@@ -575,7 +630,6 @@ mod tests {
     fn request<'a>(
         playbook: &'a Playbook,
         candidate: &'a Candidate,
-        now: u64,
         run_id: &str,
     ) -> CycleRequest<'a> {
         CycleRequest {
@@ -584,7 +638,6 @@ mod tests {
             policy: TriggerPolicy::new(3, 10, 0).unwrap(),
             default_interpreter: "sh",
             default_timeout: DurationSpec::from_secs(30),
-            now,
             run_id: RunId::new(run_id).unwrap(),
         }
     }
@@ -617,21 +670,24 @@ mod tests {
             success("step 1\nstep 2\ndeployed\n\n"),
             success("notified"),
         ]);
+        let clock = FakeClock::advancing(100, 7);
 
         let outcome = evaluate_and_run_shell_playbook(
             &mut store,
             &mut shell,
-            &request(&playbook, &candidate, 100, "run-1"),
+            &clock,
+            &request(&playbook, &candidate, "run-1"),
         )
         .unwrap();
 
         let CycleOutcome::Finished(run) = outcome else {
             panic!("expected a finished run, got {outcome:?}");
         };
+        assert_eq!(run.started_at(), 100);
         assert_eq!(
             run.state(),
             &RunState::Succeeded {
-                ended_at: 100,
+                ended_at: 107,
                 summary: Some("deployed".to_owned()),
             }
         );
@@ -648,7 +704,7 @@ mod tests {
                     phase: ActivePhase::HookAfter
                 },
                 RunState::Succeeded {
-                    ended_at: 100,
+                    ended_at: 107,
                     summary: Some("deployed".to_owned()),
                 },
             ]
@@ -672,11 +728,13 @@ mod tests {
         let candidate = candidate("fp-1");
         let mut store = FakeStore::default();
         let mut shell = FakeShell::with_outcomes([success(""), success("done")]);
+        let clock = FakeClock::starting_at(100);
 
         evaluate_and_run_shell_playbook(
             &mut store,
             &mut shell,
-            &request(&playbook, &candidate, 100, "run-1"),
+            &clock,
+            &request(&playbook, &candidate, "run-1"),
         )
         .unwrap();
 
@@ -704,15 +762,20 @@ mod tests {
         let candidate = candidate("fp-1");
         let mut store = FakeStore::default();
         let mut shell = FakeShell::with_outcomes([success("done")]);
+        let clock = FakeClock::advancing(100, 2);
 
         let outcome = evaluate_and_run_shell_playbook(
             &mut store,
             &mut shell,
-            &request(&playbook, &candidate, 100, "run-1"),
+            &clock,
+            &request(&playbook, &candidate, "run-1"),
         )
         .unwrap();
 
-        assert!(matches!(outcome, CycleOutcome::Finished(_)));
+        let CycleOutcome::Finished(run) = &outcome else {
+            panic!("expected a finished run, got {outcome:?}");
+        };
+        assert_eq!(run.started_at(), 100);
         assert_eq!(
             store.history,
             vec![
@@ -720,7 +783,7 @@ mod tests {
                     phase: ActivePhase::Executing
                 },
                 RunState::Succeeded {
-                    ended_at: 100,
+                    ended_at: 102,
                     summary: Some("done".to_owned()),
                 },
             ]
@@ -737,21 +800,24 @@ mod tests {
         let candidate = candidate("fp-1");
         let mut store = FakeStore::default();
         let mut shell = FakeShell::with_outcomes([failed(7, "missing tool"), success("reported")]);
+        let clock = FakeClock::advancing(100, 3);
 
         let outcome = evaluate_and_run_shell_playbook(
             &mut store,
             &mut shell,
-            &request(&playbook, &candidate, 100, "run-1"),
+            &clock,
+            &request(&playbook, &candidate, "run-1"),
         )
         .unwrap();
 
         let CycleOutcome::Finished(run) = outcome else {
             panic!("expected a finished run");
         };
+        assert_eq!(run.started_at(), 100);
         assert_eq!(
             run.state(),
             &RunState::Failed {
-                ended_at: 100,
+                ended_at: 103,
                 phase: FailurePhase::HookBefore,
                 error: "exited with code 7: missing tool".to_owned(),
             }
@@ -773,21 +839,24 @@ mod tests {
         let candidate = candidate("fp-1");
         let mut store = FakeStore::default();
         let mut shell = FakeShell::with_outcomes([ShellOutcome::TimedOut, success("reported")]);
+        let clock = FakeClock::advancing(100, 4);
 
         let outcome = evaluate_and_run_shell_playbook(
             &mut store,
             &mut shell,
-            &request(&playbook, &candidate, 100, "run-1"),
+            &clock,
+            &request(&playbook, &candidate, "run-1"),
         )
         .unwrap();
 
         let CycleOutcome::Finished(run) = outcome else {
             panic!("expected a finished run");
         };
+        assert_eq!(run.started_at(), 100);
         assert_eq!(
             run.state(),
             &RunState::TimedOut {
-                ended_at: 100,
+                ended_at: 104,
                 phase: FailurePhase::HookBefore,
             }
         );
@@ -800,21 +869,24 @@ mod tests {
         let candidate = candidate("fp-1");
         let mut store = FakeStore::default();
         let mut shell = FakeShell::with_outcomes([failed(1, "deploy failed"), success("reported")]);
+        let clock = FakeClock::advancing(100, 5);
 
         let outcome = evaluate_and_run_shell_playbook(
             &mut store,
             &mut shell,
-            &request(&playbook, &candidate, 100, "run-1"),
+            &clock,
+            &request(&playbook, &candidate, "run-1"),
         )
         .unwrap();
 
         let CycleOutcome::Finished(run) = outcome else {
             panic!("expected a finished run");
         };
+        assert_eq!(run.started_at(), 100);
         assert_eq!(
             run.state(),
             &RunState::Failed {
-                ended_at: 100,
+                ended_at: 105,
                 phase: FailurePhase::Runner,
                 error: "exited with code 1: deploy failed".to_owned(),
             }
@@ -828,21 +900,24 @@ mod tests {
         let candidate = candidate("fp-1");
         let mut store = FakeStore::default();
         let mut shell = FakeShell::with_outcomes([ShellOutcome::TimedOut]);
+        let clock = FakeClock::advancing(100, 6);
 
         let outcome = evaluate_and_run_shell_playbook(
             &mut store,
             &mut shell,
-            &request(&playbook, &candidate, 100, "run-1"),
+            &clock,
+            &request(&playbook, &candidate, "run-1"),
         )
         .unwrap();
 
         let CycleOutcome::Finished(run) = outcome else {
             panic!("expected a finished run");
         };
+        assert_eq!(run.started_at(), 100);
         assert_eq!(
             run.state(),
             &RunState::TimedOut {
-                ended_at: 100,
+                ended_at: 106,
                 phase: FailurePhase::Runner,
             }
         );
@@ -855,21 +930,24 @@ mod tests {
         let candidate = candidate("fp-1");
         let mut store = FakeStore::default();
         let mut shell = FakeShell::with_outcomes([success("deployed"), failed(2, "notify failed")]);
+        let clock = FakeClock::advancing(100, 7);
 
         let outcome = evaluate_and_run_shell_playbook(
             &mut store,
             &mut shell,
-            &request(&playbook, &candidate, 100, "run-1"),
+            &clock,
+            &request(&playbook, &candidate, "run-1"),
         )
         .unwrap();
 
         let CycleOutcome::Finished(run) = outcome else {
             panic!("expected a finished run");
         };
+        assert_eq!(run.started_at(), 100);
         assert_eq!(
             run.state(),
             &RunState::CompletedWithHookError {
-                ended_at: 100,
+                ended_at: 107,
                 summary: Some("deployed".to_owned()),
                 hook_error: "exited with code 2: notify failed".to_owned(),
             }
@@ -882,21 +960,24 @@ mod tests {
         let candidate = candidate("fp-1");
         let mut store = FakeStore::default();
         let mut shell = FakeShell::with_outcomes([success("deployed"), ShellOutcome::TimedOut]);
+        let clock = FakeClock::advancing(100, 8);
 
         let outcome = evaluate_and_run_shell_playbook(
             &mut store,
             &mut shell,
-            &request(&playbook, &candidate, 100, "run-1"),
+            &clock,
+            &request(&playbook, &candidate, "run-1"),
         )
         .unwrap();
 
         let CycleOutcome::Finished(run) = outcome else {
             panic!("expected a finished run");
         };
+        assert_eq!(run.started_at(), 100);
         assert_eq!(
             run.state(),
             &RunState::CompletedWithHookError {
-                ended_at: 100,
+                ended_at: 108,
                 summary: Some("deployed".to_owned()),
                 hook_error: "the after_success hook timed out".to_owned(),
             }
@@ -909,11 +990,13 @@ mod tests {
         let candidate = candidate("fp-1");
         let mut store = FakeStore::default();
         let mut shell = FakeShell::failing("permission denied");
+        let clock = FakeClock::starting_at(100);
 
         let outcome = evaluate_and_run_shell_playbook(
             &mut store,
             &mut shell,
-            &request(&playbook, &candidate, 100, "run-1"),
+            &clock,
+            &request(&playbook, &candidate, "run-1"),
         )
         .unwrap();
 
@@ -945,7 +1028,8 @@ mod tests {
         evaluate_and_run_shell_playbook(
             &mut store,
             &mut shell,
-            &request(&playbook, &candidate, 100, "run-1"),
+            &FakeClock::starting_at(100),
+            &request(&playbook, &candidate, "run-1"),
         )
         .unwrap();
         let written = shell.scripts.len();
@@ -953,7 +1037,8 @@ mod tests {
         let outcome = evaluate_and_run_shell_playbook(
             &mut store,
             &mut shell,
-            &request(&playbook, &candidate, 200, "run-2"),
+            &FakeClock::starting_at(200),
+            &request(&playbook, &candidate, "run-2"),
         )
         .unwrap();
 
@@ -981,13 +1066,15 @@ mod tests {
         evaluate_and_run_shell_playbook(
             &mut store,
             &mut shell,
-            &request(&playbook, &first, 100, "run-1"),
+            &FakeClock::starting_at(100),
+            &request(&playbook, &first, "run-1"),
         )
         .unwrap();
         evaluate_and_run_shell_playbook(
             &mut store,
             &mut shell,
-            &request(&playbook, &second, 200, "run-2"),
+            &FakeClock::starting_at(200),
+            &request(&playbook, &second, "run-2"),
         )
         .unwrap();
 
@@ -1011,13 +1098,15 @@ mod tests {
         evaluate_and_run_shell_playbook(
             &mut store,
             &mut shell,
-            &request(&playbook, &candidate, 100, "run-1"),
+            &FakeClock::advancing(100, 5),
+            &request(&playbook, &candidate, "run-1"),
         )
         .unwrap();
         let outcome = evaluate_and_run_shell_playbook(
             &mut store,
             &mut shell,
-            &request(&playbook, &candidate, 200, "run-2"),
+            &FakeClock::advancing(200, 5),
+            &request(&playbook, &candidate, "run-2"),
         )
         .unwrap();
 
@@ -1026,10 +1115,11 @@ mod tests {
             store.audits[1].decision,
             TriggerDecision::Fire { attempt: 2 }
         );
+        assert_eq!(store.runs[1].started_at(), 200);
         assert_eq!(
             store.runs[1].state(),
             &RunState::Succeeded {
-                ended_at: 200,
+                ended_at: 205,
                 summary: Some("done".to_owned()),
             }
         );
@@ -1058,7 +1148,8 @@ mod tests {
         let outcome = evaluate_and_run_shell_playbook(
             &mut store,
             &mut shell,
-            &request(&playbook, &candidate, 100, "run-1"),
+            &FakeClock::starting_at(100),
+            &request(&playbook, &candidate, "run-1"),
         )
         .unwrap();
 
@@ -1094,13 +1185,25 @@ mod tests {
         assert!(!store.has_active_run().unwrap());
 
         let mut shell = FakeShell::with_outcomes([success("done")]);
+        let clock = FakeClock::advancing(600, 3);
         let outcome = evaluate_and_run_shell_playbook(
             &mut store,
             &mut shell,
-            &request(&playbook, &candidate, 600, "run-1"),
+            &clock,
+            &request(&playbook, &candidate, "run-1"),
         )
         .unwrap();
-        assert!(matches!(outcome, CycleOutcome::Finished(_)));
+        let CycleOutcome::Finished(run) = &outcome else {
+            panic!("expected a finished run, got {outcome:?}");
+        };
+        assert_eq!(run.started_at(), 600);
+        assert_eq!(
+            run.state(),
+            &RunState::Succeeded {
+                ended_at: 603,
+                summary: Some("done".to_owned()),
+            }
+        );
         assert_eq!(
             store.audits[0].decision,
             TriggerDecision::Fire { attempt: 1 }
@@ -1117,7 +1220,8 @@ mod tests {
         let error = evaluate_and_run_shell_playbook(
             &mut store,
             &mut shell,
-            &request(&playbook, &candidate, 100, "run-1"),
+            &FakeClock::starting_at(100),
+            &request(&playbook, &candidate, "run-1"),
         )
         .unwrap_err();
 
