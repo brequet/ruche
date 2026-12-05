@@ -9,11 +9,13 @@ use crate::domain::{Candidate, Playbook};
 
 pub mod cron;
 pub mod gitlab;
+pub mod jira;
 #[cfg(test)]
 mod test_support;
 
 pub use cron::CronFactory;
 pub use gitlab::GitlabMrFactory;
+pub use jira::JiraFactory;
 
 /// Creates the Sources that observe one trigger namespace for a Playbook.
 pub trait SourceFactory: Send + Sync {
