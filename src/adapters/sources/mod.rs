@@ -8,10 +8,12 @@ use crate::app::{SourceError, SourcePort};
 use crate::domain::{Candidate, Playbook};
 
 pub mod cron;
+pub mod gitlab;
 #[cfg(test)]
 mod test_support;
 
 pub use cron::CronFactory;
+pub use gitlab::GitlabMrFactory;
 
 /// Creates the Sources that observe one trigger namespace for a Playbook.
 pub trait SourceFactory: Send + Sync {
