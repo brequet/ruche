@@ -1014,6 +1014,56 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_migration_rolls_back_its_schema_and_version() {
+        let temp = TempDir::new();
+        let ruche_dir = temp.path.join(".ruche");
+        fs::create_dir_all(&ruche_dir).unwrap();
+        let path = ruche_dir.join(DATABASE_FILE);
+
+        // Make the initial migration fail after it has already created `runs`
+        // and its index, so a missing transaction would leave half a schema.
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch("CREATE TABLE correlations (conflict INTEGER);")
+                .unwrap();
+        }
+
+        let error = SqliteStore::open(&ruche_dir).unwrap_err();
+        assert!(
+            matches!(&error, SqliteStoreError::Database(_)),
+            "unexpected error: {error}"
+        );
+
+        let connection = Connection::open(&path).unwrap();
+        let user_version: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        let created: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master \
+                 WHERE name IN ('runs', 'runs_by_resource')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            user_version, 0,
+            "a failed migration must not bump the version"
+        );
+        assert_eq!(
+            created, 0,
+            "a failed migration must not leave half the schema behind"
+        );
+        connection
+            .execute_batch("DROP TABLE correlations;")
+            .unwrap();
+        drop(connection);
+
+        SqliteStore::open(&ruche_dir).unwrap();
+    }
+
+    #[test]
     fn a_state_directory_survives_a_crash_and_recovery() {
         let temp = TempDir::new();
         let ruche_dir = temp.path.join(".ruche");
