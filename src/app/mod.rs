@@ -9,8 +9,8 @@ pub mod ports;
 
 pub use hydration::Hydration;
 pub use orchestrator::{
-    CycleOutcome, CycleRequest, OrchestratorError, evaluate_and_run_shell_playbook,
-    recover_on_startup,
+    CycleOutcome, CycleRequest, OrchestratorError, evaluate_and_run_playbook,
+    evaluate_and_run_shell_playbook, recover_on_startup,
 };
 pub use ports::{
     Clock, ExecutionError, ExecutionHandle, ExecutionOutcome, ExecutionPort, ExecutionRequest,
