@@ -493,7 +493,12 @@ mod tests {
 
     #[tokio::test]
     async fn an_invalid_run_id_is_a_bad_request() {
-        for uri in ["/api/runs/..%2Fbad", "/api/runs/bad%20id"] {
+        for uri in [
+            "/api/runs/..%2Fbad",
+            "/api/runs/bad%20id",
+            "/api/runs/%2E%2E",
+            "/api/runs/%2E",
+        ] {
             let response = router(store()).oneshot(get(uri)).await.unwrap();
 
             assert_eq!(response.status(), StatusCode::BAD_REQUEST, "uri `{uri}`");
