@@ -7,7 +7,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use thiserror::Error;
 
 use crate::app::{StoreError, StorePort};
@@ -106,6 +106,38 @@ impl SqliteStore {
     pub fn in_memory() -> Result<Self, SqliteStoreError> {
         let mut connection = Connection::open_in_memory()?;
         initialize(&mut connection)?;
+        Ok(Self { connection })
+    }
+
+    /// Open the existing database read-only, without creating or migrating it.
+    ///
+    /// Unlike [`Self::open`], this never creates the state directory, runs a
+    /// migration or switches the journal mode. A missing file is an
+    /// [`SqliteStoreError::Open`] error rather than a new database.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteStoreError::Open`] when the database cannot be opened
+    /// read-only, and [`SqliteStoreError::Database`] when a connection pragma
+    /// fails.
+    pub fn open_read_only(ruche_dir: &Path) -> Result<Self, SqliteStoreError> {
+        let path = ruche_dir.join(DATABASE_FILE);
+        // `immutable=1` promises SQLite the file cannot change, so it skips
+        // locking and never creates `-shm`/`-wal` sidecars or checkpoints. The
+        // preview tool must leave `.ruche/` byte-for-byte untouched.
+        let uri = format!("file:{}?immutable=1", path.to_string_lossy());
+        let connection = Connection::open_with_flags(
+            uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_URI,
+        )
+        .map_err(|source| SqliteStoreError::Open {
+            path: path.clone(),
+            source,
+        })?;
+        connection.pragma_update(None, "busy_timeout", BUSY_TIMEOUT_MS)?;
+        connection.pragma_update(None, "query_only", true)?;
         Ok(Self { connection })
     }
 }
@@ -1203,6 +1235,68 @@ mod tests {
                 .unwrap()
                 .state(),
             &RunState::Interrupted { ended_at: 700 }
+        );
+    }
+
+    fn snapshot(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut paths: Vec<PathBuf> = fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        paths.sort();
+        paths
+            .into_iter()
+            .map(|path| {
+                let name = path.strip_prefix(root).unwrap().to_path_buf();
+                (name, fs::read(&path).unwrap())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_read_only_snapshot_leaves_the_database_untouched() {
+        let directory = TempDir::new();
+        {
+            let mut store = SqliteStore::open(&directory.path).unwrap();
+            store
+                .save_run(&simple(
+                    "run-1",
+                    RunState::Succeeded {
+                        ended_at: 110,
+                        summary: Some("done".to_owned()),
+                    },
+                ))
+                .unwrap();
+        }
+
+        let before = snapshot(&directory.path);
+        {
+            let store = SqliteStore::open_read_only(&directory.path).unwrap();
+            assert_eq!(store.list_runs(None, None).unwrap().len(), 1);
+            assert!(!store.has_active_run().unwrap());
+        }
+        assert_eq!(snapshot(&directory.path), before);
+    }
+
+    #[test]
+    fn a_read_only_snapshot_refuses_writes() {
+        let directory = TempDir::new();
+        {
+            SqliteStore::open(&directory.path).unwrap();
+        }
+
+        let mut store = SqliteStore::open_read_only(&directory.path).unwrap();
+        assert!(
+            store
+                .save_run(&simple(
+                    "run-1",
+                    RunState::Succeeded {
+                        ended_at: 110,
+                        summary: None,
+                    },
+                ))
+                .is_err(),
+            "a read-only store must refuse writes"
         );
     }
 
