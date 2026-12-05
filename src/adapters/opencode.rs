@@ -38,7 +38,7 @@ const STDERR_FILE: &str = ".ruche.opencode.stderr";
 /// How often the Harness process and its output are polled.
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
-/// Longest summary kept from the last text event.
+/// Longest summary kept from the last line of the last text event.
 const SUMMARY_LIMIT: usize = 200;
 
 /// How much of standard error is kept when describing a failure.
@@ -425,9 +425,13 @@ fn parse_report(stdout: &str) -> Report {
         match value.get("type").and_then(Value::as_str) {
             Some("text") => {
                 if let Some(text) = value.pointer("/part/text").and_then(Value::as_str) {
-                    let text = text.trim();
-                    if !text.is_empty() {
-                        report.summary = Some(text.chars().take(SUMMARY_LIMIT).collect());
+                    let line = text
+                        .lines()
+                        .rev()
+                        .map(str::trim)
+                        .find(|line| !line.is_empty());
+                    if let Some(line) = line {
+                        report.summary = Some(line.chars().take(SUMMARY_LIMIT).collect());
                     }
                 }
             }
@@ -788,6 +792,27 @@ echo '{"type":"text","part":{"text":"   "}}'
         assert_eq!(outcome.summary.as_deref(), Some("still parsed"));
         assert_eq!(outcome.tokens, None);
         assert_eq!(outcome.cost, None);
+    }
+
+    #[test]
+    fn keeps_only_the_last_line_of_a_multi_line_answer() {
+        let temp = TempDir::new();
+        let mut adapter = adapter(
+            &temp,
+            r#"#!/bin/sh
+printf '%s\n' '{"type":"step_start","sessionID":"session-3"}'
+printf '%s\n' '{"type":"text","part":{"text":"line one\nline two\n\n"}}'
+"#,
+        );
+        let workspace = adapter.workspace(run_id());
+        let env = env();
+
+        let handle = adapter
+            .start(request(&workspace, "do it", &env, None, 10))
+            .unwrap();
+        let outcome = adapter.wait(&handle).unwrap();
+
+        assert_eq!(outcome.summary.as_deref(), Some("line two"));
     }
 
     #[test]
