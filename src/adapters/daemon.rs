@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -11,9 +12,12 @@ use thiserror::Error;
 use crate::adapters::api::{DEFAULT_HOST, DEFAULT_PORT};
 use crate::adapters::http::SharedStore;
 use crate::adapters::lockfile::RucheLock;
+use crate::adapters::opencode::OpenCodeAdapter;
+use crate::adapters::shell::ShellRunner;
+use crate::adapters::sources::{CronFactory, SourceFactory, SourceRegistry};
 use crate::adapters::sqlite::SqliteStore;
-use crate::app::recover_on_startup;
-use crate::domain::{Config, Playbook};
+use crate::app::{Clock, CycleRequest, evaluate_and_run_playbook, recover_on_startup};
+use crate::domain::{Candidate, Config, Playbook, RunId, TriggerPolicy, TriggerSpec};
 
 /// How often the Daemon's polling loop wakes.
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -98,6 +102,29 @@ impl RunningDaemon {
             .port();
         let base_url = format!("http://{DEFAULT_HOST}:{bound_port}");
 
+        let clock = Arc::new(SystemClock);
+        let cron = CronFactory::new(Arc::clone(&clock));
+        let registered = [cron.source()];
+        let mut registry = SourceRegistry::new();
+        registry.register(Box::new(cron));
+        let polled: Vec<Playbook> = playbooks
+            .iter()
+            .filter(|playbook| registry.supports(playbook))
+            .cloned()
+            .collect();
+        report_unsupported_playbooks(&playbooks, &registry, &registered);
+        let registry = Arc::new(registry);
+
+        let poller = Poller {
+            clock: Arc::clone(&clock),
+            registry: Arc::clone(&registry),
+            playbooks: polled,
+            store: Arc::clone(&store),
+            config: config.clone(),
+            state_dir: options.state_dir.clone(),
+            ruche_url: base_url.clone(),
+        };
+
         let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let failure: Arc<Mutex<Option<DaemonError>>> = Arc::new(Mutex::new(None));
@@ -139,7 +166,7 @@ impl RunningDaemon {
                         let _ = stop_tx.send(true);
                     });
 
-                    let poller = tokio::spawn(poll_sources(stop_rx.clone()));
+                    let poller = tokio::spawn(poller.run(stop_rx.clone()));
                     let server = axum::serve(listener, crate::adapters::http::router(router_store))
                         .with_graceful_shutdown(wait_for_stop(stop_rx));
                     let result = server
@@ -163,6 +190,8 @@ impl RunningDaemon {
             let _ = join.join();
             return Err(take_failure(&failure));
         }
+
+        eprintln!("ruche: listening on {base_url}");
 
         Ok(Self {
             base_url,
@@ -278,23 +307,193 @@ async fn wait_for_shutdown_signal() -> Result<(), DaemonError> {
         .map_err(|error| daemon_error("cannot listen for SIGINT", error))
 }
 
-/// Periodic polling seam for Sources.
-///
-/// Wave 1 only wires the lifecycle: the loop wakes every [`POLL_INTERVAL`]
-/// until the stop signal fires.
-async fn poll_sources(mut stop: tokio::sync::watch::Receiver<bool>) {
-    let mut interval = tokio::time::interval(POLL_INTERVAL);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        tokio::select! {
-            _ = interval.tick() => {}
-            changed = stop.changed() => {
-                if changed.is_err() || *stop.borrow() {
-                    break;
+/// Wall-clock time as Unix seconds, shared by the poller and the orchestrator.
+#[derive(Debug, Clone, Copy, Default)]
+struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_secs(&self) -> u64 {
+        current_unix_secs()
+    }
+}
+
+/// Everything the Source poll loop needs for the Daemon's lifetime.
+struct Poller {
+    clock: Arc<SystemClock>,
+    registry: Arc<SourceRegistry>,
+    playbooks: Vec<Playbook>,
+    store: SharedStore<SqliteStore>,
+    config: Config,
+    state_dir: PathBuf,
+    ruche_url: String,
+}
+
+impl Poller {
+    /// Poll every supported Playbook and run what their Sources surface.
+    ///
+    /// The loop awaits each orchestration cycle before polling again, so the
+    /// single execution slot is never oversubscribed. Blocking Source work and
+    /// cycles run on `spawn_blocking`; only the waiting stays async.
+    async fn run(self, mut stop: tokio::sync::watch::Receiver<bool>) {
+        let mut interval = tokio::time::interval(POLL_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = interval.tick() => {}
+                changed = stop.changed() => {
+                    if changed.is_err() || *stop.borrow() {
+                        break;
+                    }
+                }
+            }
+            if *stop.borrow() {
+                break;
+            }
+
+            for playbook in &self.playbooks {
+                if *stop.borrow() {
+                    return;
+                }
+                let name = playbook.name().to_owned();
+                let candidates = {
+                    let registry = Arc::clone(&self.registry);
+                    let playbook = playbook.clone();
+                    match tokio::task::spawn_blocking(move || registry.poll(&playbook)).await {
+                        Ok(Ok(candidates)) => candidates,
+                        Ok(Err(error)) => {
+                            eprintln!("ruche: polling Playbook `{name}` failed: {error}");
+                            continue;
+                        }
+                        Err(error) => {
+                            eprintln!("ruche: the poll task for Playbook `{name}` failed: {error}");
+                            continue;
+                        }
+                    }
+                };
+
+                for candidate in candidates {
+                    if *stop.borrow() {
+                        return;
+                    }
+                    self.run_cycle(playbook, candidate, &name).await;
                 }
             }
         }
     }
+
+    /// Feed one Candidate to the orchestrator on a blocking thread.
+    ///
+    /// A Candidate that cannot even be evaluated (bad policy or Run id
+    /// allocation) is logged and skipped rather than ending the loop.
+    async fn run_cycle(&self, playbook: &Playbook, candidate: Candidate, name: &str) {
+        let policy = match TriggerPolicy::new(
+            playbook.max_attempts(),
+            self.config.limits().max_runs_per_resource(),
+            playbook
+                .cooldown()
+                .map(|cooldown| cooldown.as_secs())
+                .unwrap_or(0),
+        ) {
+            Ok(policy) => policy,
+            Err(error) => {
+                eprintln!(
+                    "ruche: cannot evaluate {} for Playbook `{name}`: {error}",
+                    candidate.resource_key
+                );
+                return;
+            }
+        };
+
+        let run_id = match next_run_id() {
+            Ok(run_id) => run_id,
+            Err(error) => {
+                eprintln!("ruche: {error}");
+                return;
+            }
+        };
+
+        let resource_key = candidate.resource_key.to_string();
+        let mut store = Arc::clone(&self.store);
+        let mut shell = ShellRunner::under(&self.state_dir);
+        let mut execution = OpenCodeAdapter::under(&self.state_dir);
+        let clock = Arc::clone(&self.clock);
+        let config = self.config.clone();
+        let playbook = playbook.clone();
+        let ruche_url = self.ruche_url.clone();
+
+        let result = tokio::task::spawn_blocking(move || {
+            let request = CycleRequest {
+                playbook: &playbook,
+                candidate: &candidate,
+                policy,
+                config: &config,
+                run_id,
+                ruche_url: &ruche_url,
+            };
+            evaluate_and_run_playbook(
+                &mut store,
+                &mut shell,
+                &mut execution,
+                clock.as_ref(),
+                &request,
+            )
+        })
+        .await;
+
+        match result {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                eprintln!("ruche: Playbook `{name}` failed on {resource_key}: {error}");
+            }
+            Err(error) => {
+                eprintln!(
+                    "ruche: the cycle for Playbook `{name}` on {resource_key} failed: {error}"
+                );
+            }
+        }
+    }
+}
+
+/// Report each Playbook the registry cannot poll, once at startup.
+fn report_unsupported_playbooks(
+    playbooks: &[Playbook],
+    registry: &SourceRegistry,
+    registered: &[&str],
+) {
+    for playbook in playbooks {
+        if registry.supports(playbook) {
+            continue;
+        }
+        let missing: BTreeSet<&str> = playbook
+            .triggers()
+            .iter()
+            .map(TriggerSpec::source)
+            .filter(|source| !registered.contains(source))
+            .collect();
+        let triggers = if missing.is_empty() {
+            "its triggers".to_owned()
+        } else {
+            missing.into_iter().collect::<Vec<_>>().join(", ")
+        };
+        eprintln!(
+            "ruche: not polling Playbook `{}`: no Source for {triggers}",
+            playbook.name()
+        );
+    }
+}
+
+/// Process-wide sequence keeping Run ids unique within one millisecond.
+static RUN_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// Allocate a Run id unique within this process and across restarts.
+fn next_run_id() -> Result<RunId, DaemonError> {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let sequence = RUN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    RunId::new(format!("run-{millis}-{sequence}"))
+        .map_err(|error| daemon_error("cannot allocate a Run id", error))
 }
 
 /// Resolve when the Daemon has been asked to stop.
@@ -468,13 +667,14 @@ pub enum DaemonError {
 mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::Instant;
 
     use super::*;
     use crate::adapters::api::DEFAULT_HOST;
     use crate::adapters::lockfile::{LOCK_FILE, LockError};
     use crate::app::StorePort;
     use crate::domain::{
-        ActivePhase, ResourceKey, Run, RunId, RunSpec, RunState, StateFingerprint,
+        ActivePhase, ResourceKey, Run, RunId, RunSpec, RunState, StateFingerprint, TriggerDecision,
     };
 
     const CONFIG: &str = r#"identity:
@@ -489,6 +689,17 @@ on:
     schedule: "0 * * * *"
 ---
 echo tick
+"#;
+
+    const CRON_PLAYBOOK: &str = r#"---
+name: tick
+runner: shell
+on:
+  - source: cron
+    schedule: "* * * * * *"
+---
+echo tick > marker.txt
+echo deployed
 "#;
 
     struct TempDir {
@@ -629,5 +840,59 @@ echo tick
 
         let error = RunningDaemon::start(directory.options()).unwrap_err();
         assert!(matches!(error, DaemonError::Playbook { .. }));
+    }
+
+    #[test]
+    fn a_cron_playbook_is_polled_and_its_run_succeeds_end_to_end() {
+        let directory = TempDir::new();
+        write_config(&directory, CONFIG);
+        write_playbook(&directory, "tick.md", CRON_PLAYBOOK);
+        let options = directory.options();
+        let daemon = RunningDaemon::start(options.clone()).unwrap();
+
+        let store = daemon.store();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let run = loop {
+            let runs = store.lock().unwrap().list_runs(None, None).unwrap();
+            if let Some(run) = runs
+                .into_iter()
+                .find(|run| matches!(run.state(), RunState::Succeeded { .. }))
+            {
+                break run;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the cron Playbook did not run within 10 s"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        };
+
+        assert_eq!(run.playbook(), "tick");
+        assert_eq!(run.resource_key().to_string(), "cron:tick");
+        assert!(
+            options
+                .state_dir
+                .join("runs")
+                .join(run.id().as_str())
+                .join("marker.txt")
+                .is_file(),
+            "the Run did not write its marker inside its Workspace"
+        );
+
+        let audits = store.lock().unwrap().list_audits(Some("tick")).unwrap();
+        assert!(
+            audits.iter().any(|audit| {
+                audit.run_id.as_ref() == Some(run.id())
+                    && audit.decision == TriggerDecision::Fire { attempt: 1 }
+            }),
+            "no Fire audit for the Run: {audits:?}"
+        );
+
+        let started = Instant::now();
+        daemon.shutdown().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the Daemon took too long to shut down"
+        );
     }
 }
