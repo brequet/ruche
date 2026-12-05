@@ -503,7 +503,7 @@ async fn wait_for_stop(mut stop: tokio::sync::watch::Receiver<bool>) {
 }
 
 /// Load, parse and resolve `config.yaml`.
-fn load_config(path: &Path) -> Result<Config, DaemonError> {
+pub(crate) fn load_config(path: &Path) -> Result<Config, DaemonError> {
     let yaml = fs::read_to_string(path).map_err(|source| DaemonError::Io {
         path: path.to_path_buf(),
         source,
@@ -521,7 +521,7 @@ fn load_config(path: &Path) -> Result<Config, DaemonError> {
 }
 
 /// Load, parse and resolve every `*.md` Playbook directly inside `directory`.
-fn load_playbooks(directory: &Path) -> Result<Vec<Playbook>, DaemonError> {
+pub(crate) fn load_playbooks(directory: &Path) -> Result<Vec<Playbook>, DaemonError> {
     let entries = fs::read_dir(directory).map_err(|source| DaemonError::Io {
         path: directory.to_path_buf(),
         source,
@@ -556,20 +556,7 @@ fn load_playbooks(directory: &Path) -> Result<Vec<Playbook>, DaemonError> {
     let mut seen = BTreeSet::new();
     let mut playbooks = Vec::with_capacity(paths.len());
     for path in paths {
-        let markdown = fs::read_to_string(&path).map_err(|source| DaemonError::Io {
-            path: path.clone(),
-            source,
-        })?;
-        let playbook = Playbook::parse(&markdown).map_err(|source| DaemonError::Playbook {
-            path: path.clone(),
-            source,
-        })?;
-        let playbook = playbook
-            .resolve_env(|name| std::env::var(name).ok())
-            .map_err(|source| DaemonError::Playbook {
-                path: path.clone(),
-                source,
-            })?;
+        let playbook = load_playbook(&path)?;
         if !seen.insert(playbook.name().to_owned()) {
             return Err(DaemonError::DuplicatePlaybook {
                 name: playbook.name().to_owned(),
@@ -579,6 +566,24 @@ fn load_playbooks(directory: &Path) -> Result<Vec<Playbook>, DaemonError> {
         playbooks.push(playbook);
     }
     Ok(playbooks)
+}
+
+/// Load, parse and resolve one Playbook file.
+pub(crate) fn load_playbook(path: &Path) -> Result<Playbook, DaemonError> {
+    let markdown = fs::read_to_string(path).map_err(|source| DaemonError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let playbook = Playbook::parse(&markdown).map_err(|source| DaemonError::Playbook {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    playbook
+        .resolve_env(|name| std::env::var(name).ok())
+        .map_err(|source| DaemonError::Playbook {
+            path: path.to_path_buf(),
+            source,
+        })
 }
 
 fn current_unix_secs() -> u64 {

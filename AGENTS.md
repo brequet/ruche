@@ -11,6 +11,8 @@ Rust 2024, one Cargo package, three layers.
 - `cargo run -- schema [--target playbook|config]` — print a JSON Schema.
 - `cargo run -- validate <paths...>` — check Playbooks and `config.yaml`
   offline; exits non-zero on failure.
+- `cargo run -- preview [--config config.yaml] <playbooks...>` — poll Sources
+  once and print each Candidate's decision read-only, without starting Runs.
 
 The toolchain is pinned in `rust-toolchain.toml`; the flake reads it.
 With direnv + nix-direnv (already enabled), `.envrc` loads the shell on `cd`;

@@ -14,6 +14,7 @@ use thiserror::Error;
 use crate::adapters::api::RunDto;
 use crate::adapters::daemon::{self, ServeOptions};
 use crate::adapters::http_client::HttpClient;
+use crate::adapters::preview::{self, PreviewOptions};
 use crate::domain::{Config, Playbook, ResourceKey, RunId};
 
 /// `ruche`: Playbook orchestrator for agentic engineering.
@@ -37,6 +38,21 @@ enum Command {
         /// Files or directories to check (Markdown Playbooks, config.yaml).
         #[arg(required = true, value_name = "PATH")]
         paths: Vec<PathBuf>,
+    },
+    /// Poll Sources once and print trigger decisions without starting Runs.
+    Preview {
+        /// Path to `config.yaml`.
+        #[arg(long, default_value = "config.yaml")]
+        config: PathBuf,
+        /// Playbook files or directories to preview.
+        #[arg(required = true, value_name = "PLAYBOOK")]
+        playbooks: Vec<PathBuf>,
+        /// Path to the `.ruche/` state directory (read read-only when present).
+        #[arg(long, default_value = ".ruche")]
+        state_dir: PathBuf,
+        /// Print the rendered prompt of every Candidate of an `opencode` Playbook.
+        #[arg(long)]
+        show_prompt: bool,
     },
     /// Start the Daemon that owns `.ruche/` and serves the HTTP API.
     Serve {
@@ -104,6 +120,20 @@ pub fn run() -> Result<(), CliError> {
     match cli.command {
         Command::Schema { target } => print_schema(target),
         Command::Validate { paths } => validate(&paths),
+        Command::Preview {
+            config,
+            playbooks,
+            state_dir,
+            show_prompt,
+        } => {
+            preview::run(PreviewOptions {
+                config_path: config,
+                playbook_paths: playbooks,
+                state_dir,
+                show_prompt,
+            })?;
+            Ok(())
+        }
         Command::Serve {
             config,
             playbooks,
@@ -373,6 +403,9 @@ pub enum CliError {
     /// The Daemon could not start or stopped with an error.
     #[error(transparent)]
     Serve(#[from] daemon::DaemonError),
+    /// `preview` could not load its inputs or poll a Playbook.
+    #[error(transparent)]
+    Preview(#[from] preview::PreviewError),
     /// A request to the Daemon failed.
     #[error(transparent)]
     Daemon(#[from] crate::adapters::http_client::HttpClientError),
@@ -476,6 +509,64 @@ mod tests {
             }
             other => panic!("expected Serve, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_preview_defaults() {
+        let cli = Cli::try_parse_from(["ruche", "preview", "playbooks/deploy.md"])
+            .expect("parse preview");
+        match cli.command {
+            Command::Preview {
+                config,
+                playbooks,
+                state_dir,
+                show_prompt,
+            } => {
+                assert_eq!(config, PathBuf::from("config.yaml"));
+                assert_eq!(playbooks, [PathBuf::from("playbooks/deploy.md")]);
+                assert_eq!(state_dir, PathBuf::from(".ruche"));
+                assert!(!show_prompt);
+            }
+            other => panic!("expected Preview, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_preview_overrides() {
+        let cli = Cli::try_parse_from([
+            "ruche",
+            "preview",
+            "--config",
+            "etc/config.yaml",
+            "--state-dir",
+            "var/ruche",
+            "--show-prompt",
+            "playbooks",
+            "extra.md",
+        ])
+        .expect("parse preview");
+        match cli.command {
+            Command::Preview {
+                config,
+                playbooks,
+                state_dir,
+                show_prompt,
+            } => {
+                assert_eq!(config, PathBuf::from("etc/config.yaml"));
+                assert_eq!(
+                    playbooks,
+                    [PathBuf::from("playbooks"), PathBuf::from("extra.md")]
+                );
+                assert_eq!(state_dir, PathBuf::from("var/ruche"));
+                assert!(show_prompt);
+            }
+            other => panic!("expected Preview, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn preview_requires_at_least_one_playbook() {
+        assert!(Cli::try_parse_from(["ruche", "preview"]).is_err());
     }
 
     #[test]

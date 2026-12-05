@@ -9,6 +9,7 @@ pub mod http;
 pub mod http_client;
 pub mod lockfile;
 pub mod opencode;
+pub mod preview;
 pub mod shell;
 pub mod sources;
 pub mod sqlite;
