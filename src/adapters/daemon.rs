@@ -1,10 +1,22 @@
 //! The `ruche serve` Daemon lifecycle.
 
-use std::path::PathBuf;
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use thiserror::Error;
 
-use crate::adapters::api::DEFAULT_PORT;
+use crate::adapters::api::{DEFAULT_HOST, DEFAULT_PORT};
+use crate::adapters::http::SharedStore;
+use crate::adapters::lockfile::RucheLock;
+use crate::adapters::sqlite::SqliteStore;
+use crate::app::recover_on_startup;
+use crate::domain::{Config, Playbook};
+
+/// How often the Daemon's polling loop wakes.
+const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Options for starting the Daemon (`ruche serve`).
 #[derive(Debug, Clone)]
@@ -30,14 +42,364 @@ impl Default for ServeOptions {
     }
 }
 
+/// A started Daemon, controllable in process.
+///
+/// [`RunningDaemon::start`] is synchronous: it takes the `.ruche/` lock, opens
+/// SQLite, recovers Runs left active by a previous process, loads configuration
+/// and Playbooks, and binds the listener before returning. The `axum` server
+/// then runs on a dedicated background thread with its own Tokio runtime, so a
+/// synchronous caller (a `#[test]` using `reqwest::blocking`, or `serve`) never
+/// has to own a runtime itself.
+#[derive(Debug)]
+pub struct RunningDaemon {
+    base_url: String,
+    port: u16,
+    store: SharedStore<SqliteStore>,
+    config: Config,
+    playbooks: Vec<Playbook>,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    join: Option<std::thread::JoinHandle<()>>,
+    failure: Arc<Mutex<Option<DaemonError>>>,
+}
+
+impl RunningDaemon {
+    /// Start the Daemon and return once the listener is bound and serving.
+    ///
+    /// A `port` of `0` asks the OS for an ephemeral port; [`Self::port`] and
+    /// [`Self::base_url`] report the one actually bound.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DaemonError`] if configuration or Playbooks are invalid, if
+    /// another Daemon holds the `.ruche/` lock, if SQLite cannot be opened or
+    /// recovered, or if the listener cannot be bound.
+    pub fn start(options: ServeOptions) -> Result<Self, DaemonError> {
+        let config = load_config(&options.config_path)?;
+        let playbooks = load_playbooks(&options.playbooks_dir)?;
+
+        let lock = RucheLock::acquire(&options.state_dir)?;
+        let mut store = SqliteStore::open(&options.state_dir)?;
+        recover_on_startup(&mut store, current_unix_secs())?;
+        let store: SharedStore<SqliteStore> = Arc::new(Mutex::new(store));
+
+        let listener =
+            std::net::TcpListener::bind((DEFAULT_HOST, options.port)).map_err(|error| {
+                daemon_error(
+                    format!("cannot bind {DEFAULT_HOST}:{}", options.port),
+                    error,
+                )
+            })?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|error| daemon_error("cannot make the daemon listener non-blocking", error))?;
+        let bound_port = listener
+            .local_addr()
+            .map_err(|error| daemon_error("cannot read the daemon listener address", error))?
+            .port();
+        let base_url = format!("http://{DEFAULT_HOST}:{bound_port}");
+
+        let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let failure: Arc<Mutex<Option<DaemonError>>> = Arc::new(Mutex::new(None));
+        let thread_failure = Arc::clone(&failure);
+        let router_store = Arc::clone(&store);
+
+        let join = std::thread::Builder::new()
+            .name("ruche-daemon".to_owned())
+            .spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime,
+                    Err(error) => {
+                        set_failure(
+                            &thread_failure,
+                            daemon_error("cannot build the daemon runtime", error),
+                        );
+                        return;
+                    }
+                };
+
+                let outcome = runtime.block_on(async move {
+                    let listener =
+                        tokio::net::TcpListener::from_std(listener).map_err(|error| {
+                            daemon_error("cannot register the daemon listener", error)
+                        })?;
+
+                    // The lock is held for as long as this future lives, which
+                    // is exactly as long as the server is accepting requests.
+                    let _lock = lock;
+                    let _ = ready_tx.send(());
+
+                    // One oneshot fans out to the server and the polling loop.
+                    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+                    tokio::spawn(async move {
+                        let _ = shutdown_rx.await;
+                        let _ = stop_tx.send(true);
+                    });
+
+                    let poller = tokio::spawn(poll_sources(stop_rx.clone()));
+                    let server = axum::serve(listener, crate::adapters::http::router(router_store))
+                        .with_graceful_shutdown(wait_for_stop(stop_rx));
+                    let result = server
+                        .await
+                        .map_err(|error| daemon_error("the daemon server failed", error));
+
+                    // The poller observes the same stop signal; aborting is a
+                    // belt-and-braces guard should the bridge task have died.
+                    poller.abort();
+                    let _ = poller.await;
+                    result
+                });
+
+                if let Err(error) = outcome {
+                    set_failure(&thread_failure, error);
+                }
+            })
+            .map_err(|error| daemon_error("cannot spawn the daemon thread", error))?;
+
+        if ready_rx.recv().is_err() {
+            let _ = join.join();
+            return Err(take_failure(&failure));
+        }
+
+        Ok(Self {
+            base_url,
+            port: bound_port,
+            store,
+            config,
+            playbooks,
+            shutdown: Some(shutdown),
+            join: Some(join),
+            failure,
+        })
+    }
+
+    /// The base URL the Daemon is listening on (`$RUCHE_URL`).
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// The TCP port the Daemon actually bound.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// A handle to the Daemon's SQLite store.
+    pub fn store(&self) -> SharedStore<SqliteStore> {
+        Arc::clone(&self.store)
+    }
+
+    /// The resolved configuration the Daemon loaded.
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// The resolved Playbooks the Daemon loaded.
+    pub fn playbooks(&self) -> &[Playbook] {
+        &self.playbooks
+    }
+
+    /// Stop the server gracefully, join its thread and release the lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DaemonError::Runtime`] if the background runtime failed after
+    /// the Daemon started serving.
+    pub fn shutdown(mut self) -> Result<(), DaemonError> {
+        self.stop_and_join()
+    }
+
+    fn stop_and_join(&mut self) -> Result<(), DaemonError> {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+
+        match self.failure.lock() {
+            Ok(mut slot) => match slot.take() {
+                Some(error) => Err(error),
+                None => Ok(()),
+            },
+            Err(_) => Err(DaemonError::Runtime(
+                "the daemon failure record was poisoned".to_owned(),
+            )),
+        }
+    }
+}
+
+impl Drop for RunningDaemon {
+    fn drop(&mut self) {
+        // A test that panics, or a caller that forgets `shutdown`, must still
+        // stop the server and release the `.ruche/` lock.
+        let _ = self.stop_and_join();
+    }
+}
+
 /// Run the Daemon until `SIGINT` or `SIGTERM` arrives.
 ///
 /// # Errors
 ///
 /// Returns [`DaemonError`] if locking, SQLite initialization, configuration or
 /// Playbook loading, or server binding fails.
-pub fn serve(_options: ServeOptions) -> Result<(), DaemonError> {
-    Ok(())
+pub fn serve(options: ServeOptions) -> Result<(), DaemonError> {
+    let daemon = RunningDaemon::start(options)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| daemon_error("cannot build the signal runtime", error))?;
+    runtime.block_on(wait_for_shutdown_signal())?;
+    daemon.shutdown()
+}
+
+/// Resolve once the process receives `SIGINT` or `SIGTERM`.
+async fn wait_for_shutdown_signal() -> Result<(), DaemonError> {
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|error| daemon_error("cannot listen for SIGTERM", error))?;
+
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => {
+            result.map_err(|error| daemon_error("cannot listen for SIGINT", error))
+        }
+        _ = terminate.recv() => Ok(()),
+    }
+}
+
+/// Periodic polling seam for Sources.
+///
+/// Wave 1 only wires the lifecycle: the loop wakes every [`POLL_INTERVAL`]
+/// until the stop signal fires.
+async fn poll_sources(mut stop: tokio::sync::watch::Receiver<bool>) {
+    let mut interval = tokio::time::interval(POLL_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = interval.tick() => {}
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Resolve when the Daemon has been asked to stop.
+async fn wait_for_stop(mut stop: tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *stop.borrow() {
+            return;
+        }
+        if stop.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Load, parse and resolve `config.yaml`.
+fn load_config(path: &Path) -> Result<Config, DaemonError> {
+    let yaml = fs::read_to_string(path).map_err(|source| DaemonError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let config = Config::parse(&yaml).map_err(|source| DaemonError::Config {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    config
+        .resolve_env(|name| std::env::var(name).ok())
+        .map_err(|source| DaemonError::Config {
+            path: path.to_path_buf(),
+            source,
+        })
+}
+
+/// Load, parse and resolve every `*.md` Playbook directly inside `directory`.
+fn load_playbooks(directory: &Path) -> Result<Vec<Playbook>, DaemonError> {
+    let entries = fs::read_dir(directory).map_err(|source| DaemonError::Io {
+        path: directory.to_path_buf(),
+        source,
+    })?;
+
+    let mut paths = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|source| DaemonError::Io {
+            path: directory.to_path_buf(),
+            source,
+        })?;
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let file_type = entry.file_type().map_err(|source| DaemonError::Io {
+            path: entry.path(),
+            source,
+        })?;
+        // Symlinks are deliberately ignored so the loaded set depends only on
+        // the Playbook directory the operator passed.
+        if !file_type.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("md") {
+            continue;
+        }
+        paths.push(path);
+    }
+    paths.sort();
+
+    let mut seen = BTreeSet::new();
+    let mut playbooks = Vec::with_capacity(paths.len());
+    for path in paths {
+        let markdown = fs::read_to_string(&path).map_err(|source| DaemonError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        let playbook = Playbook::parse(&markdown).map_err(|source| DaemonError::Playbook {
+            path: path.clone(),
+            source,
+        })?;
+        let playbook = playbook
+            .resolve_env(|name| std::env::var(name).ok())
+            .map_err(|source| DaemonError::Playbook {
+                path: path.clone(),
+                source,
+            })?;
+        if !seen.insert(playbook.name().to_owned()) {
+            return Err(DaemonError::DuplicatePlaybook {
+                name: playbook.name().to_owned(),
+                path,
+            });
+        }
+        playbooks.push(playbook);
+    }
+    Ok(playbooks)
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn daemon_error(context: impl std::fmt::Display, error: impl std::fmt::Display) -> DaemonError {
+    DaemonError::Runtime(format!("{context}: {error}"))
+}
+
+fn set_failure(slot: &Mutex<Option<DaemonError>>, error: DaemonError) {
+    if let Ok(mut slot) = slot.lock() {
+        *slot = Some(error);
+    }
+}
+
+fn take_failure(slot: &Mutex<Option<DaemonError>>) -> DaemonError {
+    let recorded = slot.lock().ok().and_then(|mut slot| slot.take());
+    recorded.unwrap_or_else(|| {
+        DaemonError::Runtime("the daemon thread stopped before it started serving".to_owned())
+    })
 }
 
 /// Why the Daemon could not start or stopped with an error.
@@ -90,4 +452,170 @@ pub enum DaemonError {
     /// The HTTP listener or runtime failed.
     #[error("daemon runtime failed: {0}")]
     Runtime(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use super::*;
+    use crate::adapters::api::DEFAULT_HOST;
+    use crate::adapters::lockfile::{LOCK_FILE, LockError};
+    use crate::app::StorePort;
+    use crate::domain::{
+        ActivePhase, ResourceKey, Run, RunId, RunSpec, RunState, StateFingerprint,
+    };
+
+    const CONFIG: &str = r#"identity:
+  persona: ruche-bot
+"#;
+
+    const PLAYBOOK: &str = r#"---
+name: deploy
+runner: shell
+on:
+  - source: cron
+    schedule: "0 * * * *"
+---
+echo tick
+"#;
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+
+    impl TempDir {
+        fn new() -> Self {
+            let unique = format!(
+                "ruche-daemon-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            );
+            let path = std::env::temp_dir().join(unique);
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+
+        fn options(&self) -> ServeOptions {
+            ServeOptions {
+                config_path: self.path.join("config.yaml"),
+                playbooks_dir: self.path.join("playbooks"),
+                state_dir: self.path.join(".ruche"),
+                port: 0,
+            }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn write_config(directory: &TempDir, yaml: &str) {
+        fs::write(directory.path.join("config.yaml"), yaml).unwrap();
+    }
+
+    fn write_playbook(directory: &TempDir, file: &str, markdown: &str) {
+        let playbooks = directory.path.join("playbooks");
+        fs::create_dir_all(&playbooks).unwrap();
+        fs::write(playbooks.join(file), markdown).unwrap();
+    }
+
+    fn active_run(id: &str) -> Run {
+        Run::restore(
+            RunSpec {
+                id: RunId::new(id).unwrap(),
+                playbook: "deploy",
+                runner_kind: "shell",
+                harness_session_id: None,
+                resource_key: ResourceKey::jira("SAM-1").unwrap(),
+                state_fingerprint: StateFingerprint::new("fp-1").unwrap(),
+                started_at: 100,
+            },
+            RunState::Active {
+                phase: ActivePhase::Executing,
+            },
+        )
+    }
+
+    #[test]
+    fn starts_on_an_ephemeral_port_recovers_runs_and_shuts_down_cleanly() {
+        let directory = TempDir::new();
+        write_config(&directory, CONFIG);
+        write_playbook(&directory, "deploy.md", PLAYBOOK);
+        let options = directory.options();
+
+        // Seed an active Run as a previous, crashed Daemon would have left it.
+        {
+            let mut store = SqliteStore::open(&options.state_dir).unwrap();
+            store.save_run(&active_run("run-crashed")).unwrap();
+        }
+
+        let daemon = RunningDaemon::start(options.clone()).unwrap();
+        assert!(daemon.port() > 0);
+        assert!(
+            daemon
+                .base_url()
+                .starts_with(&format!("http://{DEFAULT_HOST}:"))
+        );
+        assert_eq!(daemon.config().identity().persona(), "ruche-bot");
+        assert_eq!(daemon.playbooks().len(), 1);
+        assert_eq!(daemon.playbooks()[0].name(), "deploy");
+
+        let store = daemon.store();
+        let recovered = store
+            .lock()
+            .unwrap()
+            .get_run(&RunId::new("run-crashed").unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(matches!(recovered.state(), RunState::Interrupted { .. }));
+
+        let error = RunningDaemon::start(options.clone()).unwrap_err();
+        assert!(matches!(error, DaemonError::Lock(LockError::Held { .. })));
+
+        let port = daemon.port();
+        daemon.shutdown().unwrap();
+
+        assert!(!options.state_dir.join(LOCK_FILE).exists());
+        assert!(std::net::TcpStream::connect((DEFAULT_HOST, port)).is_err());
+    }
+
+    #[test]
+    fn duplicate_playbook_names_are_rejected() {
+        let directory = TempDir::new();
+        write_config(&directory, CONFIG);
+        write_playbook(&directory, "a.md", PLAYBOOK);
+        write_playbook(&directory, "b.md", PLAYBOOK);
+
+        let error = RunningDaemon::start(directory.options()).unwrap_err();
+        match error {
+            DaemonError::DuplicatePlaybook { name, .. } => assert_eq!(name, "deploy"),
+            other => panic!("unexpected error: {other}"),
+        }
+    }
+
+    #[test]
+    fn invalid_configuration_is_rejected() {
+        let directory = TempDir::new();
+        write_config(&directory, "identity:\n  persona: \"  \"\n");
+        write_playbook(&directory, "deploy.md", PLAYBOOK);
+
+        let error = RunningDaemon::start(directory.options()).unwrap_err();
+        assert!(matches!(error, DaemonError::Config { .. }));
+    }
+
+    #[test]
+    fn invalid_playbook_is_rejected() {
+        let directory = TempDir::new();
+        write_config(&directory, CONFIG);
+        write_playbook(&directory, "deploy.md", "# no frontmatter\n");
+
+        let error = RunningDaemon::start(directory.options()).unwrap_err();
+        assert!(matches!(error, DaemonError::Playbook { .. }));
+    }
 }
