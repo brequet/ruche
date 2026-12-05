@@ -380,13 +380,13 @@ fn environment(
     env.insert("RUCHE_URL".to_owned(), ruche_url.to_owned());
     env.insert("EVENT_REASONS".to_owned(), candidate.reasons.join(","));
     for (key, value) in &candidate.payload {
-        env.insert(event_variable(key), value.clone());
+        env.insert(payload_variable(key), value.clone());
     }
     env
 }
 
 /// Turn a payload key into its `EVENT_*` variable name.
-fn event_variable(key: &str) -> String {
+fn payload_variable(key: &str) -> String {
     let mut name = String::with_capacity("EVENT_".len() + key.len());
     name.push_str("EVENT_");
     for character in key.chars() {
@@ -772,10 +772,10 @@ mod tests {
     }
 
     #[test]
-    fn payload_keys_are_sanitized_into_event_variables() {
-        assert_eq!(event_variable("source_branch"), "EVENT_SOURCE_BRANCH");
-        assert_eq!(event_variable("weird-key.1"), "EVENT_WEIRD_KEY_1");
-        assert_eq!(event_variable("url"), "EVENT_URL");
+    fn payload_keys_are_sanitized_into_variables() {
+        assert_eq!(payload_variable("source_branch"), "EVENT_SOURCE_BRANCH");
+        assert_eq!(payload_variable("weird-key.1"), "EVENT_WEIRD_KEY_1");
+        assert_eq!(payload_variable("url"), "EVENT_URL");
     }
 
     #[test]
