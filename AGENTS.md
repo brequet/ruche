@@ -57,3 +57,11 @@ Dependencies point inward: `main -> adapters -> app -> domain`.
 - New dependencies: mature, widely known crates only (stable, LLM-friendly).
 - Keep modules deep: small public interfaces, implementation hidden.
 - Do not create empty placeholder directories.
+
+## Sub-agent delegation
+
+One dedicated git worktree per parallel implementer, never a shared checkout.
+Never use `--no-verify`: hooks and `just verify` are the gate. Report
+out-of-scope findings instead of patching symptoms in the wrong layer. Merge
+implementer branches sequentially, run `just verify` after each, then remove
+the worktrees.

@@ -241,10 +241,11 @@ fn format_runs(runs: &[RunDto]) -> String {
 /// Render one Run as a readable multi-line summary.
 fn format_run_summary(run: &RunDto) -> String {
     format!(
-        "id: {}\nplaybook: {}\nrunner: {}\nresource: {}\nfingerprint: {}\nstate: {}\nphase: {}\nstarted_at: {}\nended_at: {}\nsummary: {}\nerror: {}\n",
+        "id: {}\nplaybook: {}\nrunner: {}\nharness_session: {}\nresource: {}\nfingerprint: {}\nstate: {}\nphase: {}\nstarted_at: {}\nended_at: {}\nsummary: {}\nerror: {}\n",
         run.id,
         run.playbook,
         run.runner_kind,
+        run.harness_session_id.as_deref().unwrap_or("-"),
         run.resource_key,
         run.state_fingerprint,
         run.state,
@@ -647,13 +648,14 @@ mod tests {
     fn formats_a_run_summary() {
         assert_eq!(
             format_run_summary(&sample_run()),
-            "id: run-1\nplaybook: implement-ticket\nrunner: opencode\nresource: jira:SAM-123\nfingerprint: deadbeef\nstate: succeeded\nphase: -\nstarted_at: 1700000000\nended_at: 1700000100\nsummary: opened merge request\nerror: -\n"
+            "id: run-1\nplaybook: implement-ticket\nrunner: opencode\nharness_session: session-1\nresource: jira:SAM-123\nfingerprint: deadbeef\nstate: succeeded\nphase: -\nstarted_at: 1700000000\nended_at: 1700000100\nsummary: opened merge request\nerror: -\n"
         );
     }
 
     #[test]
     fn formats_a_run_summary_with_optional_fields() {
         let mut run = sample_run();
+        run.harness_session_id = None;
         run.state = "failed".to_owned();
         run.phase = Some("agent".to_owned());
         run.ended_at = None;
@@ -662,7 +664,7 @@ mod tests {
 
         assert_eq!(
             format_run_summary(&run),
-            "id: run-1\nplaybook: implement-ticket\nrunner: opencode\nresource: jira:SAM-123\nfingerprint: deadbeef\nstate: failed\nphase: agent\nstarted_at: 1700000000\nended_at: -\nsummary: -\nerror: boom\n"
+            "id: run-1\nplaybook: implement-ticket\nrunner: opencode\nharness_session: -\nresource: jira:SAM-123\nfingerprint: deadbeef\nstate: failed\nphase: agent\nstarted_at: 1700000000\nended_at: -\nsummary: -\nerror: boom\n"
         );
     }
 }

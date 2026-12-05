@@ -20,6 +20,9 @@ use crate::domain::{ResourceKey, RunId};
 /// How long to wait for the TCP connection to the Daemon.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long a whole request may take before it is abandoned.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// HTTP client for short-lived `ruche` CLI subcommands.
 #[derive(Debug, Clone)]
 pub struct HttpClient {
@@ -65,6 +68,7 @@ impl HttpClient {
         }
         let client = Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
             .build()
             .map_err(|error| HttpClientError::Unreachable {
                 url: base_url.clone(),
