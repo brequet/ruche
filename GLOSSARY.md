@@ -41,7 +41,9 @@ Avoid: connector, integration, provider, plugin, trigger source.
 ### Candidate
 One resource observed by a Source during a poll: ResourceKey, StateFingerprint,
 reasons, payload and hydrated context. Not a Run; the core decides whether to
-start one.
+start one. Exception: `$EVENT_*` and `{{event.*}}` are the stable external
+payload names in Playbooks and hooks; do not use `event` anywhere else in Rust
+code.
 Avoid: event, item, record.
 
 ### ResourceKey
