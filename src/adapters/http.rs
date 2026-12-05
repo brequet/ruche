@@ -2,18 +2,615 @@
 
 use std::sync::{Arc, Mutex};
 
-use axum::Router;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::routing::get;
+use axum::{Json, Router};
 
-use crate::app::StorePort;
+use crate::adapters::api::{
+    AUDITS_PATH, ApiErrorResponse, AuditDto, AuditsQuery, CORRELATIONS_PATH, CorrelationDto,
+    CorrelationsQuery, CreateCorrelationRequest, HEALTH_PATH, HealthResponse, RUN_BY_ID_PATH,
+    RUNS_PATH, RunDto, RunsQuery, SCHEMA_PATH, SchemasResponse,
+};
+use crate::app::{StoreError, StorePort};
+use crate::domain::{Config, Correlation, Playbook, ResourceKey, Run, RunId, TriggerAudit};
 
 /// Thread-safe handle to a synchronous [`StorePort`].
 pub type SharedStore<S> = Arc<Mutex<S>>;
+
+/// JSON error envelope with its HTTP status.
+type ApiError = (StatusCode, Json<ApiErrorResponse>);
+
+fn failure(status: StatusCode, error: impl Into<String>) -> ApiError {
+    (
+        status,
+        Json(ApiErrorResponse {
+            error: error.into(),
+        }),
+    )
+}
+
+fn store_failure(error: StoreError) -> ApiError {
+    failure(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+}
+
+impl<S> StorePort for SharedStore<S>
+where
+    S: StorePort,
+{
+    fn recover_interrupted_runs(&mut self, now: u64) -> Result<usize, StoreError> {
+        let mut store = self
+            .lock()
+            .map_err(|_| StoreError::backend("store lock poisoned"))?;
+        let result = store.recover_interrupted_runs(now);
+        drop(store);
+        result
+    }
+
+    fn has_active_run(&self) -> Result<bool, StoreError> {
+        let store = self
+            .lock()
+            .map_err(|_| StoreError::backend("store lock poisoned"))?;
+        let result = store.has_active_run();
+        drop(store);
+        result
+    }
+
+    fn list_runs_for_resource(
+        &self,
+        playbook: &str,
+        key: &ResourceKey,
+    ) -> Result<Vec<Run>, StoreError> {
+        let store = self
+            .lock()
+            .map_err(|_| StoreError::backend("store lock poisoned"))?;
+        let result = store.list_runs_for_resource(playbook, key);
+        drop(store);
+        result
+    }
+
+    fn list_runs(
+        &self,
+        playbook: Option<&str>,
+        key: Option<&ResourceKey>,
+    ) -> Result<Vec<Run>, StoreError> {
+        let store = self
+            .lock()
+            .map_err(|_| StoreError::backend("store lock poisoned"))?;
+        let result = store.list_runs(playbook, key);
+        drop(store);
+        result
+    }
+
+    fn get_run(&self, id: &RunId) -> Result<Option<Run>, StoreError> {
+        let store = self
+            .lock()
+            .map_err(|_| StoreError::backend("store lock poisoned"))?;
+        let result = store.get_run(id);
+        drop(store);
+        result
+    }
+
+    fn save_run(&mut self, run: &Run) -> Result<(), StoreError> {
+        let mut store = self
+            .lock()
+            .map_err(|_| StoreError::backend("store lock poisoned"))?;
+        let result = store.save_run(run);
+        drop(store);
+        result
+    }
+
+    fn record_audit(&mut self, audit: &TriggerAudit) -> Result<(), StoreError> {
+        let mut store = self
+            .lock()
+            .map_err(|_| StoreError::backend("store lock poisoned"))?;
+        let result = store.record_audit(audit);
+        drop(store);
+        result
+    }
+
+    fn list_audits(&self, playbook: Option<&str>) -> Result<Vec<TriggerAudit>, StoreError> {
+        let store = self
+            .lock()
+            .map_err(|_| StoreError::backend("store lock poisoned"))?;
+        let result = store.list_audits(playbook);
+        drop(store);
+        result
+    }
+
+    fn save_correlation(&mut self, correlation: &Correlation) -> Result<(), StoreError> {
+        let mut store = self
+            .lock()
+            .map_err(|_| StoreError::backend("store lock poisoned"))?;
+        let result = store.save_correlation(correlation);
+        drop(store);
+        result
+    }
+
+    fn list_correlations(&self, key: &ResourceKey) -> Result<Vec<Correlation>, StoreError> {
+        let store = self
+            .lock()
+            .map_err(|_| StoreError::backend("store lock poisoned"))?;
+        let result = store.list_correlations(key);
+        drop(store);
+        result
+    }
+}
 
 /// Build the HTTP API router backed by `store`.
 pub fn router<S>(store: SharedStore<S>) -> Router
 where
     S: StorePort + Send + 'static,
 {
-    let _ = store;
     Router::new()
+        .route(HEALTH_PATH, get(health))
+        .route(SCHEMA_PATH, get(schema))
+        .route(RUNS_PATH, get(list_runs))
+        .route(RUN_BY_ID_PATH, get(get_run))
+        .route(
+            CORRELATIONS_PATH,
+            get(list_correlations).post(create_correlation),
+        )
+        .route(AUDITS_PATH, get(list_audits))
+        .with_state(store)
+}
+
+async fn health() -> Json<HealthResponse> {
+    Json(HealthResponse {
+        status: "ok".to_owned(),
+    })
+}
+
+async fn schema() -> Result<Json<SchemasResponse>, ApiError> {
+    let playbook = serde_json::to_value(Playbook::json_schema())
+        .map_err(|error| failure(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    let config = serde_json::to_value(Config::json_schema())
+        .map_err(|error| failure(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    Ok(Json(SchemasResponse { playbook, config }))
+}
+
+async fn list_runs<S>(
+    State(store): State<SharedStore<S>>,
+    Query(query): Query<RunsQuery>,
+) -> Result<Json<Vec<RunDto>>, ApiError>
+where
+    S: StorePort + Send + 'static,
+{
+    let resource_key = match query.resource_key.as_deref() {
+        Some(raw) => Some(
+            raw.parse::<ResourceKey>()
+                .map_err(|error| failure(StatusCode::BAD_REQUEST, error.to_string()))?,
+        ),
+        None => None,
+    };
+
+    let runs = store
+        .list_runs(query.playbook.as_deref(), resource_key.as_ref())
+        .map_err(store_failure)?;
+    Ok(Json(runs.iter().map(RunDto::from).collect()))
+}
+
+async fn get_run<S>(
+    State(store): State<SharedStore<S>>,
+    Path(id): Path<String>,
+) -> Result<Json<RunDto>, ApiError>
+where
+    S: StorePort + Send + 'static,
+{
+    let run_id = parse_run_id(&id)?;
+
+    match store.get_run(&run_id).map_err(store_failure)? {
+        Some(run) => Ok(Json(RunDto::from(&run))),
+        None => Err(failure(
+            StatusCode::NOT_FOUND,
+            format!("run `{id}` was not found"),
+        )),
+    }
+}
+
+/// Parse a Run id from a path segment.
+///
+/// A path separator never appears in a Run id and only produces traversal-shaped
+/// requests, so reject it before [`RunId::new`].
+fn parse_run_id(raw: &str) -> Result<RunId, ApiError> {
+    if raw.contains('/') {
+        return Err(failure(
+            StatusCode::BAD_REQUEST,
+            "a run id must not contain `/`",
+        ));
+    }
+    RunId::new(raw).map_err(|error| failure(StatusCode::BAD_REQUEST, error.to_string()))
+}
+
+async fn create_correlation<S>(
+    State(mut store): State<SharedStore<S>>,
+    Json(payload): Json<CreateCorrelationRequest>,
+) -> Result<(StatusCode, Json<CorrelationDto>), ApiError>
+where
+    S: StorePort + Send + 'static,
+{
+    let from = payload
+        .from
+        .parse::<ResourceKey>()
+        .map_err(|error| failure(StatusCode::BAD_REQUEST, error.to_string()))?;
+    let to = payload
+        .to
+        .parse::<ResourceKey>()
+        .map_err(|error| failure(StatusCode::BAD_REQUEST, error.to_string()))?;
+
+    let correlation = Correlation::new(from, to);
+    store
+        .save_correlation(&correlation)
+        .map_err(store_failure)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(CorrelationDto::from(&correlation)),
+    ))
+}
+
+async fn list_correlations<S>(
+    State(store): State<SharedStore<S>>,
+    Query(query): Query<CorrelationsQuery>,
+) -> Result<Json<Vec<CorrelationDto>>, ApiError>
+where
+    S: StorePort + Send + 'static,
+{
+    let key = query
+        .resource_key
+        .parse::<ResourceKey>()
+        .map_err(|error| failure(StatusCode::BAD_REQUEST, error.to_string()))?;
+
+    let correlations = store.list_correlations(&key).map_err(store_failure)?;
+    Ok(Json(
+        correlations.iter().map(CorrelationDto::from).collect(),
+    ))
+}
+
+async fn list_audits<S>(
+    State(store): State<SharedStore<S>>,
+    Query(query): Query<AuditsQuery>,
+) -> Result<Json<Vec<AuditDto>>, ApiError>
+where
+    S: StorePort + Send + 'static,
+{
+    let audits = store
+        .list_audits(query.playbook.as_deref())
+        .map_err(store_failure)?;
+    Ok(Json(audits.iter().map(AuditDto::from).collect()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use http_body_util::BodyExt;
+    use serde::de::DeserializeOwned;
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::adapters::sqlite::SqliteStore;
+    use crate::domain::{
+        ActivePhase, FailurePhase, Run, RunSpec, RunState, StateFingerprint, TriggerAudit,
+        TriggerDecision,
+    };
+
+    type TestStore = Arc<Mutex<SqliteStore>>;
+
+    fn store() -> TestStore {
+        Arc::new(Mutex::new(SqliteStore::in_memory().unwrap()))
+    }
+
+    fn run(id: &str, playbook: &str, resource: &str, started_at: u64, state: RunState) -> Run {
+        Run::restore(
+            RunSpec {
+                id: RunId::new(id).unwrap(),
+                playbook,
+                runner_kind: "shell",
+                harness_session_id: Some("session-1"),
+                resource_key: ResourceKey::jira(resource).unwrap(),
+                state_fingerprint: StateFingerprint::new("fp-1").unwrap(),
+                started_at,
+            },
+            state,
+        )
+    }
+
+    fn succeeded(ended_at: u64) -> RunState {
+        RunState::Succeeded {
+            ended_at,
+            summary: Some("done".to_owned()),
+        }
+    }
+
+    fn save(store: &TestStore, run: &Run) {
+        store.lock().unwrap().save_run(run).unwrap();
+    }
+
+    fn audit(playbook: &str, evaluated_at: u64) -> TriggerAudit {
+        TriggerAudit::new(
+            playbook,
+            ResourceKey::jira("SAM-1").unwrap(),
+            StateFingerprint::new("fp-1").unwrap(),
+            evaluated_at,
+            TriggerDecision::Fire { attempt: 1 },
+            Some(RunId::new("run-1").unwrap()),
+        )
+    }
+
+    async fn json<T: DeserializeOwned>(response: axum::response::Response) -> T {
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn get(uri: &str) -> Request<Body> {
+        Request::builder().uri(uri).body(Body::empty()).unwrap()
+    }
+
+    fn post_json(uri: &str, body: &serde_json::Value) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn health_reports_ok() {
+        let response = router(store()).oneshot(get(HEALTH_PATH)).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: HealthResponse = json(response).await;
+        assert_eq!(
+            body,
+            HealthResponse {
+                status: "ok".to_owned()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn schema_exposes_the_playbook_and_config_schemas() {
+        let response = router(store()).oneshot(get(SCHEMA_PATH)).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: SchemasResponse = json(response).await;
+        assert!(body.playbook.get("properties").is_some());
+        assert!(body.playbook["properties"].get("name").is_some());
+        assert!(body.config.get("properties").is_some());
+        assert!(body.config["properties"].get("identity").is_some());
+        assert!(body.config["properties"].get("limits").is_some());
+    }
+
+    #[tokio::test]
+    async fn runs_are_listed_in_start_order() {
+        let store = store();
+        let first = run("run-1", "deploy", "SAM-1", 100, succeeded(101));
+        let second = run("run-2", "maintain", "SAM-1", 200, succeeded(201));
+        let third = run("run-3", "deploy", "SAM-2", 300, succeeded(301));
+        save(&store, &first);
+        save(&store, &second);
+        save(&store, &third);
+
+        let response = router(store).oneshot(get(RUNS_PATH)).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let runs: Vec<RunDto> = json(response).await;
+        assert_eq!(
+            runs.iter().map(|run| run.id.as_str()).collect::<Vec<_>>(),
+            ["run-1", "run-2", "run-3"]
+        );
+        assert_eq!(runs[0].playbook, "deploy");
+        assert_eq!(runs[0].resource_key, "jira:SAM-1");
+        assert_eq!(runs[0].state, "succeeded");
+        assert_eq!(runs[0].summary.as_deref(), Some("done"));
+    }
+
+    #[tokio::test]
+    async fn runs_can_be_filtered_by_playbook_and_resource() {
+        let store = store();
+        save(
+            &store,
+            &run("run-1", "deploy", "SAM-1", 100, succeeded(101)),
+        );
+        save(
+            &store,
+            &run("run-2", "maintain", "SAM-1", 200, succeeded(201)),
+        );
+        save(
+            &store,
+            &run("run-3", "deploy", "SAM-2", 300, succeeded(301)),
+        );
+        let app = router(store);
+
+        let response = app
+            .clone()
+            .oneshot(get("/api/runs?playbook=deploy"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let runs: Vec<RunDto> = json(response).await;
+        assert_eq!(
+            runs.iter().map(|run| run.id.as_str()).collect::<Vec<_>>(),
+            ["run-1", "run-3"]
+        );
+
+        let response = app
+            .clone()
+            .oneshot(get("/api/runs?resource_key=jira:SAM-1"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let runs: Vec<RunDto> = json(response).await;
+        assert_eq!(
+            runs.iter().map(|run| run.id.as_str()).collect::<Vec<_>>(),
+            ["run-1", "run-2"]
+        );
+    }
+
+    #[tokio::test]
+    async fn runs_reject_an_invalid_resource_key_filter() {
+        let response = router(store())
+            .oneshot(get("/api/runs?resource_key=not-a-key"))
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body: ApiErrorResponse = json(response).await;
+        assert!(!body.error.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_known_run_is_returned_by_id() {
+        let store = store();
+        let saved = run(
+            "run-1",
+            "deploy",
+            "SAM-1",
+            100,
+            RunState::Failed {
+                ended_at: 110,
+                phase: FailurePhase::Runner,
+                error: "boom".to_owned(),
+            },
+        );
+        save(&store, &saved);
+
+        let response = router(store).oneshot(get("/api/runs/run-1")).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: RunDto = json(response).await;
+        assert_eq!(body.id, "run-1");
+        assert_eq!(body.state, "failed");
+        assert_eq!(body.phase.as_deref(), Some("runner"));
+        assert_eq!(body.error.as_deref(), Some("boom"));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_run_is_a_not_found() {
+        let response = router(store())
+            .oneshot(get("/api/runs/run-missing"))
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body: ApiErrorResponse = json(response).await;
+        assert!(body.error.contains("run-missing"));
+    }
+
+    #[tokio::test]
+    async fn an_invalid_run_id_is_a_bad_request() {
+        for uri in ["/api/runs/..%2Fbad", "/api/runs/bad%20id"] {
+            let response = router(store()).oneshot(get(uri)).await.unwrap();
+
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "uri `{uri}`");
+            let body: ApiErrorResponse = json(response).await;
+            assert!(!body.error.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn correlations_are_created_and_read_from_both_sides() {
+        let app = router(store());
+        let payload = serde_json::json!({
+            "from": "jira:SAM-1",
+            "to": "gitlab:mr:group/project!7",
+        });
+
+        let response = app
+            .clone()
+            .oneshot(post_json(CORRELATIONS_PATH, &payload))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let created: CorrelationDto = json(response).await;
+        assert_eq!(created.from, "jira:SAM-1");
+        assert_eq!(created.to, "gitlab:mr:group/project!7");
+
+        for key in ["jira:SAM-1", "gitlab:mr:group/project!7"] {
+            let response = app
+                .clone()
+                .oneshot(get(&format!("{CORRELATIONS_PATH}?resource_key={key}")))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let correlations: Vec<CorrelationDto> = json(response).await;
+            assert_eq!(correlations, vec![created.clone()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn correlations_reject_invalid_resource_keys() {
+        let app = router(store());
+
+        let response = app
+            .clone()
+            .oneshot(post_json(
+                CORRELATIONS_PATH,
+                &serde_json::json!({ "from": "not-a-key", "to": "jira:SAM-1" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let response = app
+            .oneshot(get("/api/correlations?resource_key=not-a-key"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn audits_are_listed_and_filtered_by_playbook() {
+        let store = store();
+        {
+            let mut guard = store.lock().unwrap();
+            guard.record_audit(&audit("deploy", 100)).unwrap();
+            guard.record_audit(&audit("maintain", 200)).unwrap();
+        }
+        let app = router(store);
+
+        let response = app.clone().oneshot(get(AUDITS_PATH)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let audits: Vec<AuditDto> = json(response).await;
+        assert_eq!(audits.len(), 2);
+        assert_eq!(audits[0].playbook, "deploy");
+        assert_eq!(audits[0].run_id.as_deref(), Some("run-1"));
+
+        let response = app
+            .oneshot(get("/api/audits?playbook=deploy"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let audits: Vec<AuditDto> = json(response).await;
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0].playbook, "deploy");
+    }
+
+    #[tokio::test]
+    async fn active_runs_carry_their_phase() {
+        let store = store();
+        save(
+            &store,
+            &run(
+                "run-1",
+                "deploy",
+                "SAM-1",
+                100,
+                RunState::Active {
+                    phase: ActivePhase::Executing,
+                },
+            ),
+        );
+
+        let response = router(store).oneshot(get("/api/runs/run-1")).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: RunDto = json(response).await;
+        assert_eq!(body.state, "active");
+        assert_eq!(body.phase.as_deref(), Some("executing"));
+        assert_eq!(body.ended_at, None);
+    }
 }
