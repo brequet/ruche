@@ -751,6 +751,46 @@ exit 3
     }
 
     #[test]
+    fn times_out_after_the_session_started_and_kills_the_harness() {
+        let temp = TempDir::new();
+        let mut adapter = adapter(
+            &temp,
+            "#!/bin/sh\necho '{\"type\":\"step_start\",\"sessionID\":\"session-1\"}'\nsleep 5\n",
+        );
+        let workspace = adapter.workspace(run_id());
+        let env = env();
+
+        let handle = adapter
+            .start(request(&workspace, "do it", &env, None, 1))
+            .unwrap();
+        let error = adapter.wait(&handle).unwrap_err();
+
+        assert_eq!(error, ExecutionError::TimedOut);
+        assert!(!workspace.path().join(STDOUT_FILE).exists());
+        assert!(!workspace.path().join(STDERR_FILE).exists());
+    }
+
+    #[test]
+    fn cancelling_stops_a_running_harness() {
+        let temp = TempDir::new();
+        let mut adapter = adapter(
+            &temp,
+            "#!/bin/sh\necho '{\"type\":\"step_start\",\"sessionID\":\"session-1\"}'\nsleep 5\n",
+        );
+        let workspace = adapter.workspace(run_id());
+        let env = env();
+
+        let handle = adapter
+            .start(request(&workspace, "do it", &env, None, 10))
+            .unwrap();
+        adapter.cancel(&handle).unwrap();
+
+        assert_eq!(adapter.wait(&handle), Err(ExecutionError::Cancelled));
+        assert!(!workspace.path().join(STDOUT_FILE).exists());
+        assert!(!workspace.path().join(STDERR_FILE).exists());
+    }
+
+    #[test]
     fn refuses_a_harness_that_exits_without_a_session_id() {
         let temp = TempDir::new();
         let mut adapter = adapter(
