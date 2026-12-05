@@ -531,26 +531,46 @@ fn render_prompt(
     history: &[Run],
     correlations: &[crate::domain::Correlation],
 ) -> Result<String, crate::domain::TemplateError> {
-    let hydrated = Hydration::new(
-        &request.candidate.resource_key,
+    render_agent_prompt(
+        request.playbook,
+        request.candidate,
+        request.config,
         history,
         correlations,
-        request.config.repos(),
+    )
+}
+
+/// Render the prompt a Candidate would receive, without starting a Run.
+///
+/// Used by `ruche preview --show-prompt`; hydration is the same deterministic
+/// context the real cycle would build from `history` and `correlations`.
+pub fn render_agent_prompt(
+    playbook: &Playbook,
+    candidate: &Candidate,
+    config: &Config,
+    history: &[Run],
+    correlations: &[crate::domain::Correlation],
+) -> Result<String, crate::domain::TemplateError> {
+    let hydrated = Hydration::new(
+        &candidate.resource_key,
+        history,
+        correlations,
+        config.repos(),
     )
     .render();
     let vars = TemplateVars {
-        persona: request.config.identity().persona().to_owned(),
+        persona: config.identity().persona().to_owned(),
         hydrated,
         candidate: CandidateVars {
-            key: request.candidate.resource_key.to_string(),
-            title: request.candidate.payload.get("title").cloned(),
-            url: request.candidate.payload.get("url").cloned(),
-            source_branch: request.candidate.payload.get("source_branch").cloned(),
-            target_branch: request.candidate.payload.get("target_branch").cloned(),
-            reasons: request.candidate.reasons.clone(),
+            key: candidate.resource_key.to_string(),
+            title: candidate.payload.get("title").cloned(),
+            url: candidate.payload.get("url").cloned(),
+            source_branch: candidate.payload.get("source_branch").cloned(),
+            target_branch: candidate.payload.get("target_branch").cloned(),
+            reasons: candidate.reasons.clone(),
         },
     };
-    render(request.playbook.body(), &vars)
+    render(playbook.body(), &vars)
 }
 
 /// Finish a successful runner by running `after_success` when present.
