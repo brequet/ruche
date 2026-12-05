@@ -427,6 +427,7 @@ fn exit_message(exit_code: Option<i32>, stderr: &str) -> String {
 mod tests {
     use std::cell::Cell;
     use std::collections::VecDeque;
+    use std::path::Path;
 
     use super::*;
     use crate::domain::{ActivePhase, Correlation, ResourceKey, RunState, StateFingerprint};
@@ -587,7 +588,7 @@ mod tests {
 
     impl ShellPort for FakeShell {
         fn workspace(&self, run: &RunId) -> Workspace {
-            Workspace::new(format!("/tmp/ruche/runs/{run}"))
+            Workspace::under(Path::new("/tmp/ruche/runs"), run)
         }
 
         fn run(&mut self, command: ShellCommand<'_>) -> Result<ShellOutcome, ShellError> {

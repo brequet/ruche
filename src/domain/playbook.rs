@@ -275,7 +275,7 @@ impl Playbook {
         Ok(resolved)
     }
 
-    fn from_frontmatter(raw: Frontmatter, body: &str) -> Result<Self, PlaybookParseError> {
+    fn from_frontmatter(mut raw: Frontmatter, body: &str) -> Result<Self, PlaybookParseError> {
         if !is_slug(&raw.name) {
             return Err(PlaybookParseError::InvalidName);
         }
@@ -285,7 +285,7 @@ impl Playbook {
         if raw.max_attempts < 1 {
             return Err(PlaybookParseError::InvalidMaxAttempts);
         }
-        for trigger in &raw.on {
+        for trigger in &mut raw.on {
             trigger.validate()?;
         }
         raw.hooks.validate()?;
@@ -320,7 +320,7 @@ impl Playbook {
 }
 
 impl TriggerSpec {
-    fn validate(&self) -> Result<(), PlaybookParseError> {
+    fn validate(&mut self) -> Result<(), PlaybookParseError> {
         match self {
             Self::Jira { jql } => {
                 ensure_non_empty("on.jira.jql", jql)?;
@@ -344,15 +344,19 @@ impl TriggerSpec {
             }
             Self::Cron { schedule } => {
                 ensure_non_empty("on.cron.schedule", schedule)?;
-                validate_cron(schedule)
+                let normalized = normalize_cron(schedule)?;
+                *schedule = normalized;
+                Ok(())
             }
         }
     }
 }
 
-/// Parse a cron expression, accepting both standard 5-field POSIX cron and the
-/// 6/7-field form with leading seconds that the `cron` crate expects.
-fn validate_cron(schedule: &str) -> Result<(), PlaybookParseError> {
+/// Normalize a cron expression to the 6/7-field form the `cron` crate expects.
+///
+/// A standard 5-field POSIX expression gains a leading `0` seconds field;
+/// 6- and 7-field expressions are kept as written.
+fn normalize_cron(schedule: &str) -> Result<String, PlaybookParseError> {
     let normalized = if schedule.split_whitespace().count() == 5 {
         format!("0 {schedule}")
     } else {
@@ -364,7 +368,7 @@ fn validate_cron(schedule: &str) -> Result<(), PlaybookParseError> {
             reason: error.to_string(),
         });
     }
-    Ok(())
+    Ok(normalized)
 }
 
 /// The frontmatter as it appears on disk. Deserialized before validation.
@@ -1143,6 +1147,52 @@ echo tick
             );
             let playbook = parse(&markdown);
             assert_eq!(playbook.triggers()[0].source(), "cron");
+        }
+    }
+
+    #[test]
+    fn normalizes_five_field_cron_schedules_to_six_fields() {
+        let markdown = r#"---
+name: scheduled
+runner: shell
+on:
+  - source: cron
+    schedule: "*/5 * * * *"
+---
+echo tick
+"#;
+        let playbook = parse(markdown);
+        match &playbook.triggers()[0] {
+            TriggerSpec::Cron { schedule } => {
+                assert_eq!(schedule, "0 */5 * * * *");
+                assert!(cron::Schedule::from_str(schedule).is_ok());
+            }
+            other => panic!("unexpected trigger: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn keeps_six_and_seven_field_cron_schedules_unchanged() {
+        for schedule in ["0 0 * * * *", "0 0 12 * * * 2027"] {
+            let markdown = format!(
+                r#"---
+name: scheduled
+runner: shell
+on:
+  - source: cron
+    schedule: "{schedule}"
+---
+echo tick
+"#
+            );
+            let playbook = parse(&markdown);
+            match &playbook.triggers()[0] {
+                TriggerSpec::Cron { schedule: stored } => {
+                    assert_eq!(stored, schedule);
+                    assert!(cron::Schedule::from_str(stored).is_ok());
+                }
+                other => panic!("unexpected trigger: {other:?}"),
+            }
         }
     }
 

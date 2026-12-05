@@ -197,29 +197,16 @@ async fn get_run<S>(
 where
     S: StorePort + Send + 'static,
 {
-    let run_id = parse_run_id(&id)?;
+    let run_id =
+        RunId::new(&id).map_err(|error| failure(StatusCode::BAD_REQUEST, error.to_string()))?;
 
     match store.get_run(&run_id).map_err(store_failure)? {
         Some(run) => Ok(Json(RunDto::from(&run))),
         None => Err(failure(
             StatusCode::NOT_FOUND,
-            format!("run `{id}` was not found"),
+            format!("run `{run_id}` was not found"),
         )),
     }
-}
-
-/// Parse a Run id from a path segment.
-///
-/// A path separator never appears in a Run id and only produces traversal-shaped
-/// requests, so reject it before [`RunId::new`].
-fn parse_run_id(raw: &str) -> Result<RunId, ApiError> {
-    if raw.contains('/') {
-        return Err(failure(
-            StatusCode::BAD_REQUEST,
-            "a run id must not contain `/`",
-        ));
-    }
-    RunId::new(raw).map_err(|error| failure(StatusCode::BAD_REQUEST, error.to_string()))
 }
 
 async fn create_correlation<S>(
@@ -497,7 +484,11 @@ mod tests {
 
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         let body: ApiErrorResponse = json(response).await;
-        assert!(body.error.contains("run-missing"));
+        assert!(
+            body.error.contains("`run-missing`"),
+            "body did not name the run: {}",
+            body.error
+        );
     }
 
     #[tokio::test]
