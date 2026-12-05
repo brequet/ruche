@@ -8,9 +8,15 @@
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+use process_wrap::std::JobObject;
+#[cfg(unix)]
+use process_wrap::std::ProcessGroup;
+use process_wrap::std::{ChildWrapper, CommandWrap};
 
 use crate::app::{ShellCommand, ShellError, ShellOutcome, ShellPort, Workspace};
 use crate::domain::RunId;
@@ -109,21 +115,31 @@ fn spawn(
     workspace: &Path,
     stdout: File,
     stderr: File,
-) -> io::Result<Child> {
-    Command::new(command.interpreter)
+) -> io::Result<Box<dyn ChildWrapper>> {
+    let mut process = Command::new(command.interpreter);
+    process
         .arg("-c")
         .arg(command.script)
         .current_dir(workspace)
         .envs(command.env)
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout))
-        .stderr(Stdio::from(stderr))
-        .spawn()
+        .stderr(Stdio::from(stderr));
+
+    // Put the command in its own process group so that stopping it also stops
+    // anything it spawned; otherwise a timeout would orphan grandchildren.
+    let mut wrapped = CommandWrap::from(process);
+    #[cfg(unix)]
+    wrapped.wrap(ProcessGroup::leader());
+    #[cfg(windows)]
+    wrapped.wrap(JobObject);
+
+    wrapped.spawn()
 }
 
-fn stop(child: &mut Child) {
+fn stop(child: &mut Box<dyn ChildWrapper>) {
+    // `kill` signals the whole process group and reaps every member.
     let _ = child.kill();
-    let _ = child.wait();
 }
 
 fn outcome(status: ExitStatus, stdout: String, stderr: String) -> ShellOutcome {
@@ -321,6 +337,43 @@ mod tests {
         assert_eq!(outcome, ShellOutcome::TimedOut);
         assert!(!workspace.path().join(STDOUT_FILE).exists());
         assert!(!workspace.path().join(STDERR_FILE).exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kills_the_whole_process_group_on_timeout() {
+        let temp = TempDir::new();
+        let (mut runner, workspace) = runner(&temp);
+        let env = env();
+
+        let outcome = runner
+            .run(ShellCommand {
+                run: run_id(),
+                workspace: &workspace,
+                interpreter: "sh",
+                script: "sleep 5 & echo $! > grandchild.pid; wait",
+                env: &env,
+                timeout: DurationSpec::from_secs(1),
+            })
+            .unwrap();
+
+        assert_eq!(outcome, ShellOutcome::TimedOut);
+
+        let pid_file = workspace.path().join("grandchild.pid");
+        let pid: i32 = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while proc_dir.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "the grandchild process {pid} survived the timeout"
+            );
+            sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]
