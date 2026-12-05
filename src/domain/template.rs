@@ -49,6 +49,121 @@ pub fn check_placeholders(input: &str) -> Result<(), TemplateError> {
     Ok(())
 }
 
+/// Values available to an agent prompt template.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemplateVars {
+    /// The Playbook persona, inserted at `{{persona}}`.
+    pub persona: String,
+    /// Deterministic context injected at `{{context.hydrated}}`.
+    pub hydrated: String,
+    /// Scalar fields describing the triggering event.
+    pub event: EventVars,
+}
+
+/// Event fields available to an agent prompt template.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventVars {
+    /// Canonical ResourceKey, inserted at `{{event.key}}`.
+    pub key: String,
+    /// Human-readable title, inserted at `{{event.title}}`.
+    pub title: Option<String>,
+    /// Link to the resource, inserted at `{{event.url}}`.
+    pub url: Option<String>,
+    /// Source branch, inserted at `{{event.source_branch}}`.
+    pub source_branch: Option<String>,
+    /// Target branch, inserted at `{{event.target_branch}}`.
+    pub target_branch: Option<String>,
+    /// Why the Source surfaced the resource, inserted at `{{event.reasons}}`
+    /// joined with `", "`.
+    pub reasons: Vec<String>,
+}
+
+impl TemplateVars {
+    /// Append the value for an already validated placeholder name.
+    fn append_value(&self, name: &str, out: &mut String) -> Result<(), TemplateError> {
+        match name {
+            "persona" => out.push_str(&self.persona),
+            "context.hydrated" => out.push_str(&self.hydrated),
+            "event.key" => out.push_str(&self.event.key),
+            "event.title" => out.push_str(
+                self.event
+                    .title
+                    .as_deref()
+                    .ok_or_else(|| missing_value(name))?,
+            ),
+            "event.url" => out.push_str(
+                self.event
+                    .url
+                    .as_deref()
+                    .ok_or_else(|| missing_value(name))?,
+            ),
+            "event.source_branch" => out.push_str(
+                self.event
+                    .source_branch
+                    .as_deref()
+                    .ok_or_else(|| missing_value(name))?,
+            ),
+            "event.target_branch" => out.push_str(
+                self.event
+                    .target_branch
+                    .as_deref()
+                    .ok_or_else(|| missing_value(name))?,
+            ),
+            "event.reasons" => {
+                for (index, reason) in self.event.reasons.iter().enumerate() {
+                    if index > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(reason);
+                }
+            }
+            _ => {
+                return Err(TemplateError::Unknown {
+                    name: name.to_owned(),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Render an agent prompt body, substituting every allowed placeholder.
+///
+/// Validation is as strict as [`check_placeholders`], and a placeholder whose
+/// value is absent fails with [`TemplateError::MissingValue`]. Substitution is
+/// single-pass: inserted values are never scanned for placeholders, so hydrated
+/// context may legitimately contain `{{...}}`-looking text. Bytes outside
+/// placeholders are preserved exactly.
+pub fn render(body: &str, vars: &TemplateVars) -> Result<String, TemplateError> {
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            return Err(TemplateError::Unclosed);
+        };
+        let name = after[..end].trim();
+        if name.is_empty() {
+            return Err(TemplateError::Empty);
+        }
+        if name.contains("{{") {
+            return Err(TemplateError::Nested);
+        }
+        vars.append_value(name, &mut out)?;
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// Build a missing-value error for a placeholder name.
+fn missing_value(name: &str) -> TemplateError {
+    TemplateError::MissingValue {
+        name: name.to_owned(),
+    }
+}
+
 /// Why an agent prompt body was rejected.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum TemplateError {
@@ -65,6 +180,12 @@ pub enum TemplateError {
     #[error("unknown placeholder `{{{{{name}}}}}` in the prompt")]
     Unknown {
         /// The rejected placeholder name.
+        name: String,
+    },
+    /// The placeholder is allowed but no value was supplied for it.
+    #[error("no value for placeholder `{{{{{name}}}}}`")]
+    MissingValue {
+        /// The placeholder whose value was absent.
         name: String,
     },
 }
@@ -119,5 +240,206 @@ mod tests {
         assert!(opens_template("{{x}}"));
         assert!(!opens_template("${X}"));
         assert!(!opens_template("plain"));
+    }
+
+    fn vars() -> TemplateVars {
+        TemplateVars {
+            persona: "reviewer".to_owned(),
+            hydrated: "history".to_owned(),
+            event: EventVars {
+                key: "jira:SAM-123".to_owned(),
+                title: Some("Fix the bug".to_owned()),
+                url: Some("https://example.test/SAM-123".to_owned()),
+                source_branch: Some("feature/SAM-123".to_owned()),
+                target_branch: Some("main".to_owned()),
+                reasons: vec!["status is review".to_owned(), "assignee changed".to_owned()],
+            },
+        }
+    }
+
+    fn render_ok(body: &str, vars: &TemplateVars) -> String {
+        render(body, vars).unwrap()
+    }
+
+    #[test]
+    fn renders_every_allowed_placeholder() {
+        let body = "{{persona}}|{{context.hydrated}}|{{event.key}}|{{event.title}}|\
+                    {{event.url}}|{{event.source_branch}}|{{event.target_branch}}|\
+                    {{event.reasons}}";
+        let expected = "reviewer|history|jira:SAM-123|Fix the bug|\
+                        https://example.test/SAM-123|feature/SAM-123|main|\
+                        status is review, assignee changed";
+        assert_eq!(render_ok(body, &vars()), expected);
+    }
+
+    #[test]
+    fn renders_each_allowed_placeholder_alone() {
+        let vars = vars();
+        for name in ALLOWED_PLACEHOLDERS {
+            let body = ["{{", name, "}}"].concat();
+            assert!(
+                render(&body, &vars).is_ok(),
+                "placeholder {name} must render"
+            );
+        }
+    }
+
+    #[test]
+    fn renders_body_without_placeholders() {
+        assert_eq!(render_ok("plain prompt", &vars()), "plain prompt");
+        assert_eq!(
+            render_ok("a stray }} stays, a stray { too", &vars()),
+            "a stray }} stays, a stray { too"
+        );
+        assert_eq!(render_ok("", &vars()), "");
+    }
+
+    #[test]
+    fn accepts_whitespace_inside_braces() {
+        let body = "Hello {{ persona }} — {{  event.key\t}}!";
+        assert_eq!(render_ok(body, &vars()), "Hello reviewer — jira:SAM-123!");
+    }
+
+    #[test]
+    fn renders_repeated_placeholders() {
+        assert_eq!(
+            render_ok("{{persona}}-{{persona}}-{{persona}}", &vars()),
+            "reviewer-reviewer-reviewer"
+        );
+    }
+
+    #[test]
+    fn renders_adjacent_placeholders() {
+        assert_eq!(
+            render_ok("{{persona}}{{event.key}}{{event.reasons}}", &vars()),
+            "reviewerjira:SAM-123status is review, assignee changed"
+        );
+    }
+
+    #[test]
+    fn renders_reasons_in_given_order() {
+        let mut vars = vars();
+        vars.event.reasons = vec!["zebra".to_owned(), "alpha".to_owned(), "mike".to_owned()];
+        assert_eq!(render_ok("{{event.reasons}}", &vars), "zebra, alpha, mike");
+    }
+
+    #[test]
+    fn renders_empty_reasons_as_empty_string() {
+        let mut vars = vars();
+        vars.event.reasons.clear();
+        assert_eq!(render_ok("[{{event.reasons}}]", &vars), "[]");
+    }
+
+    #[test]
+    fn rejects_missing_event_title() {
+        let mut vars = vars();
+        vars.event.title = None;
+        assert_eq!(
+            render("{{event.title}}", &vars),
+            Err(TemplateError::MissingValue {
+                name: "event.title".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_missing_event_url() {
+        let mut vars = vars();
+        vars.event.url = None;
+        assert_eq!(
+            render("{{event.url}}", &vars),
+            Err(TemplateError::MissingValue {
+                name: "event.url".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_missing_event_source_branch() {
+        let mut vars = vars();
+        vars.event.source_branch = None;
+        assert_eq!(
+            render("{{event.source_branch}}", &vars),
+            Err(TemplateError::MissingValue {
+                name: "event.source_branch".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_missing_event_target_branch() {
+        let mut vars = vars();
+        vars.event.target_branch = None;
+        assert_eq!(
+            render("{{event.target_branch}}", &vars),
+            Err(TemplateError::MissingValue {
+                name: "event.target_branch".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn allows_absent_optional_values_when_unused() {
+        let mut vars = vars();
+        vars.event.title = None;
+        vars.event.url = None;
+        vars.event.source_branch = None;
+        vars.event.target_branch = None;
+        assert_eq!(render_ok("{{persona}}", &vars), "reviewer");
+    }
+
+    #[test]
+    fn does_not_rescan_inserted_values() {
+        let mut vars = vars();
+        vars.hydrated = "literal {{event.title}} and {{persona}}".to_owned();
+        vars.event.title = None;
+        assert_eq!(
+            render("{{context.hydrated}}", &vars),
+            Ok("literal {{event.title}} and {{persona}}".to_owned())
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_placeholders_when_rendering() {
+        assert_eq!(
+            render("{{event.body}}", &vars()),
+            Err(TemplateError::Unknown {
+                name: "event.body".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_empty_placeholders_when_rendering() {
+        assert_eq!(render("{{}}", &vars()), Err(TemplateError::Empty));
+        assert_eq!(render("{{  }}", &vars()), Err(TemplateError::Empty));
+    }
+
+    #[test]
+    fn rejects_nested_placeholders_when_rendering() {
+        assert_eq!(
+            render("{{persona {{event.key}}", &vars()),
+            Err(TemplateError::Nested)
+        );
+    }
+
+    #[test]
+    fn rejects_unclosed_placeholders_when_rendering() {
+        assert_eq!(
+            render("hello {{event.title", &vars()),
+            Err(TemplateError::Unclosed)
+        );
+        assert_eq!(render("{{", &vars()), Err(TemplateError::Unclosed));
+    }
+
+    #[test]
+    fn renders_non_ascii_values() {
+        let mut vars = vars();
+        vars.persona = "Réviseur·se 👩‍💻".to_owned();
+        vars.event.title = Some("Corriger l'API — étape 2".to_owned());
+        assert_eq!(
+            render("Rôle : {{persona}}\nTitre : {{ event.title }}", &vars),
+            Ok("Rôle : Réviseur·se 👩‍💻\nTitre : Corriger l'API — étape 2".to_owned())
+        );
     }
 }

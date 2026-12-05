@@ -30,4 +30,4 @@ pub use playbook::{
     TriggerSpec,
 };
 pub use run::{ActivePhase, FailurePhase, Run, RunError, RunSpec, RunState, StartPhase};
-pub use template::{ALLOWED_PLACEHOLDERS, TemplateError};
+pub use template::{ALLOWED_PLACEHOLDERS, EventVars, TemplateError, TemplateVars, render};
