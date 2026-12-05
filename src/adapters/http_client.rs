@@ -20,7 +20,7 @@ use crate::domain::{ResourceKey, RunId};
 /// How long to wait for the TCP connection to the Daemon.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How long a whole request may take before it is abandoned.
+/// How long one blocking request operation (send or body read) may take.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// HTTP client for short-lived `ruche` CLI subcommands.
