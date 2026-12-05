@@ -1,8 +1,8 @@
 //! Cron Source: one Candidate per scheduled time bucket.
 //!
 //! The Source is stateless. It maps the current instant to the scheduled
-//! occurrence it belongs to: the latest occurrence no older than
-//! [`BUCKET_GRACE_SECS`]. The occurrence's Unix timestamp is hashed into the
+//! occurrence it belongs to: the latest occurrence no more than
+//! [`BUCKET_GRACE_SECS`] old. The occurrence's Unix timestamp is hashed into the
 //! StateFingerprint, so polling again inside the same bucket yields the same
 //! fingerprint and the decision engine skips it; the next occurrence yields a
 //! new fingerprint and starts a fresh Attempt count.
@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use cron::Schedule;
 
 use crate::app::{Clock, SourceError, SourcePort};
@@ -114,6 +114,12 @@ where
 
 /// The scheduled occurrence `now` belongs to, when one is within the bucket
 /// grace period.
+///
+/// The window is inclusive at both ends: the occurrence instant itself fires
+/// (age zero), and so does `occurrence + BUCKET_GRACE_SECS` (age exactly the
+/// grace). The following second is silent until the next occurrence. Within the
+/// window the *latest* occurrence wins, so a schedule finer than the grace
+/// still advances one bucket per occurrence instead of replaying the first.
 fn current_bucket(schedule: &Schedule, now: u64) -> Result<Option<DateTime<Utc>>, SourceError> {
     let now = i64::try_from(now)
         .ok()
@@ -123,18 +129,23 @@ fn current_bucket(schedule: &Schedule, now: u64) -> Result<Option<DateTime<Utc>>
                 "the clock returned a timestamp outside the supported range".to_owned(),
             )
         })?;
-    let window_start = DateTime::<Utc>::from_timestamp(
-        now.timestamp().saturating_sub(BUCKET_GRACE_SECS as i64),
-        0,
-    )
-    .ok_or_else(|| {
-        SourceError::Backend("the bucket window starts outside the supported range".to_owned())
-    })?;
+    let window_start = now
+        .checked_sub_signed(TimeDelta::seconds(BUCKET_GRACE_SECS as i64))
+        .ok_or_else(|| {
+            SourceError::Backend("the bucket window starts outside the supported range".to_owned())
+        })?;
+    // `Schedule::after` is strictly after its argument, but the window start is
+    // inclusive; stepping back one second admits an occurrence exactly there.
+    let search_from = window_start
+        .checked_sub_signed(TimeDelta::seconds(1))
+        .ok_or_else(|| {
+            SourceError::Backend("the bucket window starts outside the supported range".to_owned())
+        })?;
 
     Ok(schedule
-        .after(&window_start)
-        .next()
-        .filter(|bucket| *bucket <= now))
+        .after(&search_from)
+        .take_while(|occurrence| *occurrence <= now)
+        .last())
 }
 
 #[cfg(test)]
@@ -142,6 +153,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
+    use crate::adapters::sources::SourceFactory;
 
     /// A clock frozen at a Unix timestamp; tests move it explicitly.
     struct FixedClock(AtomicU64);
@@ -163,10 +175,13 @@ mod tests {
     }
 
     /// 2026-01-01T00:00:00Z.
-    const MINUTE: u64 = 1_767_225_600;
+    const START: u64 = 1_767_225_600;
 
-    fn source(clock: u64) -> CronSource<FixedClock> {
-        CronSource::new("deploy", Arc::new(FixedClock::at(clock)))
+    /// The minute schedule used by most tests.
+    const EVERY_MINUTE: &str = "0 * * * * *";
+
+    fn source_at(playbook: &str, clock: u64) -> CronSource<FixedClock> {
+        CronSource::new(playbook, Arc::new(FixedClock::at(clock)))
     }
 
     fn trigger(schedule: &str) -> TriggerSpec {
@@ -175,52 +190,133 @@ mod tests {
         }
     }
 
-    #[test]
-    fn fires_inside_a_bucket_and_is_idempotent_within_it() {
-        let mut source = source(MINUTE + 2);
-        let trigger = trigger("0 * * * * *");
+    fn poll_one(source: &mut CronSource<FixedClock>, schedule: &str) -> Candidate {
+        let mut candidates = source.poll(&trigger(schedule)).unwrap();
+        assert_eq!(candidates.len(), 1, "schedule `{schedule}`");
+        candidates.remove(0)
+    }
 
-        let first = source.poll(&trigger).unwrap();
-        assert_eq!(first.len(), 1);
-        let candidate = &first[0];
+    fn scheduled_at(candidate: &Candidate) -> &str {
+        candidate
+            .payload
+            .get("scheduled_at")
+            .expect("the cron payload carries the scheduled instant")
+    }
+
+    #[test]
+    fn fires_inside_a_bucket_with_a_useful_candidate() {
+        let mut source = source_at("deploy", START + 2);
+
+        let candidate = poll_one(&mut source, EVERY_MINUTE);
+
         assert_eq!(candidate.resource_key.to_string(), "cron:deploy");
         assert_eq!(
-            candidate.payload.get("scheduled_at").map(String::as_str),
-            Some("2026-01-01T00:00:00+00:00")
+            candidate.payload.get("schedule").map(String::as_str),
+            Some(EVERY_MINUTE)
         );
-
-        let again = source.poll(&trigger).unwrap();
-        assert_eq!(again.len(), 1);
-        assert_eq!(again[0].state_fingerprint, candidate.state_fingerprint);
+        assert_eq!(scheduled_at(&candidate), "2026-01-01T00:00:00+00:00");
+        let fingerprint = candidate.state_fingerprint.as_str();
+        assert_eq!(fingerprint.len(), 64);
+        assert!(
+            fingerprint
+                .chars()
+                .all(|character| character.is_ascii_digit() || matches!(character, 'a'..='f'))
+        );
     }
 
     #[test]
-    fn fires_again_on_the_next_bucket() {
-        let mut source = source(MINUTE + 2);
-        let trigger = trigger("0 * * * * *");
-        let first = source.poll(&trigger).unwrap()[0].state_fingerprint.clone();
+    fn same_bucket_yields_the_same_fingerprint() {
+        let mut source = source_at("deploy", START + 1);
+        let first = poll_one(&mut source, EVERY_MINUTE).state_fingerprint;
 
-        source.clock.set(MINUTE + 62);
-        let next = source.poll(&trigger).unwrap();
+        source.clock.set(START + 4);
+        let again = poll_one(&mut source, EVERY_MINUTE).state_fingerprint;
 
-        assert_eq!(next.len(), 1);
-        assert_ne!(next[0].state_fingerprint, first);
+        assert_eq!(again, first);
+    }
+
+    #[test]
+    fn the_next_bucket_yields_a_new_fingerprint() {
+        let mut source = source_at("deploy", START + 2);
+        let first = poll_one(&mut source, EVERY_MINUTE).state_fingerprint;
+
+        source.clock.set(START + 62);
+        let next = poll_one(&mut source, EVERY_MINUTE);
+
+        assert_ne!(next.state_fingerprint, first);
+        assert_eq!(scheduled_at(&next), "2026-01-01T00:01:00+00:00");
+    }
+
+    #[test]
+    fn fires_at_the_occurrence_instant() {
+        let mut source = source_at("deploy", START);
+
+        let candidate = poll_one(&mut source, EVERY_MINUTE);
+
+        assert_eq!(scheduled_at(&candidate), "2026-01-01T00:00:00+00:00");
+    }
+
+    #[test]
+    fn keeps_the_bucket_through_the_grace_boundary() {
+        let mut source = source_at("deploy", START + BUCKET_GRACE_SECS);
+
+        let candidate = poll_one(&mut source, EVERY_MINUTE);
+        assert_eq!(scheduled_at(&candidate), "2026-01-01T00:00:00+00:00");
+
+        source.clock.set(START + BUCKET_GRACE_SECS + 1);
+        assert!(source.poll(&trigger(EVERY_MINUTE)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn stays_silent_when_no_occurrence_is_within_the_grace_window() {
+        let mut source = source_at("deploy", START + 30);
+
+        assert!(source.poll(&trigger(EVERY_MINUTE)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn honours_a_schedule_with_a_seconds_field() {
+        let mut source = source_at("deploy", START + 12);
+
+        let candidate = poll_one(&mut source, "*/10 * * * * *");
+
+        assert_eq!(scheduled_at(&candidate), "2026-01-01T00:00:10+00:00");
+    }
+
+    #[test]
+    fn finer_than_grace_schedules_advance_one_bucket_per_occurrence() {
+        let mut source = source_at("deploy", START + 4);
+
+        let candidate = poll_one(&mut source, "* * * * * *");
+
+        assert_eq!(scheduled_at(&candidate), "2026-01-01T00:00:04+00:00");
+    }
+
+    #[test]
+    fn fingerprints_are_deterministic_across_source_instances() {
+        let mut first = source_at("deploy", START + 1);
+        let mut second = source_at("deploy", START + 4);
+
         assert_eq!(
-            next[0].payload.get("scheduled_at").map(String::as_str),
-            Some("2026-01-01T00:01:00+00:00")
+            poll_one(&mut first, EVERY_MINUTE).state_fingerprint,
+            poll_one(&mut second, EVERY_MINUTE).state_fingerprint
         );
     }
 
     #[test]
-    fn stays_silent_between_buckets() {
-        let mut source = source(MINUTE + 30);
+    fn the_playbook_name_is_part_of_the_fingerprint() {
+        let mut deploy = source_at("deploy", START + 1);
+        let mut nightly = source_at("nightly", START + 1);
 
-        assert!(source.poll(&trigger("0 * * * * *")).unwrap().is_empty());
+        assert_ne!(
+            poll_one(&mut deploy, EVERY_MINUTE).state_fingerprint,
+            poll_one(&mut nightly, EVERY_MINUTE).state_fingerprint
+        );
     }
 
     #[test]
     fn refuses_a_trigger_of_another_namespace() {
-        let mut source = source(MINUTE);
+        let mut source = source_at("deploy", START);
 
         let error = source
             .poll(&TriggerSpec::Jira {
@@ -229,5 +325,30 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(error, SourceError::Invalid(_)));
+    }
+
+    #[test]
+    fn refuses_an_unparseable_schedule() {
+        let mut source = source_at("deploy", START);
+
+        let error = source.poll(&trigger("not a cron")).unwrap_err();
+
+        assert!(matches!(error, SourceError::Invalid(_)));
+    }
+
+    #[test]
+    fn the_factory_opens_a_source_for_the_playbook() {
+        let playbook = Playbook::parse(
+            "---\nname: deploy\nrunner: shell\non:\n  - source: cron\n    schedule: \"0 * * * *\"\n---\necho tick\n",
+        )
+        .unwrap();
+        let factory = CronFactory::new(Arc::new(FixedClock::at(START + 2)));
+
+        assert_eq!(factory.source(), "cron");
+        let mut source = factory.open(&playbook);
+        let candidates = source.poll(&playbook.triggers()[0]).unwrap();
+
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].resource_key.to_string(), "cron:deploy");
     }
 }
