@@ -36,6 +36,8 @@ pub struct CycleRequest<'a> {
     pub default_timeout: DurationSpec,
     /// Identity allocated for the Run this cycle may start.
     pub run_id: RunId,
+    /// Base URL of the local Daemon injected as `$RUCHE_URL` into every step.
+    pub ruche_url: &'a str,
 }
 
 /// What one cycle did.
@@ -165,7 +167,7 @@ where
         .playbook
         .timeout()
         .unwrap_or(request.default_timeout);
-    let env = environment(&run, attempt, request.candidate);
+    let env = environment(&run, attempt, request.candidate, request.ruche_url);
     let target = Target {
         run_id: &request.run_id,
         workspace: &workspace,
@@ -361,7 +363,12 @@ fn run_after_failure<H: ShellPort>(shell: &mut H, playbook: &Playbook, target: &
 }
 
 /// Variables every hook and shell step receives.
-fn environment(run: &Run, attempt: u32, candidate: &Candidate) -> BTreeMap<String, String> {
+fn environment(
+    run: &Run,
+    attempt: u32,
+    candidate: &Candidate,
+    ruche_url: &str,
+) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     env.insert("RUCHE_RUN_ID".to_owned(), run.id().to_string());
     env.insert("RUCHE_PLAYBOOK".to_owned(), run.playbook().to_owned());
@@ -370,6 +377,7 @@ fn environment(run: &Run, attempt: u32, candidate: &Candidate) -> BTreeMap<Strin
         run.resource_key().to_string(),
     );
     env.insert("RUCHE_ATTEMPT".to_owned(), attempt.to_string());
+    env.insert("RUCHE_URL".to_owned(), ruche_url.to_owned());
     env.insert("EVENT_REASONS".to_owned(), candidate.reasons.join(","));
     for (key, value) in &candidate.payload {
         env.insert(event_variable(key), value.clone());
@@ -650,6 +658,7 @@ mod tests {
             default_interpreter: "sh",
             default_timeout: DurationSpec::from_secs(30),
             run_id: RunId::new(run_id).unwrap(),
+            ruche_url: "http://127.0.0.1:7420",
         }
     }
 
@@ -754,6 +763,7 @@ mod tests {
             assert_eq!(env["RUCHE_PLAYBOOK"], "deploy");
             assert_eq!(env["RUCHE_RESOURCE_KEY"], "jira:SAM-123");
             assert_eq!(env["RUCHE_ATTEMPT"], "1");
+            assert_eq!(env["RUCHE_URL"], "http://127.0.0.1:7420");
             assert_eq!(env["EVENT_REASONS"], "ci_failed,assigned");
             assert_eq!(env["EVENT_KEY"], "SAM-123");
             assert_eq!(env["EVENT_TITLE"], "Fix login [SAM-123]");

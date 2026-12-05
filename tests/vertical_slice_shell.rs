@@ -34,7 +34,7 @@ on:
     jql: "project = SAM AND status = Done"
 max_attempts: 2
 hooks:
-  before: printf '%s|%s|%s|%s\n' "$EVENT_KEY" "$EVENT_TITLE" "$RUCHE_RUN_ID" "$RUCHE_RESOURCE_KEY" > before.txt; echo before >> order.txt
+  before: printf '%s|%s|%s|%s|%s\n' "$EVENT_KEY" "$EVENT_TITLE" "$RUCHE_RUN_ID" "$RUCHE_RESOURCE_KEY" "$RUCHE_URL" > before.txt; echo before >> order.txt
   after_success: printf '%s|%s\n' "$EVENT_KEY" "$RUCHE_ATTEMPT" > after.txt; echo after_success >> order.txt
 ---
 echo body >> order.txt
@@ -122,6 +122,7 @@ fn request<'a>(playbook: &'a Playbook, candidate: &'a Candidate, run_id: &str) -
         default_interpreter: "sh",
         default_timeout: DurationSpec::from_secs(30),
         run_id: RunId::new(run_id).unwrap(),
+        ruche_url: "http://127.0.0.1:7420",
     }
 }
 
@@ -167,7 +168,7 @@ fn a_shell_playbook_succeeds_once_and_skips_until_the_fingerprint_changes() {
     );
     assert_eq!(
         fs::read_to_string(workspace.join("before.txt")).unwrap(),
-        "SAM-123|Fix login [SAM-123]|run-1|jira:SAM-123\n"
+        "SAM-123|Fix login [SAM-123]|run-1|jira:SAM-123|http://127.0.0.1:7420\n"
     );
     assert_eq!(
         fs::read_to_string(workspace.join("after.txt")).unwrap(),
