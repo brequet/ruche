@@ -3,6 +3,7 @@
 use std::fmt;
 use std::str::FromStr;
 
+use sha2::Digest;
 use thiserror::Error;
 
 /// Namespaces whose canonical form contains a colon of their own.
@@ -153,6 +154,23 @@ impl StateFingerprint {
             return Err(StateFingerprintError::InvalidCharacter);
         }
         Ok(Self(value))
+    }
+
+    /// The deterministic fingerprint of `state`: lowercase hexadecimal SHA-256.
+    ///
+    /// The same bytes always produce the same fingerprint across processes,
+    /// platforms and runs; a Source hashes the observed state that matters for
+    /// triggering, never a wall-clock reading of its own.
+    pub fn from_sha256(state: impl AsRef<[u8]>) -> Self {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+
+        let digest = sha2::Sha256::digest(state.as_ref());
+        let mut value = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            value.push(char::from(HEX[usize::from(byte >> 4)]));
+            value.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+        Self(value)
     }
 
     /// The fingerprint as a string.
@@ -329,6 +347,29 @@ mod tests {
             ResourceKey::gitlab_mr("group /project", 1).unwrap_err(),
             ResourceKeyError::InvalidCharacter
         );
+    }
+
+    #[test]
+    fn fingerprints_are_lowercase_sha256_hex() {
+        assert_eq!(
+            StateFingerprint::from_sha256("").as_str(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            StateFingerprint::from_sha256("abc").as_str(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn fingerprints_are_deterministic_and_state_sensitive() {
+        let first = StateFingerprint::from_sha256("cron:deploy:1700000000");
+        let again = StateFingerprint::from_sha256("cron:deploy:1700000000");
+        let next = StateFingerprint::from_sha256("cron:deploy:1700000060");
+
+        assert_eq!(first, again);
+        assert_ne!(first, next);
+        assert_eq!(first.as_str().len(), 64);
     }
 
     #[test]
