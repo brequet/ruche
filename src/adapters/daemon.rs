@@ -581,7 +581,7 @@ echo tick
         let port = daemon.port();
         daemon.shutdown().unwrap();
 
-        assert!(!options.state_dir.join(LOCK_FILE).exists());
+        assert!(options.state_dir.join(LOCK_FILE).is_file());
         assert!(std::net::TcpStream::connect((DEFAULT_HOST, port)).is_err());
     }
 

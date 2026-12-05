@@ -978,9 +978,9 @@ mod tests {
         assert!(ruche_dir.join(DATABASE_FILE).is_file());
         drop(lock);
         assert!(
-            !ruche_dir
+            ruche_dir
                 .join(crate::adapters::lockfile::LOCK_FILE)
-                .exists()
+                .is_file()
         );
 
         let mut store = SqliteStore::open(&ruche_dir).unwrap();

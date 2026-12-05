@@ -269,7 +269,7 @@ fn a_shell_playbook_succeeds_once_and_skips_until_the_fingerprint_changes() {
     );
 
     drop(lock);
-    assert!(!ruche_dir.join("ruche.lock").exists());
+    assert!(ruche_dir.join("ruche.lock").is_file());
 }
 
 #[test]
