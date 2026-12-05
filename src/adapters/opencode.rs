@@ -590,10 +590,15 @@ mod tests {
 
     fn adapter(temp: &TempDir, body: &str) -> OpenCodeAdapter {
         let binary = temp.path.join("fake-opencode");
-        fs::write(&binary, body).unwrap();
-        let mut permissions = fs::metadata(&binary).unwrap().permissions();
+        // Write to a staging file and rename it into place: exec'ing the same
+        // inode that is still open for writing can fail with ETXTBSY when
+        // sibling tests fork at the wrong moment.
+        let staging = temp.path.join("fake-opencode.staging");
+        fs::write(&staging, body).unwrap();
+        let mut permissions = fs::metadata(&staging).unwrap().permissions();
         permissions.set_mode(0o755);
-        fs::set_permissions(&binary, permissions).unwrap();
+        fs::set_permissions(&staging, permissions).unwrap();
+        fs::rename(&staging, &binary).unwrap();
         OpenCodeAdapter::new(temp.path.join("runs"), binary)
     }
 
