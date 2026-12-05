@@ -241,7 +241,7 @@ fn format_runs(runs: &[RunDto]) -> String {
 /// Render one Run as a readable multi-line summary.
 fn format_run_summary(run: &RunDto) -> String {
     format!(
-        "id: {}\nplaybook: {}\nrunner: {}\nharness_session: {}\nresource: {}\nfingerprint: {}\nstate: {}\nphase: {}\nstarted_at: {}\nended_at: {}\nsummary: {}\nerror: {}\n",
+        "id: {}\nplaybook: {}\nrunner: {}\nharness_session: {}\nresource: {}\nfingerprint: {}\nstate: {}\nphase: {}\nstarted_at: {}\nended_at: {}\nsummary: {}\nerror: {}\ntokens: {}\ncost: {}\n",
         run.id,
         run.playbook,
         run.runner_kind,
@@ -256,6 +256,12 @@ fn format_run_summary(run: &RunDto) -> String {
             .unwrap_or_else(|| "-".to_owned()),
         run.summary.as_deref().unwrap_or("-"),
         run.error.as_deref().unwrap_or("-"),
+        run.tokens
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "-".to_owned()),
+        run.cost
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "-".to_owned()),
     )
 }
 
@@ -650,7 +656,7 @@ mod tests {
     fn formats_a_run_summary() {
         assert_eq!(
             format_run_summary(&sample_run()),
-            "id: run-1\nplaybook: implement-ticket\nrunner: opencode\nharness_session: session-1\nresource: jira:SAM-123\nfingerprint: deadbeef\nstate: succeeded\nphase: -\nstarted_at: 1700000000\nended_at: 1700000100\nsummary: opened merge request\nerror: -\n"
+            "id: run-1\nplaybook: implement-ticket\nrunner: opencode\nharness_session: session-1\nresource: jira:SAM-123\nfingerprint: deadbeef\nstate: succeeded\nphase: -\nstarted_at: 1700000000\nended_at: 1700000100\nsummary: opened merge request\nerror: -\ntokens: 1200\ncost: 0.03\n"
         );
     }
 
@@ -663,10 +669,12 @@ mod tests {
         run.ended_at = None;
         run.summary = None;
         run.error = Some("boom".to_owned());
+        run.tokens = None;
+        run.cost = None;
 
         assert_eq!(
             format_run_summary(&run),
-            "id: run-1\nplaybook: implement-ticket\nrunner: opencode\nharness_session: -\nresource: jira:SAM-123\nfingerprint: deadbeef\nstate: failed\nphase: agent\nstarted_at: 1700000000\nended_at: -\nsummary: -\nerror: boom\n"
+            "id: run-1\nplaybook: implement-ticket\nrunner: opencode\nharness_session: -\nresource: jira:SAM-123\nfingerprint: deadbeef\nstate: failed\nphase: agent\nstarted_at: 1700000000\nended_at: -\nsummary: -\nerror: boom\ntokens: -\ncost: -\n"
         );
     }
 }
