@@ -294,6 +294,30 @@ impl Run {
         self.harness_session_id.as_deref()
     }
 
+    /// Store the Harness session id of an active Run.
+    ///
+    /// The caller learns the id from the Harness after starting the execution
+    /// and records it here before saving the Run and waiting on it, so an
+    /// interruption can be resumed later.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RunError::EmptyHarnessSessionId`] when the id is blank, and
+    /// [`RunError::NotActive`] once the Run has ended.
+    pub fn record_harness_session_id(
+        &mut self,
+        session_id: impl Into<String>,
+    ) -> Result<(), RunError> {
+        let session_id = session_id.into();
+        let trimmed = session_id.trim();
+        if trimmed.is_empty() {
+            return Err(RunError::EmptyHarnessSessionId);
+        }
+        self.active_phase()?;
+        self.harness_session_id = Some(trimmed.to_owned());
+        Ok(())
+    }
+
     /// The resource this Run works on.
     pub fn resource_key(&self) -> &ResourceKey {
         &self.resource_key
@@ -323,13 +347,24 @@ impl Run {
     ///
     /// A missing value leaves the previous one unchanged, so an adapter that
     /// only knows one figure does not erase the other.
-    pub fn record_usage(&mut self, tokens: Option<u64>, cost: Option<f64>) {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RunError::InvalidCost`] unless `cost` is finite and
+    /// non-negative. Nothing is recorded when the cost is rejected.
+    pub fn record_usage(&mut self, tokens: Option<u64>, cost: Option<f64>) -> Result<(), RunError> {
+        if let Some(cost) = cost
+            && (!cost.is_finite() || cost < 0.0)
+        {
+            return Err(RunError::InvalidCost);
+        }
         if tokens.is_some() {
             self.tokens = tokens;
         }
         if cost.is_some() {
             self.cost = cost;
         }
+        Ok(())
     }
 
     /// The current state.
@@ -495,6 +530,12 @@ pub enum RunError {
         /// The failure phase that was requested.
         failure: FailurePhase,
     },
+    /// The Harness session id was blank.
+    #[error("a harness session id must not be empty")]
+    EmptyHarnessSessionId,
+    /// The reported cost was negative or not a finite number.
+    #[error("a run cost must be a non-negative finite number")]
+    InvalidCost,
 }
 
 #[cfg(test)]
@@ -732,17 +773,59 @@ mod tests {
         assert_eq!(run.tokens(), None);
         assert_eq!(run.cost(), None);
 
-        run.record_usage(Some(1_500), Some(0.25));
+        run.record_usage(Some(1_500), Some(0.25)).unwrap();
         assert_eq!(run.tokens(), Some(1_500));
         assert_eq!(run.cost(), Some(0.25));
 
-        run.record_usage(None, Some(0.5));
+        run.record_usage(None, Some(0.5)).unwrap();
         assert_eq!(run.tokens(), Some(1_500));
         assert_eq!(run.cost(), Some(0.5));
 
-        run.record_usage(Some(2_000), None);
+        run.record_usage(Some(2_000), None).unwrap();
         assert_eq!(run.tokens(), Some(2_000));
         assert_eq!(run.cost(), Some(0.5));
+    }
+
+    #[test]
+    fn invalid_cost_is_rejected_without_recording_anything() {
+        let mut run = jira_run("fp-1");
+
+        for cost in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                run.record_usage(Some(10), Some(cost)),
+                Err(RunError::InvalidCost)
+            );
+            assert_eq!(run.tokens(), None);
+            assert_eq!(run.cost(), None);
+        }
+
+        run.record_usage(Some(10), Some(0.0)).unwrap();
+        assert_eq!(run.tokens(), Some(10));
+        assert_eq!(run.cost(), Some(0.0));
+    }
+
+    #[test]
+    fn a_harness_session_id_is_recorded_only_while_active() {
+        let mut run = jira_run("fp-1");
+        run.record_harness_session_id("  session-1 \n").unwrap();
+        assert_eq!(run.harness_session_id(), Some("session-1"));
+
+        assert_eq!(
+            run.record_harness_session_id("   "),
+            Err(RunError::EmptyHarnessSessionId)
+        );
+        assert_eq!(
+            run.record_harness_session_id(""),
+            Err(RunError::EmptyHarnessSessionId)
+        );
+
+        run.enter_executing().unwrap();
+        run.succeed(200, None).unwrap();
+        assert_eq!(
+            run.record_harness_session_id("session-2"),
+            Err(RunError::NotActive)
+        );
+        assert_eq!(run.harness_session_id(), Some("session-1"));
     }
 
     #[test]

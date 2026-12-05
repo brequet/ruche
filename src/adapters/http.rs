@@ -454,7 +454,7 @@ mod tests {
     #[tokio::test]
     async fn a_known_run_is_returned_by_id() {
         let store = store();
-        let saved = run(
+        let mut saved = run(
             "run-1",
             "deploy",
             "SAM-1",
@@ -465,6 +465,7 @@ mod tests {
                 error: "boom".to_owned(),
             },
         );
+        saved.record_usage(Some(900), Some(0.05)).unwrap();
         save(&store, &saved);
 
         let response = router(store).oneshot(get("/api/runs/run-1")).await.unwrap();
@@ -475,6 +476,8 @@ mod tests {
         assert_eq!(body.state, "failed");
         assert_eq!(body.phase.as_deref(), Some("runner"));
         assert_eq!(body.error.as_deref(), Some("boom"));
+        assert_eq!(body.tokens, Some(900));
+        assert_eq!(body.cost, Some(0.05));
     }
 
     #[tokio::test]

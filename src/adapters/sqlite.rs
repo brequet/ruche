@@ -395,6 +395,13 @@ struct StoredRun {
 }
 
 fn encode_run(run: &Run) -> Result<StoredRun, StoreError> {
+    if let Some(cost) = run.cost()
+        && (!cost.is_finite() || cost < 0.0)
+    {
+        return Err(StoreError::backend(
+            "a run cost must be a non-negative finite number",
+        ));
+    }
     let state = run.state();
     let (summary, error) = match state {
         RunState::Succeeded { summary, .. } => (summary.clone(), None),
@@ -848,12 +855,50 @@ mod tests {
         store.save_run(&saved).unwrap();
         assert_eq!(store.get_run(saved.id()).unwrap().unwrap().tokens(), None);
 
-        saved.record_usage(Some(2_500), Some(0.125));
+        saved.record_usage(Some(2_500), Some(0.125)).unwrap();
         store.save_run(&saved).unwrap();
 
         let loaded = store.get_run(saved.id()).unwrap().unwrap();
         assert_eq!(loaded.tokens(), Some(2_500));
         assert_eq!(loaded.cost(), Some(0.125));
+
+        let listed = store
+            .list_runs_for_resource("deploy", &key())
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(listed.tokens(), Some(2_500));
+        assert_eq!(listed.cost(), Some(0.125));
+    }
+
+    #[test]
+    fn an_invalid_cost_cannot_be_persisted() {
+        let mut store = SqliteStore::in_memory().unwrap();
+        let run = Run::restore(
+            RunSpec {
+                id: RunId::new("run-bad-cost").unwrap(),
+                playbook: "deploy",
+                runner_kind: "shell",
+                harness_session_id: None,
+                resource_key: key(),
+                state_fingerprint: StateFingerprint::new("fp-1").unwrap(),
+                started_at: 100,
+                tokens: Some(10),
+                cost: Some(-1.0),
+            },
+            RunState::Succeeded {
+                ended_at: 110,
+                summary: None,
+            },
+        );
+
+        assert_eq!(
+            store.save_run(&run),
+            Err(StoreError::backend(
+                "a run cost must be a non-negative finite number"
+            ))
+        );
+        assert!(store.get_run(run.id()).unwrap().is_none());
     }
 
     #[test]

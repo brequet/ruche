@@ -56,13 +56,16 @@ pub struct TemplateVars {
     pub persona: String,
     /// Deterministic context injected at `{{context.hydrated}}`.
     pub hydrated: String,
-    /// Scalar fields describing the triggering event.
-    pub event: EventVars,
+    /// Scalar fields describing the triggering Candidate.
+    pub candidate: CandidateVars,
 }
 
-/// Event fields available to an agent prompt template.
+/// Candidate fields exposed under the `{{event.*}}` placeholders.
+///
+/// The placeholder names are the stable external contract; the Rust type uses
+/// the glossary's `Candidate` term.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EventVars {
+pub struct CandidateVars {
     /// Canonical ResourceKey, inserted at `{{event.key}}`.
     pub key: String,
     /// Human-readable title, inserted at `{{event.title}}`.
@@ -84,33 +87,33 @@ impl TemplateVars {
         match name {
             "persona" => out.push_str(&self.persona),
             "context.hydrated" => out.push_str(&self.hydrated),
-            "event.key" => out.push_str(&self.event.key),
+            "event.key" => out.push_str(&self.candidate.key),
             "event.title" => out.push_str(
-                self.event
+                self.candidate
                     .title
                     .as_deref()
                     .ok_or_else(|| missing_value(name))?,
             ),
             "event.url" => out.push_str(
-                self.event
+                self.candidate
                     .url
                     .as_deref()
                     .ok_or_else(|| missing_value(name))?,
             ),
             "event.source_branch" => out.push_str(
-                self.event
+                self.candidate
                     .source_branch
                     .as_deref()
                     .ok_or_else(|| missing_value(name))?,
             ),
             "event.target_branch" => out.push_str(
-                self.event
+                self.candidate
                     .target_branch
                     .as_deref()
                     .ok_or_else(|| missing_value(name))?,
             ),
             "event.reasons" => {
-                for (index, reason) in self.event.reasons.iter().enumerate() {
+                for (index, reason) in self.candidate.reasons.iter().enumerate() {
                     if index > 0 {
                         out.push_str(", ");
                     }
@@ -246,7 +249,7 @@ mod tests {
         TemplateVars {
             persona: "reviewer".to_owned(),
             hydrated: "history".to_owned(),
-            event: EventVars {
+            candidate: CandidateVars {
                 key: "jira:SAM-123".to_owned(),
                 title: Some("Fix the bug".to_owned()),
                 url: Some("https://example.test/SAM-123".to_owned()),
@@ -319,21 +322,21 @@ mod tests {
     #[test]
     fn renders_reasons_in_given_order() {
         let mut vars = vars();
-        vars.event.reasons = vec!["zebra".to_owned(), "alpha".to_owned(), "mike".to_owned()];
+        vars.candidate.reasons = vec!["zebra".to_owned(), "alpha".to_owned(), "mike".to_owned()];
         assert_eq!(render_ok("{{event.reasons}}", &vars), "zebra, alpha, mike");
     }
 
     #[test]
     fn renders_empty_reasons_as_empty_string() {
         let mut vars = vars();
-        vars.event.reasons.clear();
+        vars.candidate.reasons.clear();
         assert_eq!(render_ok("[{{event.reasons}}]", &vars), "[]");
     }
 
     #[test]
-    fn rejects_missing_event_title() {
+    fn rejects_missing_candidate_title() {
         let mut vars = vars();
-        vars.event.title = None;
+        vars.candidate.title = None;
         assert_eq!(
             render("{{event.title}}", &vars),
             Err(TemplateError::MissingValue {
@@ -343,9 +346,9 @@ mod tests {
     }
 
     #[test]
-    fn rejects_missing_event_url() {
+    fn rejects_missing_candidate_url() {
         let mut vars = vars();
-        vars.event.url = None;
+        vars.candidate.url = None;
         assert_eq!(
             render("{{event.url}}", &vars),
             Err(TemplateError::MissingValue {
@@ -355,9 +358,9 @@ mod tests {
     }
 
     #[test]
-    fn rejects_missing_event_source_branch() {
+    fn rejects_missing_candidate_source_branch() {
         let mut vars = vars();
-        vars.event.source_branch = None;
+        vars.candidate.source_branch = None;
         assert_eq!(
             render("{{event.source_branch}}", &vars),
             Err(TemplateError::MissingValue {
@@ -367,9 +370,9 @@ mod tests {
     }
 
     #[test]
-    fn rejects_missing_event_target_branch() {
+    fn rejects_missing_candidate_target_branch() {
         let mut vars = vars();
-        vars.event.target_branch = None;
+        vars.candidate.target_branch = None;
         assert_eq!(
             render("{{event.target_branch}}", &vars),
             Err(TemplateError::MissingValue {
@@ -381,10 +384,10 @@ mod tests {
     #[test]
     fn allows_absent_optional_values_when_unused() {
         let mut vars = vars();
-        vars.event.title = None;
-        vars.event.url = None;
-        vars.event.source_branch = None;
-        vars.event.target_branch = None;
+        vars.candidate.title = None;
+        vars.candidate.url = None;
+        vars.candidate.source_branch = None;
+        vars.candidate.target_branch = None;
         assert_eq!(render_ok("{{persona}}", &vars), "reviewer");
     }
 
@@ -392,7 +395,7 @@ mod tests {
     fn does_not_rescan_inserted_values() {
         let mut vars = vars();
         vars.hydrated = "literal {{event.title}} and {{persona}}".to_owned();
-        vars.event.title = None;
+        vars.candidate.title = None;
         assert_eq!(
             render("{{context.hydrated}}", &vars),
             Ok("literal {{event.title}} and {{persona}}".to_owned())
@@ -436,7 +439,7 @@ mod tests {
     fn renders_non_ascii_values() {
         let mut vars = vars();
         vars.persona = "Réviseur·se 👩‍💻".to_owned();
-        vars.event.title = Some("Corriger l'API — étape 2".to_owned());
+        vars.candidate.title = Some("Corriger l'API — étape 2".to_owned());
         assert_eq!(
             render("Rôle : {{persona}}\nTitre : {{ event.title }}", &vars),
             Ok("Rôle : Réviseur·se 👩‍💻\nTitre : Corriger l'API — étape 2".to_owned())

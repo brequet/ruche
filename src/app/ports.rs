@@ -218,11 +218,21 @@ pub struct ExecutionHandle {
 
 impl ExecutionHandle {
     /// A handle for `run`, identified inside the Harness by its session id.
-    pub fn new(run: RunId, harness_session_id: impl Into<String>) -> Self {
-        Self {
-            run,
-            harness_session_id: harness_session_id.into(),
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutionError::InvalidSessionId`] when the session id is
+    /// blank, since an empty handle could never be resumed.
+    pub fn new(run: RunId, harness_session_id: impl Into<String>) -> Result<Self, ExecutionError> {
+        let harness_session_id = harness_session_id.into();
+        let trimmed = harness_session_id.trim();
+        if trimmed.is_empty() {
+            return Err(ExecutionError::InvalidSessionId);
         }
+        Ok(Self {
+            run,
+            harness_session_id: trimmed.to_owned(),
+        })
     }
 
     /// The Run this execution belongs to.
@@ -264,6 +274,9 @@ pub enum ExecutionError {
     /// The execution was cancelled before it finished.
     #[error("the harness execution was cancelled")]
     Cancelled,
+    /// The Harness returned a blank session id.
+    #[error("the harness returned an empty session id")]
+    InvalidSessionId,
 }
 
 /// Execution of agent prompts through a Harness.
@@ -312,10 +325,14 @@ mod tests {
     #[test]
     fn an_execution_handle_names_its_run_and_session() {
         let run = RunId::new("run-1").unwrap();
-        let handle = ExecutionHandle::new(run.clone(), "session-1");
+        let handle = ExecutionHandle::new(run.clone(), " session-1 ").unwrap();
 
         assert_eq!(handle.run(), &run);
         assert_eq!(handle.harness_session_id(), "session-1");
-        assert_eq!(handle, ExecutionHandle::new(run, "session-1"));
+        assert_eq!(handle, ExecutionHandle::new(run, "session-1").unwrap());
+        assert_eq!(
+            ExecutionHandle::new(RunId::new("run-1").unwrap(), "  "),
+            Err(ExecutionError::InvalidSessionId)
+        );
     }
 }

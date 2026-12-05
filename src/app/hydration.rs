@@ -147,7 +147,7 @@ impl<'a> Hydration<'a> {
 }
 
 fn render_interrupted_warning(output: &mut String, harness_session_id: Option<&str>) {
-    match harness_session_id.filter(|session_id| !session_id.is_empty()) {
+    match harness_session_id.filter(|session_id| !session_id.trim().is_empty()) {
         Some(session_id) => {
             let _ = writeln!(
                 output,
@@ -375,6 +375,21 @@ mod tests {
                 "  WARNING: this run was interrupted; no harness session was recorded.\n"
             )
         );
+        assert!(!rendered.contains("resume harness session"));
+    }
+
+    #[test]
+    fn interrupted_run_with_a_blank_session_says_no_session_was_recorded() {
+        let runs = [restore_run(
+            "run-1",
+            100,
+            Some("   "),
+            RunState::Interrupted { ended_at: 110 },
+        )];
+
+        let rendered = Hydration::new(&key(), &runs, &[], &[]).render();
+
+        assert!(rendered.contains("no harness session was recorded"));
         assert!(!rendered.contains("resume harness session"));
     }
 
