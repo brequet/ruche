@@ -4,8 +4,10 @@
 //! owns its namespace. A [`SourceFactory`] opens one Source per Playbook, so a
 //! stateless Source still knows which resource it observes.
 
-use crate::app::{SourceError, SourcePort};
-use crate::domain::{Candidate, Playbook};
+use std::sync::Arc;
+
+use crate::app::{Clock, SourceError, SourcePort};
+use crate::domain::{Candidate, Config, Playbook};
 
 pub mod cron;
 pub mod gitlab;
@@ -26,6 +28,40 @@ pub trait SourceFactory: Send + Sync {
     fn open(&self, playbook: &Playbook) -> Box<dyn SourcePort + Send>;
 }
 
+/// The Sources configured for one Daemon, keyed by trigger namespace.
+///
+/// Cron is always available. Jira and GitLab are registered only when their
+/// connection is configured, so a Playbook whose namespace has no configured
+/// Source is reported as unsupported instead of failing on every poll.
+///
+/// # Errors
+///
+/// Returns [`SourceError`] when the HTTP client of a configured Source cannot
+/// be built.
+pub fn configured_registry<C>(config: &Config, clock: Arc<C>) -> Result<SourceRegistry, SourceError>
+where
+    C: Clock + Send + Sync + 'static,
+{
+    let mut registry = SourceRegistry::new();
+    registry.register(Box::new(CronFactory::new(Arc::clone(&clock))));
+    if let Some(jira) = config.sources().jira() {
+        registry.register(Box::new(JiraFactory::new(
+            jira.url(),
+            jira.token(),
+            config.identity().clone(),
+        )?));
+    }
+    if let Some(gitlab) = config.sources().gitlab() {
+        registry.register(Box::new(GitlabMrFactory::new(
+            gitlab.url(),
+            gitlab.token(),
+            config.identity().clone(),
+            clock,
+        )?));
+    }
+    Ok(registry)
+}
+
 /// The Sources available to the Daemon, keyed by trigger namespace.
 #[derive(Default)]
 pub struct SourceRegistry {
@@ -42,6 +78,11 @@ impl SourceRegistry {
     /// Register the factory of one trigger namespace.
     pub fn register(&mut self, factory: Box<dyn SourceFactory>) {
         self.factories.push(factory);
+    }
+
+    /// The trigger namespaces this registry can poll, in registration order.
+    pub fn namespaces(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.factories.iter().map(|factory| factory.source())
     }
 
     /// Whether every trigger of `playbook` has a registered Source.
@@ -89,7 +130,15 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::domain::{ResourceKey, StateFingerprint, TriggerSpec};
+    use crate::domain::{Config, ResourceKey, StateFingerprint, TriggerSpec};
+
+    struct FixedClock;
+
+    impl Clock for FixedClock {
+        fn now_secs(&self) -> u64 {
+            1_700_000_000
+        }
+    }
 
     struct FixedFactory;
 
@@ -123,6 +172,9 @@ mod tests {
     fn playbook(source: &str) -> Playbook {
         let trigger = match source {
             "jira" => "  - source: jira\n    jql: \"project = SAM\"\n".to_owned(),
+            "gitlab.mr" => {
+                "  - source: gitlab.mr\n    group: group/project\n    state: opened\n".to_owned()
+            }
             other => format!("  - source: {other}\n    schedule: \"0 * * * *\"\n"),
         };
         Playbook::parse(&format!(
@@ -162,5 +214,41 @@ mod tests {
 
         assert!(registry.supports(&playbook("cron")));
         assert!(!registry.supports(&playbook("jira")));
+    }
+
+    #[test]
+    fn configured_registry_registers_only_the_configured_sources() {
+        let bare = Config::parse("identity:\n  persona: bot\n").unwrap();
+        let registry = configured_registry(&bare, Arc::new(FixedClock)).unwrap();
+
+        assert!(registry.supports(&playbook("cron")));
+        assert!(!registry.supports(&playbook("jira")));
+        assert!(!registry.supports(&playbook("gitlab.mr")));
+        assert_eq!(registry.namespaces().collect::<Vec<_>>(), ["cron"]);
+
+        let config = Config::parse(
+            r#"identity:
+  persona: bot
+sources:
+  jira:
+    url: http://127.0.0.1:1
+    token: jira-token
+    poll_interval: 60s
+  gitlab:
+    url: http://127.0.0.1:1
+    token: gitlab-token
+    poll_interval: 30s
+"#,
+        )
+        .unwrap();
+        let registry = configured_registry(&config, Arc::new(FixedClock)).unwrap();
+
+        assert!(registry.supports(&playbook("cron")));
+        assert!(registry.supports(&playbook("jira")));
+        assert!(registry.supports(&playbook("gitlab.mr")));
+        assert_eq!(
+            registry.namespaces().collect::<Vec<_>>(),
+            ["cron", "jira", "gitlab.mr"]
+        );
     }
 }

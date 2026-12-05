@@ -14,7 +14,7 @@ use crate::adapters::http::SharedStore;
 use crate::adapters::lockfile::RucheLock;
 use crate::adapters::opencode::OpenCodeAdapter;
 use crate::adapters::shell::ShellRunner;
-use crate::adapters::sources::{CronFactory, SourceFactory, SourceRegistry};
+use crate::adapters::sources::{SourceRegistry, configured_registry};
 use crate::adapters::sqlite::SqliteStore;
 use crate::app::{Clock, CycleRequest, evaluate_and_run_playbook, recover_on_startup};
 use crate::domain::{Candidate, Config, Playbook, RunId, TriggerPolicy, TriggerSpec};
@@ -103,16 +103,13 @@ impl RunningDaemon {
         let base_url = format!("http://{DEFAULT_HOST}:{bound_port}");
 
         let clock = Arc::new(SystemClock);
-        let cron = CronFactory::new(Arc::clone(&clock));
-        let registered = [cron.source()];
-        let mut registry = SourceRegistry::new();
-        registry.register(Box::new(cron));
+        let registry = configured_registry(&config, Arc::clone(&clock))?;
         let polled: Vec<Playbook> = playbooks
             .iter()
             .filter(|playbook| registry.supports(playbook))
             .cloned()
             .collect();
-        report_unsupported_playbooks(&playbooks, &registry, &registered);
+        report_unsupported_playbooks(&playbooks, &registry);
         let registry = Arc::new(registry);
 
         let poller = Poller {
@@ -455,11 +452,8 @@ impl Poller {
 }
 
 /// Report each Playbook the registry cannot poll, once at startup.
-fn report_unsupported_playbooks(
-    playbooks: &[Playbook],
-    registry: &SourceRegistry,
-    registered: &[&str],
-) {
+fn report_unsupported_playbooks(playbooks: &[Playbook], registry: &SourceRegistry) {
+    let registered: BTreeSet<&str> = registry.namespaces().collect();
     for playbook in playbooks {
         if registry.supports(playbook) {
             continue;
@@ -468,7 +462,7 @@ fn report_unsupported_playbooks(
             .triggers()
             .iter()
             .map(TriggerSpec::source)
-            .filter(|source| !registered.contains(source))
+            .filter(|source| !registered.contains(*source))
             .collect();
         let triggers = if missing.is_empty() {
             "its triggers".to_owned()
@@ -623,6 +617,9 @@ pub enum DaemonError {
     /// Store recovery or persistence failed.
     #[error(transparent)]
     Orchestrator(#[from] crate::app::OrchestratorError),
+    /// A configured Source could not be built.
+    #[error(transparent)]
+    Source(#[from] crate::app::SourceError),
     /// Configuration or Playbook file I/O failed.
     #[error("cannot read `{path}`: {source}")]
     Io {
