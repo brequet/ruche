@@ -71,7 +71,7 @@ pub struct RunsQuery {
 }
 
 /// JSON representation of one [`Run`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunDto {
     /// Run identifier.
     pub id: String,
@@ -98,6 +98,10 @@ pub struct RunDto {
     pub summary: Option<String>,
     /// Error or hook error detail, when applicable.
     pub error: Option<String>,
+    /// Tokens measured by the Harness, when it reports them.
+    pub tokens: Option<u64>,
+    /// Cost measured by the Harness, when it reports it.
+    pub cost: Option<f64>,
 }
 
 impl From<&Run> for RunDto {
@@ -134,6 +138,8 @@ impl From<&Run> for RunDto {
             ended_at: state.ended_at(),
             summary,
             error,
+            tokens: run.tokens(),
+            cost: run.cost(),
         }
     }
 }

@@ -545,6 +545,8 @@ echo tick
                 resource_key: ResourceKey::jira("SAM-1").unwrap(),
                 state_fingerprint: StateFingerprint::new("fp-1").unwrap(),
                 started_at: 100,
+                tokens: None,
+                cost: None,
             },
             RunState::Active {
                 phase: ActivePhase::Executing,

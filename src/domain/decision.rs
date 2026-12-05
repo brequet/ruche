@@ -243,6 +243,8 @@ mod tests {
                 resource_key: resource,
                 state_fingerprint: StateFingerprint::new(fingerprint).unwrap(),
                 started_at: 100 + sequence as u64,
+                tokens: None,
+                cost: None,
             },
             state,
         )
@@ -292,6 +294,8 @@ mod tests {
                 resource_key: key(),
                 state_fingerprint: StateFingerprint::new(fingerprint).unwrap(),
                 started_at,
+                tokens: None,
+                cost: None,
             },
             state,
         )
@@ -495,6 +499,8 @@ mod tests {
                 resource_key: other,
                 state_fingerprint: StateFingerprint::new("fp-a").unwrap(),
                 started_at: 100,
+                tokens: None,
+                cost: None,
             },
             RunState::Succeeded {
                 ended_at: 200,
@@ -516,6 +522,8 @@ mod tests {
                 resource_key: key(),
                 state_fingerprint: StateFingerprint::new("fp-a").unwrap(),
                 started_at: 1,
+                tokens: None,
+                cost: None,
             },
             StartPhase::HookBefore,
         );

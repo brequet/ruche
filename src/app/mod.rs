@@ -11,6 +11,7 @@ pub use orchestrator::{
     recover_on_startup,
 };
 pub use ports::{
-    Clock, IdGenerator, ShellCommand, ShellError, ShellOutcome, ShellPort, SourceError, SourcePort,
+    Clock, ExecutionError, ExecutionHandle, ExecutionOutcome, ExecutionPort, ExecutionRequest,
+    IdGenerator, ShellCommand, ShellError, ShellOutcome, ShellPort, SourceError, SourcePort,
     StoreError, StorePort, Workspace,
 };

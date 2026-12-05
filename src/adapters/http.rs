@@ -299,6 +299,8 @@ mod tests {
                 resource_key: ResourceKey::jira(resource).unwrap(),
                 state_fingerprint: StateFingerprint::new("fp-1").unwrap(),
                 started_at,
+                tokens: None,
+                cost: None,
             },
             state,
         )

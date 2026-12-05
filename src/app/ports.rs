@@ -194,6 +194,94 @@ pub trait ShellPort {
     fn run(&mut self, command: ShellCommand<'_>) -> Result<ShellOutcome, ShellError>;
 }
 
+/// One agent execution to start.
+#[derive(Debug, Clone, Copy)]
+pub struct ExecutionRequest<'a> {
+    /// The Run this execution belongs to.
+    pub run: &'a RunId,
+    /// The Workspace the Harness works in.
+    pub workspace: &'a Workspace,
+    /// The fully rendered agent prompt.
+    pub prompt: &'a str,
+    /// Variables added to the inherited environment.
+    pub env: &'a BTreeMap<String, String>,
+    /// Wall-clock budget for the execution.
+    pub timeout: DurationSpec,
+}
+
+/// Reference to one execution a Harness has started.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ExecutionHandle {
+    run: RunId,
+    harness_session_id: String,
+}
+
+impl ExecutionHandle {
+    /// A handle for `run`, identified inside the Harness by its session id.
+    pub fn new(run: RunId, harness_session_id: impl Into<String>) -> Self {
+        Self {
+            run,
+            harness_session_id: harness_session_id.into(),
+        }
+    }
+
+    /// The Run this execution belongs to.
+    pub fn run(&self) -> &RunId {
+        &self.run
+    }
+
+    /// The session id inside the Harness.
+    pub fn harness_session_id(&self) -> &str {
+        &self.harness_session_id
+    }
+}
+
+/// What a finished agent execution reported.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExecutionOutcome {
+    /// The session id inside the Harness.
+    pub harness_session_id: String,
+    /// Optional one-line outcome reported by the Harness.
+    pub summary: Option<String>,
+    /// Tokens the Harness measured, when it reports them.
+    pub tokens: Option<u64>,
+    /// Cost the Harness measured, when it reports it.
+    pub cost: Option<f64>,
+}
+
+/// Why an agent execution could not start, finish or be cancelled.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ExecutionError {
+    /// The Harness refused to start the execution.
+    #[error("the harness could not start: {0}")]
+    Start(String),
+    /// The execution ended in failure or could not be observed.
+    #[error("the harness execution failed: {0}")]
+    Failed(String),
+    /// The execution exceeded its timeout and was stopped.
+    #[error("the harness execution exceeded its timeout")]
+    TimedOut,
+    /// The execution was cancelled before it finished.
+    #[error("the harness execution was cancelled")]
+    Cancelled,
+}
+
+/// Execution of agent prompts through a Harness.
+///
+/// `start` registers one execution and returns its handle; `wait` blocks until
+/// it ends; `cancel` asks it to stop. The handle carries the Harness session id
+/// so the caller can store it on the Run before waiting.
+pub trait ExecutionPort {
+    /// Start one execution and return its handle.
+    fn start(&mut self, request: ExecutionRequest<'_>) -> Result<ExecutionHandle, ExecutionError>;
+
+    /// Block until the execution ends.
+    fn wait(&mut self, handle: &ExecutionHandle) -> Result<ExecutionOutcome, ExecutionError>;
+
+    /// Ask the execution to stop; already finished executions are not an error.
+    fn cancel(&mut self, handle: &ExecutionHandle) -> Result<(), ExecutionError>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,5 +307,15 @@ mod tests {
             StoreError::corrupt("bad row"),
             StoreError::Corrupt("bad row".to_owned())
         );
+    }
+
+    #[test]
+    fn an_execution_handle_names_its_run_and_session() {
+        let run = RunId::new("run-1").unwrap();
+        let handle = ExecutionHandle::new(run.clone(), "session-1");
+
+        assert_eq!(handle.run(), &run);
+        assert_eq!(handle.harness_session_id(), "session-1");
+        assert_eq!(handle, ExecutionHandle::new(run, "session-1"));
     }
 }

@@ -226,10 +226,14 @@ pub struct RunSpec<'a> {
     pub state_fingerprint: StateFingerprint,
     /// When the Run started, in seconds since the epoch.
     pub started_at: u64,
+    /// Tokens the Harness measured, once known.
+    pub tokens: Option<u64>,
+    /// Cost the Harness measured, once known.
+    pub cost: Option<f64>,
 }
 
 /// One execution of a Playbook against one resource.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Run {
     id: RunId,
     playbook: String,
@@ -238,6 +242,8 @@ pub struct Run {
     resource_key: ResourceKey,
     state_fingerprint: StateFingerprint,
     started_at: u64,
+    tokens: Option<u64>,
+    cost: Option<f64>,
     state: RunState,
 }
 
@@ -262,6 +268,8 @@ impl Run {
             resource_key: spec.resource_key,
             state_fingerprint: spec.state_fingerprint,
             started_at: spec.started_at,
+            tokens: spec.tokens,
+            cost: spec.cost,
             state,
         }
     }
@@ -299,6 +307,29 @@ impl Run {
     /// When the Run started, in seconds since the epoch.
     pub fn started_at(&self) -> u64 {
         self.started_at
+    }
+
+    /// Tokens the Harness measured, once known.
+    pub fn tokens(&self) -> Option<u64> {
+        self.tokens
+    }
+
+    /// Cost the Harness measured, once known.
+    pub fn cost(&self) -> Option<f64> {
+        self.cost
+    }
+
+    /// Attach the usage the Harness measured.
+    ///
+    /// A missing value leaves the previous one unchanged, so an adapter that
+    /// only knows one figure does not erase the other.
+    pub fn record_usage(&mut self, tokens: Option<u64>, cost: Option<f64>) {
+        if tokens.is_some() {
+            self.tokens = tokens;
+        }
+        if cost.is_some() {
+            self.cost = cost;
+        }
     }
 
     /// The current state.
@@ -479,6 +510,8 @@ mod tests {
             resource_key: resource,
             state_fingerprint: StateFingerprint::new(fingerprint).unwrap(),
             started_at: 100,
+            tokens: None,
+            cost: None,
         }
     }
 
@@ -691,6 +724,25 @@ mod tests {
         let mut run = jira_run("fp-1");
         run.cancel(400).unwrap();
         assert_eq!(run.state(), &RunState::Cancelled { ended_at: 400 });
+    }
+
+    #[test]
+    fn usage_is_recorded_without_erasing_known_figures() {
+        let mut run = jira_run("fp-1");
+        assert_eq!(run.tokens(), None);
+        assert_eq!(run.cost(), None);
+
+        run.record_usage(Some(1_500), Some(0.25));
+        assert_eq!(run.tokens(), Some(1_500));
+        assert_eq!(run.cost(), Some(0.25));
+
+        run.record_usage(None, Some(0.5));
+        assert_eq!(run.tokens(), Some(1_500));
+        assert_eq!(run.cost(), Some(0.5));
+
+        run.record_usage(Some(2_000), None);
+        assert_eq!(run.tokens(), Some(2_000));
+        assert_eq!(run.cost(), Some(0.5));
     }
 
     #[test]

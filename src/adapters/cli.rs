@@ -417,6 +417,8 @@ mod tests {
             ended_at: Some(1_700_000_100),
             summary: Some("opened merge request".to_owned()),
             error: None,
+            tokens: Some(1_200),
+            cost: Some(0.03),
         }
     }
 

@@ -41,7 +41,7 @@ pub struct CycleRequest<'a> {
 }
 
 /// What one cycle did.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum CycleOutcome {
     /// The engine refused to start a Run.
     Skipped(SkipReason),
@@ -145,6 +145,8 @@ where
             resource_key: request.candidate.resource_key.clone(),
             state_fingerprint: request.candidate.state_fingerprint.clone(),
             started_at: now,
+            tokens: None,
+            cost: None,
         },
         start,
     );
@@ -1161,6 +1163,8 @@ mod tests {
                 resource_key: candidate.resource_key.clone(),
                 state_fingerprint: StateFingerprint::new("other").unwrap(),
                 started_at: 50,
+                tokens: None,
+                cost: None,
             },
             StartPhase::Executing,
         );
@@ -1194,6 +1198,8 @@ mod tests {
                 resource_key: candidate.resource_key.clone(),
                 state_fingerprint: StateFingerprint::new("fp-1").unwrap(),
                 started_at: 50,
+                tokens: None,
+                cost: None,
             },
             StartPhase::Executing,
         );

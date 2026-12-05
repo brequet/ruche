@@ -67,7 +67,8 @@ CREATE TABLE trigger_audit (
 ";
 
 const RUN_COLUMNS: &str = "id, playbook, runner_kind, harness_session_id, state_kind, phase, \
-                           resource_key, state_fingerprint, started_at, ended_at, summary, error";
+                           resource_key, state_fingerprint, started_at, ended_at, summary, error, \
+                           tokens, cost";
 
 /// The daemon's SQLite database.
 #[derive(Debug)]
@@ -227,7 +228,7 @@ impl StorePort for SqliteStore {
                 "INSERT INTO runs (id, playbook, runner_kind, harness_session_id, state_kind, \
                  phase, resource_key, state_fingerprint, started_at, ended_at, summary, error, \
                  tokens, cost) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, NULL) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
                  ON CONFLICT(id) DO UPDATE SET \
                  playbook = excluded.playbook, runner_kind = excluded.runner_kind, \
                  harness_session_id = excluded.harness_session_id, \
@@ -235,7 +236,8 @@ impl StorePort for SqliteStore {
                  resource_key = excluded.resource_key, \
                  state_fingerprint = excluded.state_fingerprint, \
                  started_at = excluded.started_at, ended_at = excluded.ended_at, \
-                 summary = excluded.summary, error = excluded.error",
+                 summary = excluded.summary, error = excluded.error, \
+                 tokens = excluded.tokens, cost = excluded.cost",
                 params![
                     stored.id,
                     stored.playbook,
@@ -249,6 +251,8 @@ impl StorePort for SqliteStore {
                     stored.ended_at,
                     stored.summary,
                     stored.error,
+                    stored.tokens,
+                    stored.cost,
                 ],
             )
             .map_err(store_error)?;
@@ -386,6 +390,8 @@ struct StoredRun {
     ended_at: Option<i64>,
     summary: Option<String>,
     error: Option<String>,
+    tokens: Option<i64>,
+    cost: Option<f64>,
 }
 
 fn encode_run(run: &Run) -> Result<StoredRun, StoreError> {
@@ -426,6 +432,14 @@ fn encode_run(run: &Run) -> Result<StoredRun, StoreError> {
             .transpose()?,
         summary,
         error,
+        tokens: run
+            .tokens()
+            .map(|tokens| {
+                i64::try_from(tokens)
+                    .map_err(|_| StoreError::corrupt("tokens do not fit a 64-bit integer"))
+            })
+            .transpose()?,
+        cost: run.cost(),
     })
 }
 
@@ -443,6 +457,8 @@ fn load_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRunRow> {
         ended_at: row.get(9)?,
         summary: row.get(10)?,
         error: row.get(11)?,
+        tokens: row.get(12)?,
+        cost: row.get(13)?,
     })
 }
 
@@ -460,6 +476,8 @@ struct StoredRunRow {
     ended_at: Option<i64>,
     summary: Option<String>,
     error: Option<String>,
+    tokens: Option<i64>,
+    cost: Option<f64>,
 }
 
 fn decode_run(stored: StoredRunRow) -> Result<Run, StoreError> {
@@ -476,6 +494,8 @@ fn decode_run(stored: StoredRunRow) -> Result<Run, StoreError> {
         ended_at,
         summary,
         error,
+        tokens,
+        cost,
     } = stored;
 
     let run_id = RunId::new(&id).map_err(|source| corrupt_run(&id, source))?;
@@ -485,6 +505,14 @@ fn decode_run(stored: StoredRunRow) -> Result<Run, StoreError> {
     let fingerprint =
         StateFingerprint::new(&state_fingerprint).map_err(|source| corrupt_run(&id, source))?;
     let state = decode_state(&id, &state_kind, phase.as_deref(), ended_at, summary, error)?;
+    let tokens = tokens
+        .map(|value| u64::try_from(value).map_err(|_| corrupt_run(&id, "tokens are negative")))
+        .transpose()?;
+    if let Some(cost) = cost
+        && (!cost.is_finite() || cost < 0.0)
+    {
+        return Err(corrupt_run(&id, "cost is not a non-negative finite number"));
+    }
 
     Ok(Run::restore(
         RunSpec {
@@ -496,6 +524,8 @@ fn decode_run(stored: StoredRunRow) -> Result<Run, StoreError> {
             state_fingerprint: fingerprint,
             started_at: u64::try_from(started_at)
                 .map_err(|_| corrupt_run(&id, "started_at is negative"))?,
+            tokens,
+            cost,
         },
         state,
     ))
@@ -680,6 +710,8 @@ mod tests {
                 resource_key: ResourceKey::jira(resource).unwrap(),
                 state_fingerprint: StateFingerprint::new(fingerprint).unwrap(),
                 started_at,
+                tokens: None,
+                cost: None,
             },
             state,
         )
@@ -801,6 +833,40 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn usage_round_trips_and_survives_an_update() {
+        let mut store = SqliteStore::in_memory().unwrap();
+        let mut saved = simple(
+            "run-usage",
+            RunState::Succeeded {
+                ended_at: 110,
+                summary: Some("done".to_owned()),
+            },
+        );
+        store.save_run(&saved).unwrap();
+        assert_eq!(store.get_run(saved.id()).unwrap().unwrap().tokens(), None);
+
+        saved.record_usage(Some(2_500), Some(0.125));
+        store.save_run(&saved).unwrap();
+
+        let loaded = store.get_run(saved.id()).unwrap().unwrap();
+        assert_eq!(loaded.tokens(), Some(2_500));
+        assert_eq!(loaded.cost(), Some(0.125));
+    }
+
+    #[test]
+    fn a_negative_stored_token_is_reported_as_corrupt() {
+        let mut store = SqliteStore::in_memory().unwrap();
+        store.save_run(&active("run-1")).unwrap();
+        store
+            .connection
+            .execute("UPDATE runs SET tokens = -1 WHERE id = 'run-1'", [])
+            .unwrap();
+
+        let error = store.get_run(&RunId::new("run-1").unwrap()).unwrap_err();
+        assert!(matches!(error, StoreError::Corrupt(_)));
     }
 
     #[test]
