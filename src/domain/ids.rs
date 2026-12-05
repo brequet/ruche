@@ -116,6 +116,11 @@ fn is_token(value: &str) -> bool {
     !value.is_empty() && !value.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
+/// Characters allowed in a [`RunId`]: ASCII letters, digits, `.`, `_` and `-`.
+fn is_run_id_character(character: char) -> bool {
+    character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-')
+}
+
 /// Why a string is not a valid [`ResourceKey`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ResourceKeyError {
@@ -195,12 +200,18 @@ pub struct RunId(String);
 
 impl RunId {
     /// Validate a run id.
+    ///
+    /// A run id is a single path segment: ASCII letters, digits, `.`, `_` and
+    /// `-`, and never `.` or `..` themselves.
     pub fn new(value: impl Into<String>) -> Result<Self, RunIdError> {
         let value = value.into();
         if value.is_empty() {
             return Err(RunIdError::Empty);
         }
-        if !is_token(&value) {
+        if value == "." || value == ".." {
+            return Err(RunIdError::Reserved);
+        }
+        if !value.chars().all(is_run_id_character) {
             return Err(RunIdError::InvalidCharacter);
         }
         Ok(Self(value))
@@ -240,8 +251,11 @@ pub enum RunIdError {
     /// The id was empty.
     #[error("a run id must not be empty")]
     Empty,
-    /// The id contained whitespace or control characters.
-    #[error("a run id must not contain whitespace or control characters")]
+    /// The id was `.` or `..`.
+    #[error("`.` and `..` are reserved run ids")]
+    Reserved,
+    /// The id contained a character outside the allowed set.
+    #[error("a run id may contain only ASCII letters, digits, `.`, `_` and `-`")]
     InvalidCharacter,
 }
 
@@ -336,11 +350,19 @@ mod tests {
 
     #[test]
     fn validates_run_ids() {
-        assert_eq!(RunId::new("run-1").unwrap().as_str(), "run-1");
+        for valid in ["run-1", "Run_1.2", "0"] {
+            assert_eq!(RunId::new(valid).unwrap().as_str(), valid);
+        }
         assert_eq!(RunId::new("").unwrap_err(), RunIdError::Empty);
-        assert_eq!(
-            RunId::new("run 1").unwrap_err(),
-            RunIdError::InvalidCharacter
-        );
+        for reserved in [".", ".."] {
+            assert_eq!(RunId::new(reserved).unwrap_err(), RunIdError::Reserved);
+        }
+        for invalid in ["/", "\\", "?", "#", "%", "run 1", "/abs/path", "../escape"] {
+            assert_eq!(
+                RunId::new(invalid).unwrap_err(),
+                RunIdError::InvalidCharacter,
+                "id `{invalid}`"
+            );
+        }
     }
 }

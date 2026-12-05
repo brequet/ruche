@@ -54,7 +54,7 @@ impl ShellRunner {
 
 impl ShellPort for ShellRunner {
     fn workspace(&self, run: &RunId) -> Workspace {
-        Workspace::new(self.runs_root.join(run.as_str()))
+        Workspace::under(&self.runs_root, run)
     }
 
     fn run(&mut self, command: ShellCommand<'_>) -> Result<ShellOutcome, ShellError> {
@@ -217,6 +217,16 @@ mod tests {
             env,
             timeout: DurationSpec::from_secs(10),
         }
+    }
+
+    #[test]
+    fn a_workspace_is_the_run_directory_under_the_runs_root() {
+        let temp = TempDir::new();
+        let runner = ShellRunner::under(&temp.path.join(".ruche"));
+        let workspace = runner.workspace(run_id());
+
+        assert_eq!(workspace.path(), runner.runs_root().join(run_id().as_str()));
+        assert_eq!(workspace.path().parent(), Some(runner.runs_root()));
     }
 
     #[test]

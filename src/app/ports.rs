@@ -126,9 +126,15 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    /// A Workspace rooted at `path`.
-    pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+    /// The Workspace of `run`, directly under `root`.
+    pub fn under(root: &Path, run: &RunId) -> Self {
+        let path = root.join(run.as_str());
+        debug_assert_eq!(
+            path.parent(),
+            Some(root),
+            "a Workspace must stay directly under its runs root"
+        );
+        Self { path }
     }
 
     /// The directory commands run in.
@@ -193,10 +199,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn workspace_displays_its_path() {
-        let workspace = Workspace::new("/tmp/ruche/runs/run-1");
+    fn workspace_stays_directly_under_the_runs_root() {
+        let run = RunId::new("run-1").unwrap();
+        let root = Path::new("/tmp/ruche/runs");
+        let workspace = Workspace::under(root, &run);
+
+        assert_eq!(workspace.path(), root.join(run.as_str()));
+        assert_eq!(workspace.path().parent(), Some(root));
         assert_eq!(workspace.to_string(), "/tmp/ruche/runs/run-1");
-        assert_eq!(workspace.path(), Path::new("/tmp/ruche/runs/run-1"));
     }
 
     #[test]
