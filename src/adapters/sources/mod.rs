@@ -8,6 +8,8 @@ use crate::app::{SourceError, SourcePort};
 use crate::domain::{Candidate, Playbook};
 
 pub mod cron;
+#[cfg(test)]
+mod test_support;
 
 pub use cron::CronFactory;
 
