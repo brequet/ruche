@@ -26,7 +26,7 @@ use ruche::adapters::lockfile::LOCK_FILE;
 use ruche::adapters::shell::ShellRunner;
 use ruche::app::{Clock, CycleOutcome, CycleRequest, evaluate_and_run_shell_playbook};
 use ruche::domain::{
-    Candidate, DurationSpec, ResourceKey, RunId, RunState, StateFingerprint, TriggerDecision,
+    Candidate, Config, ResourceKey, RunId, RunState, StateFingerprint, TriggerDecision,
     TriggerPolicy,
 };
 
@@ -158,6 +158,7 @@ fn the_daemon_http_api_and_cli_form_one_vertical_slice() {
     let mut shell = ShellRunner::under(&state_dir);
     let clock = FakeClock::advancing(1_000, 50);
     let candidate = jira_candidate();
+    let config = Config::parse(CONFIG).unwrap();
 
     let outcome = evaluate_and_run_shell_playbook(
         &mut store,
@@ -167,8 +168,7 @@ fn the_daemon_http_api_and_cli_form_one_vertical_slice() {
             playbook: &playbook,
             candidate: &candidate,
             policy: TriggerPolicy::new(playbook.max_attempts(), 10, 0).unwrap(),
-            default_interpreter: "sh",
-            default_timeout: DurationSpec::from_secs(30),
+            config: &config,
             run_id: RunId::new("run-1").unwrap(),
             ruche_url: &base_url,
         },

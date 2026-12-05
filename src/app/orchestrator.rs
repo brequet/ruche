@@ -1,20 +1,23 @@
-//! Use cases: recover Runs after a crash, and execute one deterministic shell
-//! Playbook against one Candidate.
+//! Use cases: recover Runs after a crash, and execute one Playbook against one
+//! Candidate.
 //!
-//! The orchestrator owns the sequence of shell steps and the Run state
-//! machine. It reaches the outside world only through [`StorePort`] and
-//! [`ShellPort`], so every lifecycle path is testable in memory.
+//! The orchestrator owns the lifecycle sequence and the Run state machine for
+//! every Runner. It reaches the outside world only through [`StorePort`],
+//! [`ShellPort`] and [`ExecutionPort`], so every path is testable in memory.
 
 use std::collections::BTreeMap;
 
 use thiserror::Error;
 
+use super::hydration::Hydration;
 use super::ports::{
-    Clock, ShellCommand, ShellOutcome, ShellPort, StoreError, StorePort, Workspace,
+    Clock, ExecutionError, ExecutionPort, ExecutionRequest, ShellCommand, ShellOutcome, ShellPort,
+    StoreError, StorePort, Workspace,
 };
 use crate::domain::{
-    Candidate, DurationSpec, FailurePhase, Playbook, Run, RunError, RunId, RunSpec, RunnerKind,
-    SkipReason, StartPhase, TriggerAudit, TriggerDecision, TriggerPolicy, decide,
+    Candidate, CandidateVars, Config, DurationSpec, FailurePhase, Playbook, Run, RunError, RunId,
+    RunSpec, RunnerKind, SkipReason, StartPhase, TemplateVars, TriggerAudit, TriggerDecision,
+    TriggerPolicy, decide, render,
 };
 
 /// Everything one orchestration cycle needs.
@@ -22,6 +25,8 @@ use crate::domain::{
 /// The cycle is explicit about identity: the caller allocates the RunId, while
 /// time comes from the injected [`Clock`], which keeps the use case
 /// deterministic and lets `started_at` and `ended_at` reflect elapsed work.
+/// Defaults that the Playbook does not override come from one [`Config`], so
+/// persona, repositories and timeouts have a single source.
 #[derive(Debug, Clone)]
 pub struct CycleRequest<'a> {
     /// The Playbook being evaluated and, if it fires, executed.
@@ -30,10 +35,8 @@ pub struct CycleRequest<'a> {
     pub candidate: &'a Candidate,
     /// Limits taken from the Playbook configuration.
     pub policy: TriggerPolicy,
-    /// Interpreter used when the Playbook declares none.
-    pub default_interpreter: &'a str,
-    /// Timeout used when the Playbook declares none.
-    pub default_timeout: DurationSpec,
+    /// Configuration supplying the persona, repositories and default limits.
+    pub config: &'a Config,
     /// Identity allocated for the Run this cycle may start.
     pub run_id: RunId,
     /// Base URL of the local Daemon injected as `$RUCHE_URL` into every step.
@@ -79,8 +82,34 @@ pub fn recover_on_startup<S: StorePort>(
     Ok(store.recover_interrupted_runs(now)?)
 }
 
-/// Decide on one Candidate and, when the decision fires, run its shell
-/// Playbook to a terminal state.
+/// Decide on one Candidate and, when the decision fires, execute its Playbook
+/// to a terminal state through the port its Runner needs.
+///
+/// # Errors
+///
+/// Returns a store or transition error when the Run cannot be persisted or
+/// advanced. A runner-level problem is recorded on the Run instead of being
+/// returned.
+pub fn evaluate_and_run_playbook<S, H, E, C>(
+    store: &mut S,
+    shell: &mut H,
+    execution: &mut E,
+    clock: &C,
+    request: &CycleRequest<'_>,
+) -> Result<CycleOutcome, OrchestratorError>
+where
+    S: StorePort,
+    H: ShellPort,
+    E: ExecutionPort,
+    C: Clock,
+{
+    match request.playbook.runner() {
+        RunnerKind::Shell => run_shell_cycle(store, shell, clock, request),
+        RunnerKind::Opencode => run_opencode_cycle(store, shell, execution, clock, request),
+    }
+}
+
+/// Shell-only wrapper kept for callers that never run a Harness.
 ///
 /// # Errors
 ///
@@ -104,6 +133,32 @@ where
         });
     }
 
+    run_shell_cycle(store, shell, clock, request)
+}
+
+/// The outcome of deciding on a Candidate before any runner starts.
+enum Preparation {
+    /// The engine refused to start a Run; the skip audit is already recorded.
+    Skipped(SkipReason),
+    /// The Run is active, persisted and audited, ready for its runner.
+    Started {
+        run: Box<Run>,
+        env: BTreeMap<String, String>,
+        /// Past Runs of the resource, read before the current Run existed.
+        history: Vec<Run>,
+    },
+}
+
+/// Decide on the Candidate and, when the decision fires, register the Run.
+fn prepare<S, C>(
+    store: &mut S,
+    clock: &C,
+    request: &CycleRequest<'_>,
+) -> Result<Preparation, OrchestratorError>
+where
+    S: StorePort,
+    C: Clock,
+{
     let now = clock.now_secs();
     let has_active_run = store.has_active_run()?;
     let history =
@@ -127,7 +182,7 @@ where
                 decision.clone(),
                 None,
             ))?;
-            return Ok(CycleOutcome::Skipped(reason.clone()));
+            return Ok(Preparation::Skipped(reason.clone()));
         }
     };
 
@@ -136,7 +191,7 @@ where
     } else {
         StartPhase::Executing
     };
-    let mut run = Run::start(
+    let run = Run::start(
         RunSpec {
             id: request.run_id.clone(),
             playbook: request.playbook.name(),
@@ -156,20 +211,44 @@ where
         request.candidate.resource_key.clone(),
         request.candidate.state_fingerprint.clone(),
         now,
-        decision.clone(),
+        decision,
         Some(request.run_id.clone()),
     ))?;
+
+    let env = environment(&run, attempt, request.candidate, request.ruche_url);
+    Ok(Preparation::Started {
+        run: Box::new(run),
+        env,
+        history,
+    })
+}
+
+/// Drive a `runner: shell` Playbook from the decision to a terminal state.
+fn run_shell_cycle<S, H, C>(
+    store: &mut S,
+    shell: &mut H,
+    clock: &C,
+    request: &CycleRequest<'_>,
+) -> Result<CycleOutcome, OrchestratorError>
+where
+    S: StorePort,
+    H: ShellPort,
+    C: Clock,
+{
+    let (mut run, env, _history) = match prepare(store, clock, request)? {
+        Preparation::Skipped(reason) => return Ok(CycleOutcome::Skipped(reason)),
+        Preparation::Started { run, env, history } => (*run, env, history),
+    };
 
     let workspace = shell.workspace(&request.run_id);
     let interpreter = request
         .playbook
         .shell_interpreter()
-        .unwrap_or(request.default_interpreter);
+        .unwrap_or(request.config.limits().default_shell());
     let timeout = request
         .playbook
         .timeout()
-        .unwrap_or(request.default_timeout);
-    let env = environment(&run, attempt, request.candidate, request.ruche_url);
+        .unwrap_or(request.config.limits().default_timeout_shell());
     let target = Target {
         run_id: &request.run_id,
         workspace: &workspace,
@@ -227,31 +306,7 @@ where
     match shell.run(target.command(request.playbook.body())) {
         Ok(ShellOutcome::Success { stdout }) => {
             let summary = summary_of(&stdout);
-            if let Some(script) = request.playbook.hooks().after_success() {
-                run.enter_hook_after()?;
-                store.save_run(&run)?;
-                match shell.run(target.command(script)) {
-                    Ok(ShellOutcome::Success { .. }) => run.succeed(clock.now_secs(), summary)?,
-                    Ok(ShellOutcome::Failed { exit_code, stderr }) => run
-                        .complete_with_hook_error(
-                            clock.now_secs(),
-                            summary,
-                            exit_message(exit_code, &stderr),
-                        )?,
-                    Ok(ShellOutcome::TimedOut) => run.complete_with_hook_error(
-                        clock.now_secs(),
-                        summary,
-                        "the after_success hook timed out".to_owned(),
-                    )?,
-                    Err(error) => {
-                        run.complete_with_hook_error(clock.now_secs(), summary, error.to_string())?;
-                    }
-                }
-            } else {
-                run.succeed(clock.now_secs(), summary)?;
-            }
-            store.save_run(&run)?;
-            Ok(CycleOutcome::Finished(Box::new(run)))
+            complete_success(store, shell, clock, &mut run, request, &target, summary)
         }
         Ok(ShellOutcome::Failed { exit_code, stderr }) => end_failed(
             store,
@@ -287,6 +342,258 @@ where
             },
         ),
     }
+}
+
+/// Drive a `runner: opencode` Playbook from the decision to a terminal state.
+///
+/// Hooks run through [`ShellPort`] in the same Workspace the Harness uses, so a
+/// `before` hook can seed the directory the agent then works in.
+fn run_opencode_cycle<S, H, E, C>(
+    store: &mut S,
+    shell: &mut H,
+    execution: &mut E,
+    clock: &C,
+    request: &CycleRequest<'_>,
+) -> Result<CycleOutcome, OrchestratorError>
+where
+    S: StorePort,
+    H: ShellPort,
+    E: ExecutionPort,
+    C: Clock,
+{
+    let (mut run, env, history) = match prepare(store, clock, request)? {
+        Preparation::Skipped(reason) => return Ok(CycleOutcome::Skipped(reason)),
+        Preparation::Started { run, env, history } => (*run, env, history),
+    };
+
+    let workspace = execution.workspace(&request.run_id);
+    let interpreter = request
+        .playbook
+        .shell_interpreter()
+        .unwrap_or(request.config.limits().default_shell());
+    let hook_timeout = request
+        .playbook
+        .timeout()
+        .unwrap_or(request.config.limits().default_timeout_shell());
+    let target = Target {
+        run_id: &request.run_id,
+        workspace: &workspace,
+        interpreter,
+        env: &env,
+        timeout: hook_timeout,
+    };
+
+    if let Some(script) = request.playbook.hooks().before() {
+        match shell.run(target.command(script)) {
+            Ok(ShellOutcome::Success { .. }) => {
+                run.enter_executing()?;
+                store.save_run(&run)?;
+            }
+            Ok(ShellOutcome::Failed { exit_code, stderr }) => {
+                return end_failed(
+                    store,
+                    shell,
+                    clock,
+                    &mut run,
+                    request,
+                    &target,
+                    Failure {
+                        phase: FailurePhase::HookBefore,
+                        error: exit_message(exit_code, &stderr),
+                    },
+                );
+            }
+            Ok(ShellOutcome::TimedOut) => {
+                return end_timed_out(
+                    store,
+                    shell,
+                    clock,
+                    &mut run,
+                    request,
+                    &target,
+                    FailurePhase::HookBefore,
+                );
+            }
+            Err(error) => {
+                return end_failed(
+                    store,
+                    shell,
+                    clock,
+                    &mut run,
+                    request,
+                    &target,
+                    Failure {
+                        phase: FailurePhase::HookBefore,
+                        error: error.to_string(),
+                    },
+                );
+            }
+        }
+    }
+
+    let correlations = store.list_correlations(&request.candidate.resource_key)?;
+    let prompt = match render_prompt(request, &history, &correlations) {
+        Ok(prompt) => prompt,
+        Err(error) => {
+            return end_failed(
+                store,
+                shell,
+                clock,
+                &mut run,
+                request,
+                &target,
+                Failure {
+                    phase: FailurePhase::Runner,
+                    error: error.to_string(),
+                },
+            );
+        }
+    };
+
+    let timeout = request
+        .playbook
+        .timeout()
+        .unwrap_or(request.config.limits().default_timeout_opencode());
+    let handle = match execution.start(ExecutionRequest {
+        run: &request.run_id,
+        workspace: &workspace,
+        workspace_template: request.playbook.workspace_template(),
+        prompt: &prompt,
+        env: &env,
+        timeout,
+    }) {
+        Ok(handle) => handle,
+        Err(error) => {
+            return end_failed(
+                store,
+                shell,
+                clock,
+                &mut run,
+                request,
+                &target,
+                Failure {
+                    phase: FailurePhase::Runner,
+                    error: error.to_string(),
+                },
+            );
+        }
+    };
+
+    // Persist the session before blocking, so an interruption can resume it.
+    run.record_harness_session_id(handle.harness_session_id())?;
+    store.save_run(&run)?;
+
+    match execution.wait(&handle) {
+        Ok(outcome) => {
+            run.record_usage(outcome.tokens, outcome.cost)?;
+            complete_success(
+                store,
+                shell,
+                clock,
+                &mut run,
+                request,
+                &target,
+                outcome.summary,
+            )
+        }
+        Err(ExecutionError::TimedOut) => end_timed_out(
+            store,
+            shell,
+            clock,
+            &mut run,
+            request,
+            &target,
+            FailurePhase::Runner,
+        ),
+        Err(ExecutionError::Cancelled) => {
+            run.cancel(clock.now_secs())?;
+            store.save_run(&run)?;
+            Ok(CycleOutcome::Finished(Box::new(run)))
+        }
+        Err(error) => end_failed(
+            store,
+            shell,
+            clock,
+            &mut run,
+            request,
+            &target,
+            Failure {
+                phase: FailurePhase::Runner,
+                error: error.to_string(),
+            },
+        ),
+    }
+}
+
+/// Render the agent prompt from the Playbook body and the hydrated context.
+fn render_prompt(
+    request: &CycleRequest<'_>,
+    history: &[Run],
+    correlations: &[crate::domain::Correlation],
+) -> Result<String, crate::domain::TemplateError> {
+    let hydrated = Hydration::new(
+        &request.candidate.resource_key,
+        history,
+        correlations,
+        request.config.repos(),
+    )
+    .render();
+    let vars = TemplateVars {
+        persona: request.config.identity().persona().to_owned(),
+        hydrated,
+        candidate: CandidateVars {
+            key: request.candidate.resource_key.to_string(),
+            title: request.candidate.payload.get("title").cloned(),
+            url: request.candidate.payload.get("url").cloned(),
+            source_branch: request.candidate.payload.get("source_branch").cloned(),
+            target_branch: request.candidate.payload.get("target_branch").cloned(),
+            reasons: request.candidate.reasons.clone(),
+        },
+    };
+    render(request.playbook.body(), &vars)
+}
+
+/// Finish a successful runner by running `after_success` when present.
+fn complete_success<S, H, C>(
+    store: &mut S,
+    shell: &mut H,
+    clock: &C,
+    run: &mut Run,
+    request: &CycleRequest<'_>,
+    target: &Target<'_>,
+    summary: Option<String>,
+) -> Result<CycleOutcome, OrchestratorError>
+where
+    S: StorePort,
+    H: ShellPort,
+    C: Clock,
+{
+    if let Some(script) = request.playbook.hooks().after_success() {
+        run.enter_hook_after()?;
+        store.save_run(run)?;
+        match shell.run(target.command(script)) {
+            Ok(ShellOutcome::Success { .. }) => run.succeed(clock.now_secs(), summary)?,
+            Ok(ShellOutcome::Failed { exit_code, stderr }) => {
+                run.complete_with_hook_error(
+                    clock.now_secs(),
+                    summary,
+                    exit_message(exit_code, &stderr),
+                )?;
+            }
+            Ok(ShellOutcome::TimedOut) => run.complete_with_hook_error(
+                clock.now_secs(),
+                summary,
+                "the after_success hook timed out".to_owned(),
+            )?,
+            Err(error) => {
+                run.complete_with_hook_error(clock.now_secs(), summary, error.to_string())?;
+            }
+        }
+    } else {
+        run.succeed(clock.now_secs(), summary)?;
+    }
+    store.save_run(run)?;
+    Ok(CycleOutcome::Finished(Box::new(run.clone())))
 }
 
 /// A terminal failure to record: where it happened and what went wrong.
@@ -430,11 +737,14 @@ mod tests {
     use std::cell::Cell;
     use std::collections::VecDeque;
     use std::path::Path;
+    use std::sync::OnceLock;
 
     use super::*;
-    use crate::domain::{ActivePhase, Correlation, ResourceKey, RunState, StateFingerprint};
+    use crate::domain::{
+        ActivePhase, Config, Correlation, ResourceKey, RunState, StateFingerprint,
+    };
 
-    use crate::app::ports::ShellError;
+    use crate::app::ports::{ExecutionHandle, ExecutionOutcome, ShellError};
 
     // --- fakes -----------------------------------------------------------
 
@@ -569,6 +879,7 @@ mod tests {
         scripts: Vec<String>,
         envs: Vec<BTreeMap<String, String>>,
         workspaces: Vec<String>,
+        timeouts: Vec<u64>,
         spawn_error: Option<ShellError>,
     }
 
@@ -597,12 +908,74 @@ mod tests {
             self.scripts.push(command.script.to_owned());
             self.envs.push(command.env.clone());
             self.workspaces.push(command.workspace.to_string());
+            self.timeouts.push(command.timeout.as_secs());
             if let Some(error) = &self.spawn_error {
                 return Err(error.clone());
             }
             Ok(self.outcomes.pop_front().unwrap_or(ShellOutcome::Success {
                 stdout: String::new(),
             }))
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeExecution {
+        outcomes: VecDeque<Result<ExecutionOutcome, ExecutionError>>,
+        start_error: Option<ExecutionError>,
+        prompts: Vec<String>,
+        envs: Vec<BTreeMap<String, String>>,
+        workspaces: Vec<String>,
+        templates: Vec<Option<String>>,
+        timeouts: Vec<u64>,
+    }
+
+    impl FakeExecution {
+        fn with_outcomes(
+            outcomes: impl IntoIterator<Item = Result<ExecutionOutcome, ExecutionError>>,
+        ) -> Self {
+            Self {
+                outcomes: outcomes.into_iter().collect(),
+                ..Self::default()
+            }
+        }
+
+        fn failing_to_start(error: &str) -> Self {
+            Self {
+                start_error: Some(ExecutionError::Start(error.to_owned())),
+                ..Self::default()
+            }
+        }
+    }
+
+    impl ExecutionPort for FakeExecution {
+        fn workspace(&self, run: &RunId) -> Workspace {
+            Workspace::under(Path::new("/tmp/ruche/runs"), run)
+        }
+
+        fn start(
+            &mut self,
+            request: ExecutionRequest<'_>,
+        ) -> Result<ExecutionHandle, ExecutionError> {
+            self.prompts.push(request.prompt.to_owned());
+            self.envs.push(request.env.clone());
+            self.workspaces.push(request.workspace.to_string());
+            self.templates
+                .push(request.workspace_template.map(str::to_owned));
+            self.timeouts.push(request.timeout.as_secs());
+            if let Some(error) = self.start_error.take() {
+                return Err(error);
+            }
+            ExecutionHandle::new(request.run.clone(), "session-1")
+        }
+
+        fn wait(&mut self, _handle: &ExecutionHandle) -> Result<ExecutionOutcome, ExecutionError> {
+            self.outcomes
+                .pop_front()
+                .unwrap_or_else(|| Ok(harness_outcome(None)))
+        }
+
+        fn cancel(&mut self, _handle: &ExecutionHandle) -> Result<(), ExecutionError> {
+            Ok(())
         }
     }
 
@@ -627,13 +1000,26 @@ mod tests {
         Playbook::parse(&markdown).unwrap()
     }
 
-    fn opencode_playbook() -> Playbook {
-        Playbook::parse(
+    const OPENCODE_BODY: &str = "# {{persona}}\n\n\
+        {{event.key}} {{event.title}}\n\n\
+        Reasons: {{event.reasons}}\n\n\
+        {{context.hydrated}}\n";
+
+    fn opencode_playbook(hooks: &[(&str, &str)]) -> Playbook {
+        let mut markdown = String::from(
             "---\nname: implement\nrunner: opencode\n\
-             on:\n  - source: jira\n    jql: \"project = SAM\"\n---\n\
-             # {{event.key}}\n",
-        )
-        .unwrap()
+             on:\n  - source: jira\n    jql: \"project = SAM\"\n\
+             workspace_template: $RUCHE_WORKSPACE/implement\n",
+        );
+        if !hooks.is_empty() {
+            markdown.push_str("hooks:\n");
+            for (name, script) in hooks {
+                markdown.push_str(&format!("  {name}: '{script}'\n"));
+            }
+        }
+        markdown.push_str("---\n");
+        markdown.push_str(OPENCODE_BODY);
+        Playbook::parse(&markdown).unwrap()
     }
 
     fn candidate(fingerprint: &str) -> Candidate {
@@ -649,6 +1035,20 @@ mod tests {
         )
     }
 
+    fn cycle_config() -> &'static Config {
+        static CONFIG: OnceLock<Config> = OnceLock::new();
+        CONFIG.get_or_init(|| {
+            Config::parse(
+                "identity:\n  persona: ruche-bot\n\
+                 repos:\n  - name: backend\n    path: /srv/backend\n    \
+                 description: The backend service\n\
+                 limits:\n  default_shell: sh\n  default_timeout_shell: 30s\n  \
+                 default_timeout_opencode: 1h\n",
+            )
+            .unwrap()
+        })
+    }
+
     fn request<'a>(
         playbook: &'a Playbook,
         candidate: &'a Candidate,
@@ -658,11 +1058,26 @@ mod tests {
             playbook,
             candidate,
             policy: TriggerPolicy::new(3, 10, 0).unwrap(),
-            default_interpreter: "sh",
-            default_timeout: DurationSpec::from_secs(30),
+            config: cycle_config(),
             run_id: RunId::new(run_id).unwrap(),
             ruche_url: "http://127.0.0.1:7420",
         }
+    }
+
+    fn harness_outcome(summary: Option<&str>) -> ExecutionOutcome {
+        ExecutionOutcome {
+            harness_session_id: "session-1".to_owned(),
+            summary: summary.map(str::to_owned),
+            tokens: Some(1_500),
+            cost: Some(0.25),
+        }
+    }
+
+    /// The persisted states with consecutive duplicates collapsed.
+    fn transitions(store: &FakeStore) -> Vec<RunState> {
+        let mut states = store.history.clone();
+        states.dedup();
+        states
     }
 
     fn success(stdout: &str) -> ShellOutcome {
@@ -1240,7 +1655,7 @@ mod tests {
 
     #[test]
     fn an_opencode_playbook_is_refused_without_touching_the_store() {
-        let playbook = opencode_playbook();
+        let playbook = opencode_playbook(&[]);
         let candidate = candidate("fp-1");
         let mut store = FakeStore::default();
         let mut shell = FakeShell::default();
@@ -1260,6 +1675,488 @@ mod tests {
         assert!(store.runs.is_empty());
         assert!(store.audits.is_empty());
         assert!(shell.scripts.is_empty());
+    }
+
+    // --- opencode lifecycle ---------------------------------------------
+
+    #[test]
+    fn a_successful_opencode_cycle_runs_hooks_and_records_usage() {
+        let playbook = opencode_playbook(&[
+            ("before", "./before.sh"),
+            ("after_success", "./after_success.sh"),
+        ]);
+        let candidate = candidate("fp-1");
+        let mut store = FakeStore::default();
+        store.correlations.push(Correlation::new(
+            ResourceKey::jira("SAM-123").unwrap(),
+            ResourceKey::gitlab_mr("group/project", 42).unwrap(),
+        ));
+        let mut shell = FakeShell::with_outcomes([success("prepared"), success("notified")]);
+        let mut execution =
+            FakeExecution::with_outcomes([Ok(harness_outcome(Some("implemented")))]);
+        let clock = FakeClock::advancing(100, 7);
+
+        let outcome = evaluate_and_run_playbook(
+            &mut store,
+            &mut shell,
+            &mut execution,
+            &clock,
+            &request(&playbook, &candidate, "run-1"),
+        )
+        .unwrap();
+
+        let CycleOutcome::Finished(run) = outcome else {
+            panic!("expected a finished run, got {outcome:?}");
+        };
+        assert_eq!(run.started_at(), 100);
+        assert_eq!(
+            run.state(),
+            &RunState::Succeeded {
+                ended_at: 107,
+                summary: Some("implemented".to_owned()),
+            }
+        );
+        assert_eq!(run.harness_session_id(), Some("session-1"));
+        assert_eq!(run.tokens(), Some(1_500));
+        assert_eq!(run.cost(), Some(0.25));
+        assert_eq!(
+            transitions(&store),
+            vec![
+                RunState::Active {
+                    phase: ActivePhase::HookBefore
+                },
+                RunState::Active {
+                    phase: ActivePhase::Executing
+                },
+                RunState::Active {
+                    phase: ActivePhase::HookAfter
+                },
+                RunState::Succeeded {
+                    ended_at: 107,
+                    summary: Some("implemented".to_owned()),
+                },
+            ]
+        );
+
+        let prompt = &execution.prompts[0];
+        assert!(prompt.contains("ruche-bot"), "persona missing: {prompt}");
+        assert!(
+            prompt.contains("jira:SAM-123"),
+            "event.key missing: {prompt}"
+        );
+        assert!(
+            prompt.contains("Fix login [SAM-123]"),
+            "title missing: {prompt}"
+        );
+        assert!(
+            prompt.contains("ci_failed, assigned"),
+            "reasons missing: {prompt}"
+        );
+        assert!(
+            prompt.contains("## Resource"),
+            "hydration missing: {prompt}"
+        );
+        assert!(
+            prompt.contains("## Correlations"),
+            "correlations missing: {prompt}"
+        );
+        assert!(
+            prompt.contains("- jira:SAM-123 -> gitlab:mr:group/project!42"),
+            "correlation line missing: {prompt}"
+        );
+        assert!(
+            prompt.contains("- backend: /srv/backend — The backend service"),
+            "repositories missing: {prompt}"
+        );
+
+        assert_eq!(
+            execution.templates,
+            vec![Some("$RUCHE_WORKSPACE/implement".to_owned())]
+        );
+        assert_eq!(execution.timeouts, vec![3_600]);
+        assert_eq!(execution.envs[0]["RUCHE_RUN_ID"], "run-1");
+        assert_eq!(execution.envs[0]["RUCHE_PLAYBOOK"], "implement");
+        assert_eq!(execution.envs[0]["RUCHE_RESOURCE_KEY"], "jira:SAM-123");
+        assert_eq!(execution.envs[0]["RUCHE_ATTEMPT"], "1");
+        assert_eq!(execution.envs[0]["RUCHE_URL"], "http://127.0.0.1:7420");
+        assert_eq!(execution.envs[0]["EVENT_KEY"], "SAM-123");
+
+        assert_eq!(shell.scripts, vec!["./before.sh", "./after_success.sh"]);
+        assert!(
+            shell
+                .workspaces
+                .iter()
+                .all(|workspace| workspace == "/tmp/ruche/runs/run-1")
+        );
+        assert_eq!(execution.workspaces, vec!["/tmp/ruche/runs/run-1"]);
+        assert_eq!(shell.timeouts, vec![30, 30]);
+
+        let stored = store.runs.first().expect("the run must be persisted");
+        assert_eq!(stored.state(), run.state());
+        assert_eq!(stored.harness_session_id(), Some("session-1"));
+        assert_eq!(stored.tokens(), Some(1_500));
+        assert_eq!(stored.cost(), Some(0.25));
+        assert_eq!(store.audits.len(), 1);
+        assert_eq!(
+            store.audits[0].decision,
+            TriggerDecision::Fire { attempt: 1 }
+        );
+    }
+
+    #[test]
+    fn an_opencode_execution_failure_fails_in_the_runner_phase() {
+        let playbook = opencode_playbook(&[("after_failure", "./after_failure.sh")]);
+        let candidate = candidate("fp-1");
+        let mut store = FakeStore::default();
+        let mut shell = FakeShell::with_outcomes([success("reported")]);
+        let mut execution =
+            FakeExecution::with_outcomes([Err(ExecutionError::Failed("boom".to_owned()))]);
+        let clock = FakeClock::advancing(100, 5);
+
+        let outcome = evaluate_and_run_playbook(
+            &mut store,
+            &mut shell,
+            &mut execution,
+            &clock,
+            &request(&playbook, &candidate, "run-1"),
+        )
+        .unwrap();
+
+        let CycleOutcome::Finished(run) = outcome else {
+            panic!("expected a finished run, got {outcome:?}");
+        };
+        assert_eq!(
+            run.state(),
+            &RunState::Failed {
+                ended_at: 105,
+                phase: FailurePhase::Runner,
+                error: "the harness execution failed: boom".to_owned(),
+            }
+        );
+        assert_eq!(run.harness_session_id(), Some("session-1"));
+        assert_eq!(shell.scripts, vec!["./after_failure.sh"]);
+    }
+
+    #[test]
+    fn an_opencode_execution_timeout_times_out_in_the_runner_phase() {
+        let playbook = opencode_playbook(&[("after_failure", "./after_failure.sh")]);
+        let candidate = candidate("fp-1");
+        let mut store = FakeStore::default();
+        let mut shell = FakeShell::with_outcomes([success("reported")]);
+        let mut execution = FakeExecution::with_outcomes([Err(ExecutionError::TimedOut)]);
+        let clock = FakeClock::advancing(100, 6);
+
+        let outcome = evaluate_and_run_playbook(
+            &mut store,
+            &mut shell,
+            &mut execution,
+            &clock,
+            &request(&playbook, &candidate, "run-1"),
+        )
+        .unwrap();
+
+        let CycleOutcome::Finished(run) = outcome else {
+            panic!("expected a finished run, got {outcome:?}");
+        };
+        assert_eq!(
+            run.state(),
+            &RunState::TimedOut {
+                ended_at: 106,
+                phase: FailurePhase::Runner,
+            }
+        );
+        assert_eq!(shell.scripts, vec!["./after_failure.sh"]);
+    }
+
+    #[test]
+    fn an_opencode_start_error_fails_in_the_runner_phase() {
+        let playbook = opencode_playbook(&[("after_failure", "./after_failure.sh")]);
+        let candidate = candidate("fp-1");
+        let mut store = FakeStore::default();
+        let mut shell = FakeShell::with_outcomes([success("reported")]);
+        let mut execution = FakeExecution::failing_to_start("no binary");
+        let clock = FakeClock::advancing(100, 3);
+
+        let outcome = evaluate_and_run_playbook(
+            &mut store,
+            &mut shell,
+            &mut execution,
+            &clock,
+            &request(&playbook, &candidate, "run-1"),
+        )
+        .unwrap();
+
+        let CycleOutcome::Finished(run) = outcome else {
+            panic!("expected a finished run, got {outcome:?}");
+        };
+        assert_eq!(
+            run.state(),
+            &RunState::Failed {
+                ended_at: 103,
+                phase: FailurePhase::Runner,
+                error: "the harness could not start: no binary".to_owned(),
+            }
+        );
+        assert_eq!(run.harness_session_id(), None);
+        assert_eq!(shell.scripts, vec!["./after_failure.sh"]);
+    }
+
+    #[test]
+    fn a_successful_opencode_cycle_without_after_success_succeeds_directly() {
+        let playbook = opencode_playbook(&[]);
+        let candidate = candidate("fp-1");
+        let mut store = FakeStore::default();
+        let mut shell = FakeShell::default();
+        let mut execution = FakeExecution::with_outcomes([Ok(harness_outcome(Some("done")))]);
+        let clock = FakeClock::advancing(100, 2);
+
+        let outcome = evaluate_and_run_playbook(
+            &mut store,
+            &mut shell,
+            &mut execution,
+            &clock,
+            &request(&playbook, &candidate, "run-1"),
+        )
+        .unwrap();
+
+        let CycleOutcome::Finished(run) = outcome else {
+            panic!("expected a finished run, got {outcome:?}");
+        };
+        assert_eq!(
+            run.state(),
+            &RunState::Succeeded {
+                ended_at: 102,
+                summary: Some("done".to_owned()),
+            }
+        );
+        assert_eq!(
+            transitions(&store),
+            vec![
+                RunState::Active {
+                    phase: ActivePhase::Executing
+                },
+                RunState::Succeeded {
+                    ended_at: 102,
+                    summary: Some("done".to_owned()),
+                },
+            ]
+        );
+        assert_eq!(run.harness_session_id(), Some("session-1"));
+        assert_eq!(run.tokens(), Some(1_500));
+        assert_eq!(run.cost(), Some(0.25));
+        assert!(shell.scripts.is_empty());
+    }
+
+    #[test]
+    fn a_failed_after_success_keeps_the_session_and_usage() {
+        let playbook = opencode_playbook(&[("after_success", "./after_success.sh")]);
+        let candidate = candidate("fp-1");
+        let mut store = FakeStore::default();
+        let mut shell = FakeShell::with_outcomes([failed(2, "notify failed")]);
+        let mut execution =
+            FakeExecution::with_outcomes([Ok(harness_outcome(Some("implemented")))]);
+        let clock = FakeClock::advancing(100, 7);
+
+        let outcome = evaluate_and_run_playbook(
+            &mut store,
+            &mut shell,
+            &mut execution,
+            &clock,
+            &request(&playbook, &candidate, "run-1"),
+        )
+        .unwrap();
+
+        let CycleOutcome::Finished(run) = outcome else {
+            panic!("expected a finished run, got {outcome:?}");
+        };
+        assert_eq!(
+            run.state(),
+            &RunState::CompletedWithHookError {
+                ended_at: 107,
+                summary: Some("implemented".to_owned()),
+                hook_error: "exited with code 2: notify failed".to_owned(),
+            }
+        );
+        assert_eq!(run.harness_session_id(), Some("session-1"));
+        assert_eq!(run.tokens(), Some(1_500));
+        assert_eq!(run.cost(), Some(0.25));
+
+        let stored = store.runs.first().expect("the run must be persisted");
+        assert_eq!(stored.state(), run.state());
+        assert_eq!(stored.harness_session_id(), Some("session-1"));
+        assert_eq!(stored.tokens(), Some(1_500));
+        assert_eq!(stored.cost(), Some(0.25));
+    }
+
+    #[test]
+    fn a_timed_out_after_success_keeps_the_session_and_usage() {
+        let playbook = opencode_playbook(&[("after_success", "./after_success.sh")]);
+        let candidate = candidate("fp-1");
+        let mut store = FakeStore::default();
+        let mut shell = FakeShell::with_outcomes([ShellOutcome::TimedOut]);
+        let mut execution =
+            FakeExecution::with_outcomes([Ok(harness_outcome(Some("implemented")))]);
+        let clock = FakeClock::advancing(100, 8);
+
+        let outcome = evaluate_and_run_playbook(
+            &mut store,
+            &mut shell,
+            &mut execution,
+            &clock,
+            &request(&playbook, &candidate, "run-1"),
+        )
+        .unwrap();
+
+        let CycleOutcome::Finished(run) = outcome else {
+            panic!("expected a finished run, got {outcome:?}");
+        };
+        assert_eq!(
+            run.state(),
+            &RunState::CompletedWithHookError {
+                ended_at: 108,
+                summary: Some("implemented".to_owned()),
+                hook_error: "the after_success hook timed out".to_owned(),
+            }
+        );
+        assert_eq!(run.harness_session_id(), Some("session-1"));
+        assert_eq!(run.tokens(), Some(1_500));
+        assert_eq!(run.cost(), Some(0.25));
+    }
+
+    #[test]
+    fn a_prompt_render_failure_fails_without_starting_the_harness() {
+        let playbook = opencode_playbook(&[("after_failure", "./after_failure.sh")]);
+        let mut candidate = candidate("fp-1");
+        candidate.payload.remove("title");
+        let mut store = FakeStore::default();
+        let mut shell = FakeShell::with_outcomes([success("reported")]);
+        let mut execution = FakeExecution::default();
+        let clock = FakeClock::advancing(100, 3);
+
+        let outcome = evaluate_and_run_playbook(
+            &mut store,
+            &mut shell,
+            &mut execution,
+            &clock,
+            &request(&playbook, &candidate, "run-1"),
+        )
+        .unwrap();
+
+        let CycleOutcome::Finished(run) = outcome else {
+            panic!("expected a finished run, got {outcome:?}");
+        };
+        assert!(matches!(
+            run.state(),
+            RunState::Failed {
+                ended_at: 103,
+                phase: FailurePhase::Runner,
+                error,
+            } if error.contains("event.title")
+        ));
+        assert_eq!(run.harness_session_id(), None);
+        assert!(execution.prompts.is_empty());
+        assert!(execution.workspaces.is_empty());
+        assert_eq!(shell.scripts, vec!["./after_failure.sh"]);
+    }
+
+    #[test]
+    fn a_cancelled_execution_ends_cancelled_without_after_failure() {
+        let playbook = opencode_playbook(&[("after_failure", "./after_failure.sh")]);
+        let candidate = candidate("fp-1");
+        let mut store = FakeStore::default();
+        let mut shell = FakeShell::default();
+        let mut execution = FakeExecution::with_outcomes([Err(ExecutionError::Cancelled)]);
+        let clock = FakeClock::advancing(100, 5);
+
+        let outcome = evaluate_and_run_playbook(
+            &mut store,
+            &mut shell,
+            &mut execution,
+            &clock,
+            &request(&playbook, &candidate, "run-1"),
+        )
+        .unwrap();
+
+        let CycleOutcome::Finished(run) = outcome else {
+            panic!("expected a finished run, got {outcome:?}");
+        };
+        assert_eq!(run.state(), &RunState::Cancelled { ended_at: 105 });
+        assert_eq!(run.harness_session_id(), Some("session-1"));
+        assert!(shell.scripts.is_empty());
+        assert_eq!(
+            store.runs.first().map(Run::state),
+            Some(&RunState::Cancelled { ended_at: 105 })
+        );
+    }
+
+    #[test]
+    fn an_opencode_before_hook_and_the_harness_share_the_workspace() {
+        let playbook = opencode_playbook(&[("before", "./before.sh")]);
+        let candidate = candidate("fp-1");
+        let mut store = FakeStore::default();
+        let mut shell = FakeShell::with_outcomes([success("prepared")]);
+        let mut execution = FakeExecution::with_outcomes([Ok(harness_outcome(None))]);
+        let clock = FakeClock::advancing(100, 1);
+
+        evaluate_and_run_playbook(
+            &mut store,
+            &mut shell,
+            &mut execution,
+            &clock,
+            &request(&playbook, &candidate, "run-1"),
+        )
+        .unwrap();
+
+        assert_eq!(shell.workspaces, vec!["/tmp/ruche/runs/run-1"]);
+        assert_eq!(execution.workspaces, vec!["/tmp/ruche/runs/run-1"]);
+        assert_eq!(
+            transitions(&store),
+            vec![
+                RunState::Active {
+                    phase: ActivePhase::HookBefore
+                },
+                RunState::Active {
+                    phase: ActivePhase::Executing
+                },
+                RunState::Succeeded {
+                    ended_at: 101,
+                    summary: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn the_generalized_use_case_still_drives_a_shell_playbook() {
+        let playbook = playbook(&[("before", "./before.sh")]);
+        let candidate = candidate("fp-1");
+        let mut store = FakeStore::default();
+        let mut shell = FakeShell::with_outcomes([success("prepared"), success("deployed")]);
+        let mut execution = FakeExecution::default();
+        let clock = FakeClock::advancing(100, 3);
+
+        let outcome = evaluate_and_run_playbook(
+            &mut store,
+            &mut shell,
+            &mut execution,
+            &clock,
+            &request(&playbook, &candidate, "run-1"),
+        )
+        .unwrap();
+
+        let CycleOutcome::Finished(run) = outcome else {
+            panic!("expected a finished run, got {outcome:?}");
+        };
+        assert_eq!(
+            run.state(),
+            &RunState::Succeeded {
+                ended_at: 103,
+                summary: Some("deployed".to_owned()),
+            }
+        );
+        assert_eq!(shell.scripts, vec!["./before.sh", BODY]);
+        assert_eq!(shell.timeouts, vec![30, 30]);
+        assert!(execution.prompts.is_empty());
     }
 
     #[test]

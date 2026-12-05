@@ -22,9 +22,26 @@ use ruche::app::{
     recover_on_startup,
 };
 use ruche::domain::{
-    Candidate, DurationSpec, Playbook, ResourceKey, RunId, RunState, SkipReason, StateFingerprint,
+    Candidate, Config, Playbook, ResourceKey, RunId, RunState, SkipReason, StateFingerprint,
     TriggerDecision, TriggerPolicy,
 };
+
+const CONFIG: &str = r#"identity:
+  persona: ruche-bot
+limits:
+  default_shell: sh
+  default_timeout_shell: 30s
+  default_timeout_opencode: 1h
+"#;
+
+/// The slow slice shortens the shell timeout through configuration.
+const SLOW_CONFIG: &str = r#"identity:
+  persona: ruche-bot
+limits:
+  default_shell: sh
+  default_timeout_shell: 1s
+  default_timeout_opencode: 1h
+"#;
 
 const PLAYBOOK: &str = r#"---
 name: deploy-ticket
@@ -114,13 +131,21 @@ fn jira_candidate(fingerprint: &str) -> Candidate {
     )
 }
 
-fn request<'a>(playbook: &'a Playbook, candidate: &'a Candidate, run_id: &str) -> CycleRequest<'a> {
+fn config() -> Config {
+    Config::parse(CONFIG).unwrap()
+}
+
+fn request<'a>(
+    playbook: &'a Playbook,
+    candidate: &'a Candidate,
+    config: &'a Config,
+    run_id: &str,
+) -> CycleRequest<'a> {
     CycleRequest {
         playbook,
         candidate,
         policy: TriggerPolicy::new(playbook.max_attempts(), 10, 0).unwrap(),
-        default_interpreter: "sh",
-        default_timeout: DurationSpec::from_secs(30),
+        config,
         run_id: RunId::new(run_id).unwrap(),
         ruche_url: "http://127.0.0.1:7420",
     }
@@ -135,6 +160,7 @@ fn a_shell_playbook_succeeds_once_and_skips_until_the_fingerprint_changes() {
     let mut shell = ShellRunner::under(&ruche_dir);
     let playbook = Playbook::parse(PLAYBOOK).unwrap();
     let candidate = jira_candidate("fp-1");
+    let config = config();
 
     assert_eq!(recover_on_startup(&mut store, 50).unwrap(), 0);
 
@@ -144,7 +170,7 @@ fn a_shell_playbook_succeeds_once_and_skips_until_the_fingerprint_changes() {
         &mut store,
         &mut shell,
         &clock,
-        &request(&playbook, &candidate, "run-1"),
+        &request(&playbook, &candidate, &config, "run-1"),
     )
     .unwrap();
     let CycleOutcome::Finished(run) = outcome else {
@@ -201,7 +227,7 @@ fn a_shell_playbook_succeeds_once_and_skips_until_the_fingerprint_changes() {
         &mut store,
         &mut shell,
         &FakeClock::advancing(2_000, 50),
-        &request(&playbook, &candidate, "run-2"),
+        &request(&playbook, &candidate, &config, "run-2"),
     )
     .unwrap();
     assert_eq!(outcome, CycleOutcome::Skipped(SkipReason::AlreadySucceeded));
@@ -235,7 +261,7 @@ fn a_shell_playbook_succeeds_once_and_skips_until_the_fingerprint_changes() {
         &mut store,
         &mut shell,
         &clock,
-        &request(&playbook, &updated, "run-3"),
+        &request(&playbook, &updated, &config, "run-3"),
     )
     .unwrap();
     let CycleOutcome::Finished(run) = outcome else {
@@ -281,16 +307,14 @@ fn a_timed_out_shell_body_ends_timed_out_and_runs_after_failure() {
     let mut shell = ShellRunner::under(&ruche_dir);
     let playbook = Playbook::parse(SLOW_PLAYBOOK).unwrap();
     let candidate = jira_candidate("fp-1");
+    let config = Config::parse(SLOW_CONFIG).unwrap();
     let clock = FakeClock::advancing(1_000, 50);
 
     let outcome = evaluate_and_run_shell_playbook(
         &mut store,
         &mut shell,
         &clock,
-        &CycleRequest {
-            default_timeout: DurationSpec::from_secs(1),
-            ..request(&playbook, &candidate, "run-1")
-        },
+        &request(&playbook, &candidate, &config, "run-1"),
     )
     .unwrap();
 
