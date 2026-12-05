@@ -201,6 +201,14 @@ pub struct ExecutionRequest<'a> {
     pub run: &'a RunId,
     /// The Workspace the Harness works in.
     pub workspace: &'a Workspace,
+    /// Optional directory whose contents seed the Workspace before the Harness
+    /// starts.
+    ///
+    /// The copy is recursive over regular files and directories. Symbolic links
+    /// and other special entries are not copied, and a missing or unreadable
+    /// template fails the start rather than running in a half-prepared
+    /// Workspace.
+    pub workspace_template: Option<&'a str>,
     /// The fully rendered agent prompt.
     pub prompt: &'a str,
     /// Variables added to the inherited environment.
@@ -285,6 +293,9 @@ pub enum ExecutionError {
 /// it ends; `cancel` asks it to stop. The handle carries the Harness session id
 /// so the caller can store it on the Run before waiting.
 pub trait ExecutionPort {
+    /// The Workspace this Run's Harness will use.
+    fn workspace(&self, run: &RunId) -> Workspace;
+
     /// Start one execution and return its handle.
     fn start(&mut self, request: ExecutionRequest<'_>) -> Result<ExecutionHandle, ExecutionError>;
 
