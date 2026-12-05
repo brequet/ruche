@@ -4,7 +4,9 @@
 //! on `.ruche/ruche.lock`, held for as long as the [`RucheLock`] lives. A crash
 //! or a `SIGKILL` releases the lock with the process, so a file left on disk by
 //! a dead Daemon never blocks the next one. The file itself only records the
-//! owner's process id for diagnostics, and a clean shutdown removes it.
+//! owner's process id for diagnostics; it stays on disk when the lock is
+//! released and is reused by the next owner. A clean shutdown does not remove
+//! it.
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Seek, SeekFrom, Write};
@@ -90,9 +92,8 @@ impl RucheLock {
 
 impl Drop for RucheLock {
     fn drop(&mut self) {
-        // Unlink first, while the lock still excludes competitors, then let
-        // the OS release the advisory lock with the file handle.
-        let _ = fs::remove_file(&self.path);
+        // Release the advisory lock but leave the file on disk: the next owner
+        // reopens it, which keeps the inode stable and avoids unlink races.
         let _ = self.file.unlock();
     }
 }
@@ -202,17 +203,19 @@ mod tests {
     }
 
     #[test]
-    fn dropping_the_lock_removes_the_file_and_allows_another_owner() {
+    fn dropping_the_lock_keeps_the_file_and_allows_another_owner() {
         let temp = TempDir::new();
         let ruche_dir = temp.path.join(".ruche");
 
         let first = RucheLock::acquire(&ruche_dir).unwrap();
         let lock_path = first.path().to_path_buf();
         drop(first);
-        assert!(!lock_path.exists());
+        assert!(lock_path.is_file());
 
         let second = RucheLock::acquire(&ruche_dir).unwrap();
         assert!(second.path().is_file());
+        let pid = fs::read_to_string(second.path()).unwrap();
+        assert_eq!(pid.trim(), std::process::id().to_string());
     }
 
     #[test]

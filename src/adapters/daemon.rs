@@ -239,7 +239,8 @@ impl Drop for RunningDaemon {
     }
 }
 
-/// Run the Daemon until `SIGINT` or `SIGTERM` arrives.
+/// Run the Daemon until a shutdown signal arrives: `SIGINT` or `SIGTERM` on
+/// Unix, `Ctrl+C` elsewhere.
 ///
 /// # Errors
 ///
@@ -256,6 +257,7 @@ pub fn serve(options: ServeOptions) -> Result<(), DaemonError> {
 }
 
 /// Resolve once the process receives `SIGINT` or `SIGTERM`.
+#[cfg(unix)]
 async fn wait_for_shutdown_signal() -> Result<(), DaemonError> {
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|error| daemon_error("cannot listen for SIGTERM", error))?;
@@ -266,6 +268,14 @@ async fn wait_for_shutdown_signal() -> Result<(), DaemonError> {
         }
         _ = terminate.recv() => Ok(()),
     }
+}
+
+/// Resolve once the process receives `Ctrl+C`.
+#[cfg(not(unix))]
+async fn wait_for_shutdown_signal() -> Result<(), DaemonError> {
+    tokio::signal::ctrl_c()
+        .await
+        .map_err(|error| daemon_error("cannot listen for SIGINT", error))
 }
 
 /// Periodic polling seam for Sources.
@@ -581,7 +591,7 @@ echo tick
         let port = daemon.port();
         daemon.shutdown().unwrap();
 
-        assert!(!options.state_dir.join(LOCK_FILE).exists());
+        assert!(options.state_dir.join(LOCK_FILE).is_file());
         assert!(std::net::TcpStream::connect((DEFAULT_HOST, port)).is_err());
     }
 

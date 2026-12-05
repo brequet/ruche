@@ -89,11 +89,11 @@ impl SqliteStore {
         })?;
 
         let path = ruche_dir.join(DATABASE_FILE);
-        let connection = Connection::open(&path).map_err(|source| SqliteStoreError::Open {
+        let mut connection = Connection::open(&path).map_err(|source| SqliteStoreError::Open {
             path: path.clone(),
             source,
         })?;
-        initialize(&connection)?;
+        initialize(&mut connection)?;
         Ok(Self { connection })
     }
 
@@ -103,37 +103,51 @@ impl SqliteStore {
     ///
     /// Returns [`SqliteStoreError`] when the schema cannot be created.
     pub fn in_memory() -> Result<Self, SqliteStoreError> {
-        let connection = Connection::open_in_memory()?;
-        initialize(&connection)?;
+        let mut connection = Connection::open_in_memory()?;
+        initialize(&mut connection)?;
         Ok(Self { connection })
     }
 }
 
-fn initialize(connection: &Connection) -> Result<(), SqliteStoreError> {
+fn initialize(connection: &mut Connection) -> Result<(), SqliteStoreError> {
     configure(connection)?;
+
     let applied: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let known = MIGRATIONS.len();
+    if applied > known as i64 {
+        return Err(SqliteStoreError::UnknownVersion {
+            found: applied,
+            known,
+        });
+    }
+
     for (index, migration) in MIGRATIONS.iter().enumerate() {
         let version = index as i64 + 1;
         if applied >= version {
             continue;
         }
-        connection.execute_batch(migration)?;
-        connection.pragma_update(None, "user_version", version)?;
+        // One transaction per step, so a failed migration rolls back both its
+        // schema changes and its `user_version` bump.
+        let transaction = connection.transaction()?;
+        transaction.execute_batch(migration)?;
+        transaction.pragma_update(None, "user_version", version)?;
+        transaction.commit()?;
     }
     Ok(())
 }
 
 /// Apply the pragmas every connection needs before any migration runs.
 fn configure(connection: &Connection) -> Result<(), SqliteStoreError> {
+    // The Daemon is the only writer, but a CLI client or a crash recovery pass
+    // may briefly overlap: wait for the file instead of failing on the spot.
+    // This must precede the WAL switch, which itself may need the write lock.
+    connection.pragma_update(None, "busy_timeout", BUSY_TIMEOUT_MS)?;
     // WAL lets a reader proceed while the Daemon writes, and a crash cannot
     // leave the database needing a rollback journal replay. An in-memory
     // database reports `memory` instead, which is not an error.
     connection.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))?;
     // SQLite leaves referential integrity off by default, per connection.
     connection.pragma_update(None, "foreign_keys", true)?;
-    // The Daemon is the only writer, but a CLI client or a crash recovery pass
-    // may briefly overlap: wait for the file instead of failing on the spot.
-    connection.pragma_update(None, "busy_timeout", BUSY_TIMEOUT_MS)?;
     Ok(())
 }
 
@@ -344,6 +358,14 @@ pub enum SqliteStoreError {
         /// The underlying SQLite error.
         #[source]
         source: rusqlite::Error,
+    },
+    /// The database schema is newer than this binary knows.
+    #[error("database schema version {found} is newer than the newest known version {known}")]
+    UnknownVersion {
+        /// Version recorded in `PRAGMA user_version`.
+        found: i64,
+        /// Number of migrations this binary knows.
+        known: usize,
     },
     /// SQLite refused a statement or a migration.
     #[error("SQLite failed: {0}")]
@@ -958,10 +980,37 @@ mod tests {
             .connection
             .pragma_query_value(None, "busy_timeout", |row| row.get(0))
             .unwrap();
+        let user_version: i64 = store
+            .connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
 
         assert_eq!(journal_mode, "wal");
         assert!(foreign_keys);
         assert_eq!(busy_timeout, BUSY_TIMEOUT_MS);
+        assert_eq!(user_version, MIGRATIONS.len() as i64);
+    }
+
+    #[test]
+    fn a_database_from_a_newer_binary_is_rejected() {
+        let temp = TempDir::new();
+        let ruche_dir = temp.path.join(".ruche");
+        {
+            let store = SqliteStore::open(&ruche_dir).unwrap();
+            store
+                .connection
+                .pragma_update(None, "user_version", MIGRATIONS.len() as i64 + 1)
+                .unwrap();
+        }
+
+        let error = SqliteStore::open(&ruche_dir).unwrap_err();
+        match error {
+            SqliteStoreError::UnknownVersion { found, known } => {
+                assert_eq!(found, MIGRATIONS.len() as i64 + 1);
+                assert_eq!(known, MIGRATIONS.len());
+            }
+            other => panic!("unexpected error: {other}"),
+        }
     }
 
     #[test]
@@ -978,9 +1027,9 @@ mod tests {
         assert!(ruche_dir.join(DATABASE_FILE).is_file());
         drop(lock);
         assert!(
-            !ruche_dir
+            ruche_dir
                 .join(crate::adapters::lockfile::LOCK_FILE)
-                .exists()
+                .is_file()
         );
 
         let mut store = SqliteStore::open(&ruche_dir).unwrap();

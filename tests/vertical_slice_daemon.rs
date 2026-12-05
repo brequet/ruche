@@ -285,7 +285,7 @@ fn the_daemon_http_api_and_cli_form_one_vertical_slice() {
 
     // --- clean shutdown and fail-fast client ----------------------------
     daemon.shutdown().unwrap();
-    assert!(!state_dir.join(LOCK_FILE).exists());
+    assert!(state_dir.join(LOCK_FILE).is_file());
 
     let output = ruche(&["runs"], &base_url);
     assert!(
