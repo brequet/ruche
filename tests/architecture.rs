@@ -11,7 +11,14 @@ use std::path::{Path, PathBuf};
 const INNER_LAYERS: [&str; 2] = ["domain", "app"];
 
 /// Crates owned by the adapter layer.
-const FORBIDDEN_CRATES: [&str; 5] = ["axum", "sqlx", "rusqlite", "reqwest", "tokio"];
+const FORBIDDEN_CRATES: [&str; 6] = [
+    "axum",
+    "sqlx",
+    "rusqlite",
+    "reqwest",
+    "tokio",
+    "process_wrap",
+];
 
 #[test]
 fn inner_layers_do_not_reach_outward() {
@@ -50,6 +57,10 @@ fn inner_layers_do_not_reach_outward() {
 #[test]
 fn guard_detects_known_violations() {
     assert_eq!(forbidden_hits("use axum::Router;"), ["axum"]);
+    assert_eq!(
+        forbidden_hits("use process_wrap::std::CommandWrap;"),
+        ["process_wrap"]
+    );
     assert_eq!(
         forbidden_hits("use crate :: adapters :: http;"),
         ["crate::adapters"]

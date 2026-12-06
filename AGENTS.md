@@ -11,8 +11,22 @@ Rust 2024, one Cargo package, three layers.
 - `cargo run -- schema [--target playbook|config]` — print a JSON Schema.
 - `cargo run -- validate <paths...>` — check Playbooks and `config.yaml`
   offline; exits non-zero on failure.
-- `cargo run -- preview [--config config.yaml] <playbooks...>` — poll Sources
-  once and print each Candidate's decision read-only, without starting Runs.
+- `cargo run -- serve [--config config.yaml] [--playbooks playbooks]
+  [--state-dir .ruche] [--port 7420]` — start the Daemon, sole owner of
+  `.ruche/`.
+- `cargo run -- link [--from <FROM>] <RESOURCE_KEY> <RESOURCE_KEY>` — record
+  a Correlation between two resource keys. With `--from`, or with
+  `$RUCHE_RESOURCE_KEY` set, only the linked key is positional.
+- `cargo run -- runs [--resource <RESOURCE_KEY>] [--playbook <NAME>]` — list
+  Runs recorded by the Daemon.
+- `cargo run -- run-summary <RUN_ID>` — print one Run in detail.
+- `cargo run -- preview [--config config.yaml] [--state-dir .ruche]
+  [--show-prompt] <playbooks...>` — poll Sources once and print each
+  Candidate's decision read-only, without starting Runs.
+
+`link`, `runs` and `run-summary` are CLI clients: they call the Daemon API
+through `$RUCHE_URL` and fail fast when it is down. `schema`, `validate` and
+`preview` run without a Daemon.
 
 The toolchain is pinned in `rust-toolchain.toml`; the flake reads it.
 With direnv + nix-direnv (already enabled), `.envrc` loads the shell on `cd`;
@@ -32,10 +46,35 @@ The pre-commit hook checks formatting only; `just verify` remains the full gate.
 
 Dependencies point inward: `main -> adapters -> app -> domain`.
 
+## Configuration
+
+`config.yaml` (published by `ruche schema --target config`) declares the
+agent identity, the Sources, the local repositories and the global limits.
+String values such as the persona, URLs, tokens, repository paths and the
+default shell may reference the environment as `$NAME` or `${NAME:-default}`;
+references are resolved at load time and a missing variable fails the load.
+A Jira Cloud Source authenticates over HTTP Basic with the account email and
+an API token, so it sets `email` and `token` separately:
+
+```yaml
+sources:
+  jira:
+    url: "https://your-domain.atlassian.net"
+    email: "$JIRA_EMAIL"
+    token: "$JIRA_API_TOKEN"
+    poll_interval: 60s
+```
+
+The token is never logged. `identity.persona` is required. In v1 the Daemon
+runs one Run at a time: `limits.max_concurrent_runs` defaults to `1` and a
+higher value is accepted but not yet used, while `limits.max_runs_per_resource`
+defaults to `10` and is enforced by the trigger policy.
+
 ## Invariants
 
 - `domain` and `app` never import `crate::adapters` or an I/O crate
-  (`axum`, `sqlx`, `rusqlite`, `reqwest`). The architecture test enforces it.
+  (`axum`, `sqlx`, `rusqlite`, `reqwest`, `tokio`, `process_wrap`). The
+  architecture test enforces it.
 - One Cargo package, one deliverable binary. Do not split crates in v1.
 - `unsafe` is forbidden. `unwrap` is denied in production code; tests may use
   unwrap, expect and panic. Prefer typed errors with context.
