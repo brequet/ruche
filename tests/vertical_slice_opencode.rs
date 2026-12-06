@@ -252,7 +252,7 @@ fn an_opencode_playbook_runs_end_to_end_and_reports_usage() {
         "run",
         "--format",
         "json",
-        "# Implement jira:SAM-123",
+        "# Implement SAM-123",
         "Title: Fix login [SAM-123]",
         "Persona: ruche-bot",
         "## Past runs",
