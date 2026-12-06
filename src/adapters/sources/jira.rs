@@ -19,8 +19,6 @@ use serde_json::{Map, Value};
 use crate::app::{SourceError, SourcePort};
 use crate::domain::{Candidate, Identity, Playbook, ResourceKey, StateFingerprint, TriggerSpec};
 
-use super::SourceFactory;
-
 /// How long one Jira HTTP request may take.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -45,16 +43,16 @@ const ENHANCED_SEARCH_PATH: &str = "/rest/api/3/search/jql";
 /// Classic search endpoint (Jira Server and Data Center).
 const CLASSIC_SEARCH_PATH: &str = "/rest/api/2/search";
 
-/// Creates one [`JiraSource`] per Playbook.
-pub struct JiraFactory {
+/// A read-only Source polling one JQL query.
+pub struct JiraSource {
     base_url: String,
     token: String,
     identity: Identity,
     client: Client,
 }
 
-impl JiraFactory {
-    /// Build a factory for one Jira instance.
+impl JiraSource {
+    /// Build a Source for one Jira instance.
     ///
     /// A token without a colon is sent as `Authorization: Bearer <token>`; a
     /// token containing a colon is treated as `username:secret` and sent with
@@ -86,39 +84,6 @@ impl JiraFactory {
     }
 }
 
-impl fmt::Debug for JiraFactory {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("JiraFactory")
-            .field("base_url", &self.base_url)
-            .field("token", &"[redacted]")
-            .finish_non_exhaustive()
-    }
-}
-
-impl SourceFactory for JiraFactory {
-    fn source(&self) -> &'static str {
-        "jira"
-    }
-
-    fn open(&self, _playbook: &Playbook) -> Box<dyn SourcePort + Send> {
-        Box::new(JiraSource {
-            base_url: self.base_url.clone(),
-            token: self.token.clone(),
-            identity: self.identity.clone(),
-            client: self.client.clone(),
-        })
-    }
-}
-
-/// A read-only Source polling one JQL query.
-pub struct JiraSource {
-    base_url: String,
-    token: String,
-    identity: Identity,
-    client: Client,
-}
-
 impl fmt::Debug for JiraSource {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -130,7 +95,15 @@ impl fmt::Debug for JiraSource {
 }
 
 impl SourcePort for JiraSource {
-    fn poll(&mut self, trigger: &TriggerSpec) -> Result<Vec<Candidate>, SourceError> {
+    fn source(&self) -> &'static str {
+        "jira"
+    }
+
+    fn poll(
+        &self,
+        _playbook: &Playbook,
+        trigger: &TriggerSpec,
+    ) -> Result<Vec<Candidate>, SourceError> {
         let TriggerSpec::Jira { jql } = trigger else {
             return Err(SourceError::Invalid(format!(
                 "the jira Source cannot poll a `{}` trigger",
@@ -860,16 +833,15 @@ mod tests {
         identity_with("ruche-bot", &["ignored-bot"])
     }
 
+    fn playbook() -> Playbook {
+        Playbook::parse(
+            "---\nname: implement\nrunner: shell\non:\n  - source: jira\n    jql: \"project = SAM\"\n---\necho tick\n",
+        )
+        .expect("parse the test playbook")
+    }
+
     fn test_source(server: &MockJira, token: &str, identity: Identity) -> JiraSource {
-        JiraSource {
-            base_url: server.base_url().to_owned(),
-            token: token.to_owned(),
-            identity,
-            client: Client::builder()
-                .timeout(REQUEST_TIMEOUT)
-                .build()
-                .expect("build the test HTTP client"),
-        }
+        JiraSource::new(server.base_url(), token, identity).expect("build the test Jira source")
     }
 
     fn source_for(server: &MockJira) -> JiraSource {
@@ -882,9 +854,9 @@ mod tests {
         }
     }
 
-    fn poll_ok(source: &mut JiraSource, jql: &str) -> Vec<Candidate> {
+    fn poll_ok(source: &JiraSource, jql: &str) -> Vec<Candidate> {
         source
-            .poll(&jira_trigger(jql))
+            .poll(&playbook(), &jira_trigger(jql))
             .expect("the Jira Source poll succeeds")
     }
 
@@ -951,9 +923,9 @@ mod tests {
             ),
             enhanced_page(vec![issue("SAM-3")], None, Some(true)),
         ]);
-        let mut source = source_for(&mock);
+        let source = source_for(&mock);
 
-        let candidates = poll_ok(&mut source, "project = SAM");
+        let candidates = poll_ok(&source, "project = SAM");
 
         let keys: Vec<String> = candidates
             .iter()
@@ -997,9 +969,9 @@ mod tests {
             MockResponse::ok(classic_page(0, 3, vec![issue("SAM-1"), issue("SAM-2")]).to_string()),
             MockResponse::ok(classic_page(2, 3, vec![issue("SAM-3")]).to_string()),
         ]);
-        let mut source = source_for(&mock);
+        let source = source_for(&mock);
 
-        let candidates = poll_ok(&mut source, "project = SAM");
+        let candidates = poll_ok(&source, "project = SAM");
 
         assert_eq!(candidates.len(), 3);
         let requests = mock.requests();
@@ -1019,9 +991,9 @@ mod tests {
     #[test]
     fn returns_no_candidates_for_an_empty_search() {
         let mock = MockJira::with_pages(vec![enhanced_page(vec![], None, Some(true))]);
-        let mut source = source_for(&mock);
+        let source = source_for(&mock);
 
-        assert!(poll_ok(&mut source, "project = NOTHING").is_empty());
+        assert!(poll_ok(&source, "project = NOTHING").is_empty());
         assert_eq!(mock.requests().len(), 1);
     }
 
@@ -1092,9 +1064,9 @@ mod tests {
             ]);
         });
         let mock = MockJira::with_pages(vec![enhanced_page(vec![issue], None, Some(true))]);
-        let mut source = source_for(&mock);
+        let source = source_for(&mock);
 
-        let candidates = poll_ok(&mut source, "project = SAM");
+        let candidates = poll_ok(&source, "project = SAM");
 
         assert_eq!(candidates.len(), 1);
         let candidate = &candidates[0];
@@ -1160,10 +1132,10 @@ mod tests {
             enhanced_page(vec![old], None, Some(true)),
             enhanced_page(vec![new], None, Some(true)),
         ]);
-        let mut source = source_for(&mock);
+        let source = source_for(&mock);
 
-        let old_fingerprint = first_fingerprint(poll_ok(&mut source, "project = SAM"));
-        let candidates = poll_ok(&mut source, "project = SAM");
+        let old_fingerprint = first_fingerprint(poll_ok(&source, "project = SAM"));
+        let candidates = poll_ok(&source, "project = SAM");
         let new_fingerprint = candidates[0].state_fingerprint.clone();
 
         assert_ne!(old_fingerprint, new_fingerprint);
@@ -1191,10 +1163,10 @@ mod tests {
             enhanced_page(vec![base], None, Some(true)),
             enhanced_page(vec![with_ignored], None, Some(true)),
         ]);
-        let mut source = source_for(&mock);
+        let source = source_for(&mock);
 
-        let first = first_fingerprint(poll_ok(&mut source, "project = SAM"));
-        let second = first_fingerprint(poll_ok(&mut source, "project = SAM"));
+        let first = first_fingerprint(poll_ok(&source, "project = SAM"));
+        let second = first_fingerprint(poll_ok(&source, "project = SAM"));
 
         assert_eq!(first, second);
     }
@@ -1214,10 +1186,10 @@ mod tests {
             enhanced_page(vec![base], None, Some(true)),
             enhanced_page(vec![with_persona], None, Some(true)),
         ]);
-        let mut source = source_for(&mock);
+        let source = source_for(&mock);
 
-        let first = first_fingerprint(poll_ok(&mut source, "project = SAM"));
-        let second = first_fingerprint(poll_ok(&mut source, "project = SAM"));
+        let first = first_fingerprint(poll_ok(&source, "project = SAM"));
+        let second = first_fingerprint(poll_ok(&source, "project = SAM"));
 
         assert_eq!(first, second);
     }
@@ -1236,11 +1208,11 @@ mod tests {
             enhanced_page(vec![touched], None, Some(true)),
             enhanced_page(vec![moved], None, Some(true)),
         ]);
-        let mut source = source_for(&mock);
+        let source = source_for(&mock);
 
-        let base_fingerprint = first_fingerprint(poll_ok(&mut source, "project = SAM"));
-        let touched_fingerprint = first_fingerprint(poll_ok(&mut source, "project = SAM"));
-        let moved_fingerprint = first_fingerprint(poll_ok(&mut source, "project = SAM"));
+        let base_fingerprint = first_fingerprint(poll_ok(&source, "project = SAM"));
+        let touched_fingerprint = first_fingerprint(poll_ok(&source, "project = SAM"));
+        let moved_fingerprint = first_fingerprint(poll_ok(&source, "project = SAM"));
 
         assert_eq!(base_fingerprint, touched_fingerprint);
         assert_ne!(base_fingerprint, moved_fingerprint);
@@ -1258,10 +1230,10 @@ mod tests {
             enhanced_page(vec![ordered], None, Some(true)),
             enhanced_page(vec![reordered], None, Some(true)),
         ]);
-        let mut source = source_for(&mock);
+        let source = source_for(&mock);
 
-        let first = first_fingerprint(poll_ok(&mut source, "project = SAM"));
-        let second = first_fingerprint(poll_ok(&mut source, "project = SAM"));
+        let first = first_fingerprint(poll_ok(&source, "project = SAM"));
+        let second = first_fingerprint(poll_ok(&source, "project = SAM"));
 
         assert_eq!(first, second);
     }
@@ -1271,8 +1243,10 @@ mod tests {
         let failing = MockJira::start(vec![MockResponse::with_status(
             StatusCode::INTERNAL_SERVER_ERROR,
         )]);
-        let mut source = source_for(&failing);
-        let error = source.poll(&jira_trigger("project = SAM")).unwrap_err();
+        let source = source_for(&failing);
+        let error = source
+            .poll(&playbook(), &jira_trigger("project = SAM"))
+            .unwrap_err();
 
         assert!(matches!(error, SourceError::Backend(message) if message.contains("500")));
         let requests = failing.requests();
@@ -1280,8 +1254,10 @@ mod tests {
         assert_eq!(requests[0].path, ENHANCED_SEARCH_PATH);
 
         let malformed = MockJira::start(vec![MockResponse::ok("{ not json")]);
-        let mut source = source_for(&malformed);
-        let error = source.poll(&jira_trigger("project = SAM")).unwrap_err();
+        let source = source_for(&malformed);
+        let error = source
+            .poll(&playbook(), &jira_trigger("project = SAM"))
+            .unwrap_err();
 
         assert!(matches!(error, SourceError::Invalid(_)));
     }
@@ -1289,12 +1265,15 @@ mod tests {
     #[test]
     fn refuses_a_trigger_of_another_namespace() {
         let mock = MockJira::with_pages(vec![]);
-        let mut source = source_for(&mock);
+        let source = source_for(&mock);
 
         let error = source
-            .poll(&TriggerSpec::Cron {
-                schedule: "0 * * * *".to_owned(),
-            })
+            .poll(
+                &playbook(),
+                &TriggerSpec::Cron {
+                    schedule: "0 * * * *".to_owned(),
+                },
+            )
             .unwrap_err();
 
         assert!(matches!(error, SourceError::Invalid(message) if message.contains("cron")));
@@ -1306,9 +1285,11 @@ mod tests {
         for key in ["", "SAM 1"] {
             let mock =
                 MockJira::with_pages(vec![enhanced_page(vec![issue(key)], None, Some(true))]);
-            let mut source = source_for(&mock);
+            let source = source_for(&mock);
 
-            let error = source.poll(&jira_trigger("project = SAM")).unwrap_err();
+            let error = source
+                .poll(&playbook(), &jira_trigger("project = SAM"))
+                .unwrap_err();
 
             assert!(
                 matches!(error, SourceError::Invalid(_)),
@@ -1327,30 +1308,28 @@ mod tests {
             })
             .collect();
         let mock = MockJira::start(responses);
-        let mut source = source_for(&mock);
+        let source = source_for(&mock);
 
-        let error = source.poll(&jira_trigger("project = SAM")).unwrap_err();
+        let error = source
+            .poll(&playbook(), &jira_trigger("project = SAM"))
+            .unwrap_err();
 
         assert!(matches!(error, SourceError::Invalid(message) if message.contains("100 pages")));
         assert_eq!(mock.requests().len(), MAX_PAGES);
     }
 
     #[test]
-    fn factory_opens_a_source_for_the_playbook_jira_trigger() {
+    fn the_source_polls_the_playbook_jira_trigger() {
         let mock =
             MockJira::with_pages(vec![enhanced_page(vec![issue("SAM-7")], None, Some(true))]);
-        let factory =
-            JiraFactory::new(mock.base_url(), TOKEN, identity()).expect("build the Jira factory");
-        let playbook = Playbook::parse(
-            "---\nname: implement\nrunner: shell\non:\n  - source: jira\n    jql: \"project = SAM\"\n---\necho tick\n",
-        )
-        .expect("parse the test playbook");
+        let source =
+            JiraSource::new(mock.base_url(), TOKEN, identity()).expect("build the Jira source");
+        let playbook = playbook();
 
-        assert_eq!(factory.source(), "jira");
-        let mut source = factory.open(&playbook);
+        assert_eq!(source.source(), "jira");
         let candidates = source
-            .poll(&playbook.triggers()[0])
-            .expect("the opened Source polls the playbook trigger");
+            .poll(&playbook, &playbook.triggers()[0])
+            .expect("the Source polls the playbook trigger");
 
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].resource_key.to_string(), "jira:SAM-7");
@@ -1358,11 +1337,11 @@ mod tests {
     }
 
     #[test]
-    fn factory_debug_redacts_the_token() {
-        let factory = JiraFactory::new("http://127.0.0.1:1", "secret-token", identity())
-            .expect("build the Jira factory");
+    fn debug_redacts_the_token() {
+        let source = JiraSource::new("http://127.0.0.1:1", "secret-token", identity())
+            .expect("build the Jira source");
 
-        let rendered = format!("{factory:?}");
+        let rendered = format!("{source:?}");
 
         assert!(!rendered.contains("secret-token"));
         assert!(rendered.contains("[redacted]"));
@@ -1371,9 +1350,9 @@ mod tests {
     #[test]
     fn a_token_with_a_colon_uses_basic_auth() {
         let mock = MockJira::with_pages(vec![enhanced_page(vec![], None, Some(true))]);
-        let mut source = test_source(&mock, "bot@example.test:api-secret", identity());
+        let source = test_source(&mock, "bot@example.test:api-secret", identity());
 
-        poll_ok(&mut source, "project = SAM");
+        poll_ok(&source, "project = SAM");
 
         let requests = mock.requests();
         let authorization = requests[0]
@@ -1398,10 +1377,10 @@ mod tests {
             enhanced_page(vec![issue.clone()], None, Some(true)),
             enhanced_page(vec![issue], None, Some(true)),
         ]);
-        let mut source = source_for(&mock);
+        let source = source_for(&mock);
 
-        let first = first_fingerprint(poll_ok(&mut source, "project = SAM"));
-        let second = first_fingerprint(poll_ok(&mut source, "project = SAM"));
+        let first = first_fingerprint(poll_ok(&source, "project = SAM"));
+        let second = first_fingerprint(poll_ok(&source, "project = SAM"));
 
         assert_eq!(first, second);
         assert_eq!(first.as_str().len(), 64);

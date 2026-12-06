@@ -88,12 +88,22 @@ impl Config {
     {
         let mut file = self.file.clone();
         file.identity.persona = env::resolve(&file.identity.persona, &lookup)?;
+        if let Some(service_username) = &file.identity.service_username {
+            file.identity.service_username = Some(env::resolve(service_username, &lookup)?);
+        }
+        for author in &mut file.identity.ignored_authors {
+            *author = env::resolve(author, &lookup)?;
+        }
+        file.limits.default_shell = env::resolve(&file.limits.default_shell, &lookup)?;
         for source in [&mut file.sources.jira, &mut file.sources.gitlab]
             .into_iter()
             .flatten()
         {
             source.url = env::resolve(&source.url, &lookup)?;
             source.token = env::resolve(&source.token, &lookup)?;
+            if let Some(email) = &source.email {
+                source.email = Some(env::resolve(email, &lookup)?);
+            }
         }
         for repo in &mut file.repos {
             repo.path = env::resolve(&repo.path, &lookup)?;
@@ -130,6 +140,57 @@ impl Identity {
     pub fn service_username(&self) -> Option<&str> {
         self.service_username.as_deref()
     }
+
+    /// Whether `author` is one of the configured ignored authors.
+    ///
+    /// The comparison is case-insensitive and ignores surrounding whitespace,
+    /// so Jira account ids, Jira names, GitLab usernames and configuration all
+    /// agree on what an author is.
+    pub fn is_ignored_author(&self, author: &str) -> bool {
+        let author = author.trim();
+        !author.is_empty()
+            && self
+                .ignored_authors
+                .iter()
+                .any(|ignored| eq_ignore_case(ignored, author))
+    }
+
+    /// Whether `body` begins, after leading whitespace, with `[<persona>]`.
+    pub fn is_persona_prefixed(&self, body: &str) -> bool {
+        let persona = self.persona.trim();
+        if persona.is_empty() {
+            return false;
+        }
+        let prefix = format!("[{}]", persona.to_lowercase());
+        body.trim_start().to_lowercase().starts_with(&prefix)
+    }
+
+    /// Whether `title` contains `[<persona>]`, anywhere and in any case.
+    pub fn title_has_persona(&self, title: &str) -> bool {
+        let persona = self.persona.trim();
+        if persona.is_empty() {
+            return false;
+        }
+        title
+            .to_lowercase()
+            .contains(&format!("[{}]", persona.to_lowercase()))
+    }
+
+    /// Whether `username` is the persona or the configured service account.
+    pub fn is_self_author(&self, username: &str) -> bool {
+        let username = username.trim();
+        !username.is_empty()
+            && (eq_ignore_case(&self.persona, username)
+                || self
+                    .service_username
+                    .as_deref()
+                    .is_some_and(|service| eq_ignore_case(service, username)))
+    }
+}
+
+/// Compare two identity values without caring about case or outer whitespace.
+fn eq_ignore_case(left: &str, right: &str) -> bool {
+    left.trim().to_lowercase() == right.trim().to_lowercase()
 }
 
 /// Per-source connection settings.
@@ -160,6 +221,8 @@ impl Sources {
 pub struct SourceConnection {
     url: String,
     token: String,
+    #[serde(default)]
+    email: Option<String>,
     poll_interval: DurationSpec,
 }
 
@@ -172,6 +235,15 @@ impl SourceConnection {
     /// The token, possibly an environment reference. Never log this value.
     pub fn token(&self) -> &str {
         &self.token
+    }
+
+    /// The account email for HTTP Basic authentication, when configured.
+    ///
+    /// Jira Cloud authenticates with `email:api_token`; keeping the email in
+    /// its own field avoids overloading `token` and keeps the secret alone in
+    /// the token reference.
+    pub fn email(&self) -> Option<&str> {
+        self.email.as_deref()
     }
 
     /// How often the source is polled.
@@ -267,6 +339,14 @@ struct ConfigFile {
 fn validate(file: &ConfigFile) -> Result<(), ConfigParseError> {
     ensure_non_empty("identity.persona", &file.identity.persona)?;
     env::validate(&file.identity.persona)?;
+    if let Some(service_username) = &file.identity.service_username {
+        ensure_non_empty("identity.service_username", service_username)?;
+        env::validate(service_username)?;
+    }
+    for author in &file.identity.ignored_authors {
+        ensure_non_empty("identity.ignored_authors", author)?;
+        env::validate(author)?;
+    }
     if let Some(jira) = &file.sources.jira {
         validate_source("sources.jira", "sources.jira.poll_interval", jira)?;
     }
@@ -285,6 +365,7 @@ fn validate(file: &ConfigFile) -> Result<(), ConfigParseError> {
         return Err(ConfigParseError::InvalidResourceBudget);
     }
     ensure_non_empty("limits.default_shell", &file.limits.default_shell)?;
+    env::validate(&file.limits.default_shell)?;
     Ok(())
 }
 
@@ -297,6 +378,10 @@ fn validate_source(
     ensure_non_empty(field, &source.token)?;
     env::validate(&source.url)?;
     env::validate(&source.token)?;
+    if let Some(email) = &source.email {
+        ensure_non_empty("sources.email", email)?;
+        env::validate(email)?;
+    }
     if source.poll_interval.as_secs() == 0 {
         return Err(ConfigParseError::ZeroDuration { field: poll_field });
     }
@@ -392,6 +477,7 @@ sources:
   jira:
     url: $JIRA_URL
     token: ${JIRA_TOKEN}
+    email: $JIRA_EMAIL
     poll_interval: 60s
   gitlab:
     url: https://gitlab.example.com
@@ -430,6 +516,7 @@ limits:
         let jira = config.sources().jira().unwrap();
         assert_eq!(jira.url(), "$JIRA_URL");
         assert_eq!(jira.token(), "${JIRA_TOKEN}");
+        assert_eq!(jira.email(), Some("$JIRA_EMAIL"));
         assert_eq!(jira.poll_interval().as_secs(), 60);
 
         let gitlab = config.sources().gitlab().unwrap();
@@ -467,6 +554,7 @@ limits:
             .resolve_env(lookup(&[
                 ("JIRA_URL", "https://jira.example.com"),
                 ("JIRA_TOKEN", "jira-token"),
+                ("JIRA_EMAIL", "bot@example.test"),
                 ("GITLAB_TOKEN", "gitlab-token"),
             ]))
             .unwrap();
@@ -476,6 +564,10 @@ limits:
             "https://jira.example.com"
         );
         assert_eq!(resolved.sources().jira().unwrap().token(), "jira-token");
+        assert_eq!(
+            resolved.sources().jira().unwrap().email(),
+            Some("bot@example.test")
+        );
         assert_eq!(resolved.sources().gitlab().unwrap().token(), "gitlab-token");
     }
 
@@ -539,6 +631,95 @@ sources:
             .resolve_env(lookup(&[("PERSONA", "ruche-bot")]))
             .unwrap();
         assert_eq!(resolved.identity().persona(), "ruche-bot");
+    }
+
+    #[test]
+    fn resolves_identity_and_default_shell_environment_references() {
+        let yaml = r#"identity:
+  persona: bot
+  service_username: $SERVICE_USER
+  ignored_authors:
+    - $IGNORED_AUTHOR
+limits:
+  default_shell: $SHELL
+"#;
+        let config = Config::parse(yaml).unwrap();
+        let resolved = config
+            .resolve_env(lookup(&[
+                ("SERVICE_USER", "ruche-service"),
+                ("IGNORED_AUTHOR", "dependabot"),
+                ("SHELL", "bash"),
+            ]))
+            .unwrap();
+
+        assert_eq!(
+            resolved.identity().service_username(),
+            Some("ruche-service")
+        );
+        assert_eq!(
+            resolved.identity().ignored_authors(),
+            ["dependabot"].map(str::to_owned)
+        );
+        assert_eq!(resolved.limits().default_shell(), "bash");
+    }
+
+    #[test]
+    fn identity_matching_is_case_insensitive_and_source_agnostic() {
+        let config = Config::parse(CONFIG).unwrap();
+        let identity = config.identity();
+
+        assert!(identity.is_ignored_author("  DEPENDABOT "));
+        assert!(!identity.is_ignored_author("dependabot-2"));
+        assert!(!identity.is_ignored_author("  "));
+
+        assert!(identity.is_persona_prefixed("  [RUCHE-BOT] fixed it"));
+        assert!(!identity.is_persona_prefixed("fixed it [ruche-bot]"));
+        assert!(!identity.is_persona_prefixed(""));
+
+        assert!(identity.title_has_persona("Fix login [Ruche-Bot] now"));
+        assert!(!identity.title_has_persona("Fix login"));
+
+        assert!(identity.is_self_author("RUCHE-BOT"));
+        assert!(identity.is_self_author(" ruche-service "));
+        assert!(!identity.is_self_author("alice"));
+        assert!(!identity.is_self_author("  "));
+    }
+
+    #[test]
+    fn an_absent_source_email_stays_none() {
+        let yaml = r#"identity:
+  persona: bot
+sources:
+  gitlab:
+    url: https://gitlab.com
+    token: $GITLAB_TOKEN
+    poll_interval: 30s
+"#;
+        let config = Config::parse(yaml).unwrap();
+        assert_eq!(config.sources().gitlab().unwrap().email(), None);
+    }
+
+    #[test]
+    fn rejects_an_email_that_resolves_to_whitespace() {
+        let yaml = r#"identity:
+  persona: bot
+sources:
+  jira:
+    url: https://jira.example.com
+    token: $JIRA_TOKEN
+    email: $JIRA_EMAIL
+    poll_interval: 60s
+"#;
+        let config = Config::parse(yaml).unwrap();
+        let error = config
+            .resolve_env(lookup(&[("JIRA_TOKEN", "token"), ("JIRA_EMAIL", "   ")]))
+            .unwrap_err();
+        assert_eq!(
+            error,
+            ConfigParseError::EmptyField {
+                field: "sources.email"
+            }
+        );
     }
 
     #[test]

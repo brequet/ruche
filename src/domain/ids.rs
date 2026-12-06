@@ -156,6 +156,16 @@ impl StateFingerprint {
         Ok(Self(value))
     }
 
+    /// Start the canonical hashing helper every Source shares.
+    ///
+    /// `version` is mixed in first so a semantic change in what a Source
+    /// hashes can deliberately rotate every fingerprint it produces.
+    pub fn builder(version: &str) -> FingerprintBuilder {
+        let mut builder = FingerprintBuilder::default();
+        builder.field("version", version);
+        builder
+    }
+
     /// The deterministic fingerprint of `state`: lowercase hexadecimal SHA-256.
     ///
     /// The same bytes always produce the same fingerprint across processes,
@@ -176,6 +186,51 @@ impl StateFingerprint {
     /// The fingerprint as a string.
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+/// Deterministic, collision-resistant encoding of observed state.
+///
+/// Every field is length-prefixed, so two structurally different observations
+/// can never produce the same byte sequence just because a value contains the
+/// separator. Sources call [`StateFingerprint::builder`] rather than formatting
+/// their own state, so Jira, GitLab and cron all hash the same way.
+#[derive(Debug, Default)]
+pub struct FingerprintBuilder {
+    state: String,
+}
+
+impl FingerprintBuilder {
+    /// Mix in one named field.
+    pub fn field(&mut self, name: &str, value: &str) -> &mut Self {
+        self.state.push_str(name);
+        self.state.push(':');
+        self.state.push_str(&value.len().to_string());
+        self.state.push(':');
+        self.state.push_str(value);
+        self.state.push('\n');
+        self
+    }
+
+    /// Mix in one field rendered from any displayable value.
+    pub fn field_display(&mut self, name: &str, value: impl fmt::Display) -> &mut Self {
+        self.field(name, &value.to_string())
+    }
+
+    /// Mix in one field only when it is present.
+    ///
+    /// An absent optional field leaves no trace, matching the long-standing
+    /// Source encodings; a present-but-empty field is still encoded.
+    pub fn field_opt(&mut self, name: &str, value: Option<&str>) -> &mut Self {
+        if let Some(value) = value {
+            self.field(name, value);
+        }
+        self
+    }
+
+    /// Finish the encoding and hash it.
+    pub fn finish(&self) -> StateFingerprint {
+        StateFingerprint::from_sha256(&self.state)
     }
 }
 
@@ -370,6 +425,60 @@ mod tests {
         assert_eq!(first, again);
         assert_ne!(first, next);
         assert_eq!(first.as_str().len(), 64);
+    }
+
+    #[test]
+    fn the_builder_length_prefixes_every_field() {
+        let encoded = "version:7:test-v1\nname:3:abc\n";
+        assert_eq!(
+            StateFingerprint::builder("test-v1")
+                .field("name", "abc")
+                .finish(),
+            StateFingerprint::from_sha256(encoded)
+        );
+
+        // Moving a byte between two fields changes the encoding.
+        let split_left = StateFingerprint::builder("test-v1")
+            .field("a", "ab")
+            .field("b", "c")
+            .finish();
+        let split_right = StateFingerprint::builder("test-v1")
+            .field("a", "a")
+            .field("b", "bc")
+            .finish();
+        assert_ne!(split_left, split_right);
+    }
+
+    #[test]
+    fn the_builder_skips_absent_optionals_but_keeps_empty_ones() {
+        let absent = StateFingerprint::builder("test-v1").finish();
+        let empty = StateFingerprint::builder("test-v1")
+            .field_opt("optional", Some(""))
+            .finish();
+        let present = StateFingerprint::builder("test-v1")
+            .field_opt("optional", Some("value"))
+            .finish();
+
+        assert_ne!(absent, empty);
+        assert_ne!(absent, present);
+        assert_eq!(
+            absent,
+            StateFingerprint::builder("test-v1")
+                .field_opt("optional", None)
+                .finish()
+        );
+    }
+
+    #[test]
+    fn the_builder_renders_display_values() {
+        assert_eq!(
+            StateFingerprint::builder("test-v1")
+                .field_display("iid", 42)
+                .finish(),
+            StateFingerprint::builder("test-v1")
+                .field("iid", "42")
+                .finish()
+        );
     }
 
     #[test]

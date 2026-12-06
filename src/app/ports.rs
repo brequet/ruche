@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use crate::domain::{
-    Candidate, Correlation, DurationSpec, ResourceKey, Run, RunId, TriggerAudit, TriggerSpec,
+    Candidate, Correlation, DurationSpec, Playbook, ResourceKey, Run, RunId, TriggerAudit,
+    TriggerSpec,
 };
 
 /// Current time as the application sees it.
@@ -92,6 +93,22 @@ pub trait StorePort {
     /// Trigger evaluations, optionally narrowed to one Playbook, oldest first.
     fn list_audits(&self, playbook: Option<&str>) -> Result<Vec<TriggerAudit>, StoreError>;
 
+    /// The most recent evaluation of one resource by one Playbook, if any.
+    ///
+    /// The orchestrator uses this to collapse consecutive identical skips: a
+    /// poll that observes the same fingerprint and reaches the same decision
+    /// again is already fully described by the previous audit row.
+    fn latest_audit(
+        &self,
+        playbook: &str,
+        key: &ResourceKey,
+    ) -> Result<Option<TriggerAudit>, StoreError> {
+        Ok(self
+            .list_audits(Some(playbook))?
+            .into_iter()
+            .rfind(|audit| &audit.resource_key == key))
+    }
+
     /// Create or replace one Correlation.
     fn save_correlation(&mut self, correlation: &Correlation) -> Result<(), StoreError>;
 
@@ -111,9 +128,19 @@ pub enum SourceError {
 }
 
 /// Read-only observation of an external system.
-pub trait SourcePort {
-    /// Observe one trigger and return what it currently surfaces.
-    fn poll(&mut self, trigger: &TriggerSpec) -> Result<Vec<Candidate>, SourceError>;
+///
+/// A Source is stateless and shared: the Playbook and the trigger it is
+/// polling arrive with every call, so one instance serves every Playbook.
+pub trait SourcePort: Send + Sync {
+    /// The trigger namespace this Source owns, such as `cron` or `jira`.
+    fn source(&self) -> &'static str;
+
+    /// Observe one trigger of `playbook` and return what it currently surfaces.
+    fn poll(
+        &self,
+        playbook: &Playbook,
+        trigger: &TriggerSpec,
+    ) -> Result<Vec<Candidate>, SourceError>;
 }
 
 /// Why a shell command could not be executed at all.

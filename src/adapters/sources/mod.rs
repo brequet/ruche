@@ -1,32 +1,20 @@
 //! Sources: read-only adapters that observe external systems.
 //!
-//! A [`SourceRegistry`] dispatches each Playbook trigger to the Source that
-//! owns its namespace. A [`SourceFactory`] opens one Source per Playbook, so a
-//! stateless Source still knows which resource it observes.
+//! A [`SourceRegistry`] dispatches each Playbook trigger to the stateless
+//! Source that owns its namespace. Each registration also carries the poll
+//! interval from `config.yaml`, so the Daemon can poll every Source no faster
+//! than its configuration allows.
 
 use std::sync::Arc;
 
 use crate::app::{Clock, SourceError, SourcePort};
-use crate::domain::{Candidate, Config, Playbook};
+use crate::domain::{Candidate, Config, DurationSpec, Playbook, TriggerSpec};
 
 pub mod cron;
 pub mod gitlab;
 pub mod jira;
 #[cfg(test)]
 mod test_support;
-
-pub use cron::CronFactory;
-pub use gitlab::GitlabMrFactory;
-pub use jira::JiraFactory;
-
-/// Creates the Sources that observe one trigger namespace for a Playbook.
-pub trait SourceFactory: Send + Sync {
-    /// The trigger namespace this factory owns, such as `cron` or `jira`.
-    fn source(&self) -> &'static str;
-
-    /// A Source observing `playbook`'s resources in this namespace.
-    fn open(&self, playbook: &Playbook) -> Box<dyn SourcePort + Send>;
-}
 
 /// The Sources configured for one Daemon, keyed by trigger namespace.
 ///
@@ -43,57 +31,93 @@ where
     C: Clock + Send + Sync + 'static,
 {
     let mut registry = SourceRegistry::new();
-    registry.register(Box::new(CronFactory::new(Arc::clone(&clock))));
+    registry.register(
+        Box::new(cron::CronSource::new(Arc::clone(&clock))),
+        cron::CRON_POLL_INTERVAL,
+    );
     if let Some(jira) = config.sources().jira() {
-        registry.register(Box::new(JiraFactory::new(
-            jira.url(),
-            jira.token(),
-            config.identity().clone(),
-        )?));
+        registry.register(
+            Box::new(jira::JiraSource::new(
+                jira.url(),
+                jira.token(),
+                config.identity().clone(),
+            )?),
+            jira.poll_interval(),
+        );
     }
     if let Some(gitlab) = config.sources().gitlab() {
-        registry.register(Box::new(GitlabMrFactory::new(
-            gitlab.url(),
-            gitlab.token(),
-            config.identity().clone(),
-            clock,
-        )?));
+        registry.register(
+            Box::new(gitlab::GitlabMrSource::new(
+                gitlab.url(),
+                gitlab.token(),
+                config.identity().clone(),
+                clock,
+            )?),
+            gitlab.poll_interval(),
+        );
     }
     Ok(registry)
+}
+
+/// One Source and the interval it may be polled at.
+struct RegisteredSource {
+    source: Box<dyn SourcePort>,
+    poll_interval: DurationSpec,
 }
 
 /// The Sources available to the Daemon, keyed by trigger namespace.
 #[derive(Default)]
 pub struct SourceRegistry {
-    factories: Vec<Box<dyn SourceFactory>>,
+    sources: Vec<RegisteredSource>,
 }
 
 impl SourceRegistry {
-    /// An empty registry: every trigger is unsupported until a factory is
+    /// An empty registry: every trigger is unsupported until a Source is
     /// registered.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Register the factory of one trigger namespace.
-    pub fn register(&mut self, factory: Box<dyn SourceFactory>) {
-        self.factories.push(factory);
+    /// Register the Source of one trigger namespace.
+    pub fn register(&mut self, source: Box<dyn SourcePort>, poll_interval: DurationSpec) {
+        self.sources.push(RegisteredSource {
+            source,
+            poll_interval,
+        });
     }
 
     /// The trigger namespaces this registry can poll, in registration order.
     pub fn namespaces(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.factories.iter().map(|factory| factory.source())
+        self.sources
+            .iter()
+            .map(|registered| registered.source.source())
+    }
+
+    /// The minimum delay between two polls of `source`, when it is registered.
+    pub fn poll_interval(&self, source: &str) -> Option<DurationSpec> {
+        self.registered(source)
+            .map(|registered| registered.poll_interval)
+    }
+
+    /// Trigger namespaces of `playbook` that have no registered Source.
+    ///
+    /// The Daemon and `preview` report these once, by name, instead of failing
+    /// on every tick.
+    pub fn missing_sources(&self, playbook: &Playbook) -> Vec<&'static str> {
+        let mut missing: Vec<&'static str> = playbook
+            .triggers()
+            .iter()
+            .map(TriggerSpec::source)
+            .filter(|source| self.registered(source).is_none())
+            .collect();
+        missing.sort_unstable();
+        missing.dedup();
+        missing
     }
 
     /// Whether every trigger of `playbook` has a registered Source.
-    ///
-    /// The Daemon uses this at startup to report Playbooks it cannot poll yet
-    /// once, instead of failing on every tick.
     pub fn supports(&self, playbook: &Playbook) -> bool {
-        playbook
-            .triggers()
-            .iter()
-            .all(|trigger| self.factory(trigger.source()).is_some())
+        self.missing_sources(playbook).is_empty()
     }
 
     /// Poll every trigger of `playbook` and collect what they surface.
@@ -101,27 +125,41 @@ impl SourceRegistry {
     /// # Errors
     ///
     /// Returns [`SourceError`] when a trigger namespace has no registered
-    /// factory, or when a Source cannot complete its poll.
+    /// Source, or when a Source cannot complete its poll.
     pub fn poll(&self, playbook: &Playbook) -> Result<Vec<Candidate>, SourceError> {
         let mut candidates = Vec::new();
         for trigger in playbook.triggers() {
-            let factory = self.factory(trigger.source()).ok_or_else(|| {
-                SourceError::Backend(format!(
-                    "no Source is registered for `{}`",
-                    trigger.source()
-                ))
-            })?;
-            let mut source = factory.open(playbook);
-            candidates.extend(source.poll(trigger)?);
+            candidates.extend(self.poll_trigger(playbook, trigger)?);
         }
         Ok(candidates)
     }
 
-    fn factory(&self, source: &str) -> Option<&dyn SourceFactory> {
-        self.factories
+    /// Poll exactly one trigger of `playbook`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SourceError`] when the trigger namespace has no registered
+    /// Source, or when the Source cannot complete its poll.
+    pub fn poll_trigger(
+        &self,
+        playbook: &Playbook,
+        trigger: &TriggerSpec,
+    ) -> Result<Vec<Candidate>, SourceError> {
+        self.registered(trigger.source())
+            .ok_or_else(|| {
+                SourceError::Backend(format!(
+                    "no Source is registered for `{}`",
+                    trigger.source()
+                ))
+            })?
+            .source
+            .poll(playbook, trigger)
+    }
+
+    fn registered(&self, source: &str) -> Option<&RegisteredSource> {
+        self.sources
             .iter()
-            .find(|factory| factory.source() == source)
-            .map(Box::as_ref)
+            .find(|registered| registered.source.source() == source)
     }
 }
 
@@ -140,12 +178,18 @@ mod tests {
         }
     }
 
-    struct FixedFactory;
-
     struct FixedSource;
 
     impl SourcePort for FixedSource {
-        fn poll(&mut self, trigger: &TriggerSpec) -> Result<Vec<Candidate>, SourceError> {
+        fn source(&self) -> &'static str {
+            "cron"
+        }
+
+        fn poll(
+            &self,
+            _playbook: &Playbook,
+            trigger: &TriggerSpec,
+        ) -> Result<Vec<Candidate>, SourceError> {
             let TriggerSpec::Cron { schedule } = trigger else {
                 return Err(SourceError::Invalid("expected a cron trigger".to_owned()));
             };
@@ -159,14 +203,10 @@ mod tests {
         }
     }
 
-    impl SourceFactory for FixedFactory {
-        fn source(&self) -> &'static str {
-            "cron"
-        }
-
-        fn open(&self, _playbook: &Playbook) -> Box<dyn SourcePort + Send> {
-            Box::new(FixedSource)
-        }
+    fn registry() -> SourceRegistry {
+        let mut registry = SourceRegistry::new();
+        registry.register(Box::new(FixedSource), DurationSpec::from_secs(1));
+        registry
     }
 
     fn playbook(source: &str) -> Playbook {
@@ -185,14 +225,30 @@ mod tests {
 
     #[test]
     fn dispatches_a_trigger_to_its_registered_source() {
-        let mut registry = SourceRegistry::new();
-        registry.register(Box::new(FixedFactory));
+        let registry = registry();
 
         let candidates = registry.poll(&playbook("cron")).unwrap();
 
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].resource_key.to_string(), "cron:deploy");
         assert_eq!(candidates[0].reasons, ["fixed"]);
+        assert_eq!(
+            registry.poll_interval("cron"),
+            Some(DurationSpec::from_secs(1))
+        );
+        assert_eq!(registry.poll_interval("jira"), None);
+    }
+
+    #[test]
+    fn polls_one_trigger_at_a_time() {
+        let registry = registry();
+        let playbook = playbook("cron");
+
+        let candidates = registry
+            .poll_trigger(&playbook, &playbook.triggers()[0])
+            .unwrap();
+
+        assert_eq!(candidates.len(), 1);
     }
 
     #[test]
@@ -201,19 +257,39 @@ mod tests {
         let jira = playbook("jira");
 
         assert!(!registry.supports(&jira));
+        assert_eq!(registry.missing_sources(&jira), ["jira"]);
         assert_eq!(
             registry.poll(&jira).unwrap_err(),
+            SourceError::Backend("no Source is registered for `jira`".to_owned())
+        );
+        assert_eq!(
+            registry
+                .poll_trigger(&jira, &jira.triggers()[0])
+                .unwrap_err(),
             SourceError::Backend("no Source is registered for `jira`".to_owned())
         );
     }
 
     #[test]
     fn supports_only_fully_covered_playbooks() {
-        let mut registry = SourceRegistry::new();
-        registry.register(Box::new(FixedFactory));
+        let registry = registry();
 
         assert!(registry.supports(&playbook("cron")));
         assert!(!registry.supports(&playbook("jira")));
+        assert_eq!(registry.missing_sources(&playbook("jira")), ["jira"]);
+    }
+
+    #[test]
+    fn missing_sources_are_unique_and_sorted() {
+        let playbook = Playbook::parse(
+            "---\nname: deploy\nrunner: shell\non:\n  - source: jira\n    jql: \"project = SAM\"\n  - source: jira\n    jql: \"project = OPS\"\n  - source: gitlab.mr\n    group: group/project\n    state: opened\n---\necho tick\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            SourceRegistry::new().missing_sources(&playbook),
+            ["gitlab.mr", "jira"]
+        );
     }
 
     #[test]
@@ -225,6 +301,10 @@ mod tests {
         assert!(!registry.supports(&playbook("jira")));
         assert!(!registry.supports(&playbook("gitlab.mr")));
         assert_eq!(registry.namespaces().collect::<Vec<_>>(), ["cron"]);
+        assert_eq!(
+            registry.poll_interval("cron"),
+            Some(cron::CRON_POLL_INTERVAL)
+        );
 
         let config = Config::parse(
             r#"identity:
@@ -249,6 +329,14 @@ sources:
         assert_eq!(
             registry.namespaces().collect::<Vec<_>>(),
             ["cron", "jira", "gitlab.mr"]
+        );
+        assert_eq!(
+            registry.poll_interval("jira"),
+            Some(DurationSpec::from_secs(60))
+        );
+        assert_eq!(
+            registry.poll_interval("gitlab.mr"),
+            Some(DurationSpec::from_secs(30))
         );
     }
 }

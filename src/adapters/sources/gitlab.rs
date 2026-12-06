@@ -21,8 +21,6 @@ use crate::domain::{
     StateFingerprint, TriggerSpec,
 };
 
-use super::SourceFactory;
-
 /// Tag mixed into every fingerprint; bumping it rotates every observed state.
 const FINGERPRINT_VERSION: &str = "gitlab-mr-state-v1";
 
@@ -63,8 +61,8 @@ const GRAPHQL_QUERY: &str = r#"query($group: ID!, $state: MergeRequestState!, $a
   }
 }"#;
 
-/// Creates one [`GitlabMrSource`] per Playbook.
-pub struct GitlabMrFactory<C> {
+/// A read-only Source for `TriggerSpec::GitlabMr`.
+pub struct GitlabMrSource<C> {
     base_url: String,
     token: String,
     identity: Identity,
@@ -72,11 +70,11 @@ pub struct GitlabMrFactory<C> {
     client: Client,
 }
 
-impl<C> GitlabMrFactory<C>
+impl<C> GitlabMrSource<C>
 where
     C: Clock + Send + Sync + 'static,
 {
-    /// Build a factory talking to `base_url` with a bearer `token`.
+    /// Build a Source talking to `base_url` with a bearer `token`.
     ///
     /// # Errors
     ///
@@ -111,39 +109,19 @@ where
     }
 }
 
-impl<C> SourceFactory for GitlabMrFactory<C>
+impl<C> SourcePort for GitlabMrSource<C>
 where
-    C: Clock + Send + Sync + 'static,
+    C: Clock + Send + Sync,
 {
     fn source(&self) -> &'static str {
         "gitlab.mr"
     }
 
-    fn open(&self, _playbook: &Playbook) -> Box<dyn SourcePort + Send> {
-        Box::new(GitlabMrSource {
-            base_url: self.base_url.clone(),
-            token: self.token.clone(),
-            identity: self.identity.clone(),
-            clock: Arc::clone(&self.clock),
-            client: self.client.clone(),
-        })
-    }
-}
-
-/// A read-only Source for `TriggerSpec::GitlabMr`.
-pub struct GitlabMrSource<C> {
-    base_url: String,
-    token: String,
-    identity: Identity,
-    clock: Arc<C>,
-    client: Client,
-}
-
-impl<C> SourcePort for GitlabMrSource<C>
-where
-    C: Clock + Send + Sync,
-{
-    fn poll(&mut self, trigger: &TriggerSpec) -> Result<Vec<Candidate>, SourceError> {
+    fn poll(
+        &self,
+        _playbook: &Playbook,
+        trigger: &TriggerSpec,
+    ) -> Result<Vec<Candidate>, SourceError> {
         let TriggerSpec::GitlabMr {
             group,
             state,
@@ -806,7 +784,6 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::adapters::sources::SourceFactory;
     use crate::adapters::sources::test_support::MockServer;
     use crate::domain::{DurationSpec, GitlabMrCondition, GitlabMrState, Playbook};
 
@@ -972,16 +949,15 @@ mod tests {
         trigger: &TriggerSpec,
     ) -> (Result<Vec<Candidate>, SourceError>, Vec<RecordedRequest>) {
         let (server, requests) = mock_gitlab(replies);
-        let factory = GitlabMrFactory::new(
+        let source = GitlabMrSource::new(
             server.base_url(),
             TEST_TOKEN,
             identity.clone(),
             Arc::new(FixedClock::at(now)),
         )
-        .expect("build the GitLab factory");
+        .expect("build the GitLab source");
         let playbook = poll_playbook();
-        let mut source = factory.open(&playbook);
-        let result = source.poll(trigger);
+        let result = source.poll(&playbook, trigger);
         let recorded = requests.lock().expect("read the request log").clone();
         (result, recorded)
     }
@@ -1623,7 +1599,7 @@ mod tests {
     }
 
     #[test]
-    fn the_factory_opens_a_source_that_polls_the_playbook_trigger() {
+    fn the_source_polls_the_playbook_trigger() {
         let playbook = Playbook::parse(
             "---\nname: maintain\nrunner: shell\non:\n  - source: gitlab.mr\n    group: group/project\n    state: opened\n    conditions:\n      - pending_threads\n---\necho maintain\n",
         )
@@ -1636,17 +1612,18 @@ mod tests {
             vec![note("n1", "bob", "please fix", "2026-01-01T10:00:00Z")]
         )]);
         let (server, requests) = mock_gitlab(vec![Reply::json(response(vec![mr], false, None))]);
-        let factory = GitlabMrFactory::new(
+        let source = GitlabMrSource::new(
             server.base_url(),
             TEST_TOKEN,
             identity("ruche-bot", &[], None),
             Arc::new(FixedClock::at(NOW)),
         )
-        .expect("build the GitLab factory");
+        .expect("build the GitLab source");
 
-        assert_eq!(factory.source(), "gitlab.mr");
-        let mut source = factory.open(&playbook);
-        let candidates = source.poll(&playbook.triggers()[0]).expect("poll");
+        assert_eq!(source.source(), "gitlab.mr");
+        let candidates = source
+            .poll(&playbook, &playbook.triggers()[0])
+            .expect("poll");
 
         assert_eq!(candidates.len(), 1);
         assert_eq!(key_of(&candidates[0]), "gitlab:mr:group/project!70");

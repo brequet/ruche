@@ -337,6 +337,28 @@ impl StorePort for SqliteStore {
         Ok(audits)
     }
 
+    fn latest_audit(
+        &self,
+        playbook: &str,
+        key: &ResourceKey,
+    ) -> Result<Option<TriggerAudit>, StoreError> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT playbook, resource_key, state_fingerprint, evaluated_at, \
+                 decision_kind, decision_detail, run_id FROM trigger_audit \
+                 WHERE playbook = ?1 AND resource_key = ?2 ORDER BY id DESC LIMIT 1",
+            )
+            .map_err(store_error)?;
+        let mut rows = statement
+            .query_map(params![playbook, key.to_string()], load_audit_row)
+            .map_err(store_error)?;
+        match rows.next() {
+            Some(row) => decode_audit(row.map_err(store_error)?).map(Some),
+            None => Ok(None),
+        }
+    }
+
     fn save_correlation(&mut self, correlation: &Correlation) -> Result<(), StoreError> {
         self.connection
             .execute(

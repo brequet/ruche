@@ -17,7 +17,7 @@ use crate::adapters::shell::ShellRunner;
 use crate::adapters::sources::{SourceRegistry, configured_registry};
 use crate::adapters::sqlite::SqliteStore;
 use crate::app::{Clock, CycleRequest, evaluate_and_run_playbook, recover_on_startup};
-use crate::domain::{Candidate, Config, Playbook, RunId, TriggerPolicy, TriggerSpec};
+use crate::domain::{Candidate, Config, Playbook, RunId, TriggerPolicy};
 
 /// How often the Daemon's polling loop wakes.
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -453,25 +453,15 @@ impl Poller {
 
 /// Report each Playbook the registry cannot poll, once at startup.
 fn report_unsupported_playbooks(playbooks: &[Playbook], registry: &SourceRegistry) {
-    let registered: BTreeSet<&str> = registry.namespaces().collect();
     for playbook in playbooks {
-        if registry.supports(playbook) {
+        let missing = registry.missing_sources(playbook);
+        if missing.is_empty() {
             continue;
         }
-        let missing: BTreeSet<&str> = playbook
-            .triggers()
-            .iter()
-            .map(TriggerSpec::source)
-            .filter(|source| !registered.contains(*source))
-            .collect();
-        let triggers = if missing.is_empty() {
-            "its triggers".to_owned()
-        } else {
-            missing.into_iter().collect::<Vec<_>>().join(", ")
-        };
         eprintln!(
-            "ruche: not polling Playbook `{}`: no Source for {triggers}",
-            playbook.name()
+            "ruche: not polling Playbook `{}`: no Source for {}",
+            playbook.name(),
+            missing.join(", ")
         );
     }
 }

@@ -23,7 +23,8 @@ pub use decision::{SkipReason, TriggerDecision, TriggerPolicy, TriggerPolicyErro
 pub use duration::{DurationParseError, DurationSpec};
 pub use env::{EnvError, EnvReference};
 pub use ids::{
-    ResourceKey, ResourceKeyError, RunId, RunIdError, StateFingerprint, StateFingerprintError,
+    FingerprintBuilder, ResourceKey, ResourceKeyError, RunId, RunIdError, StateFingerprint,
+    StateFingerprintError,
 };
 pub use playbook::{
     GitlabMrCondition, GitlabMrState, HooksSpec, Playbook, PlaybookParseError, RunnerKind,
