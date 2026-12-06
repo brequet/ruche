@@ -43,9 +43,16 @@ const ENHANCED_SEARCH_PATH: &str = "/rest/api/3/search/jql";
 /// Classic search endpoint (Jira Server and Data Center).
 const CLASSIC_SEARCH_PATH: &str = "/rest/api/2/search";
 
+/// Maximum characters of a Jira error body included in an error message.
+const ERROR_SNIPPET_CHARS: usize = 500;
+
+/// API suffixes a user may paste instead of the instance root.
+const API_URL_SUFFIXES: [&str; 3] = ["/rest/api/3", "/rest/api/2", "/rest/api"];
+
 /// A read-only Source polling one JQL query.
 pub struct JiraSource {
     base_url: String,
+    email: Option<String>,
     token: String,
     identity: Identity,
     client: Client,
@@ -54,21 +61,28 @@ pub struct JiraSource {
 impl JiraSource {
     /// Build a Source for one Jira instance.
     ///
-    /// A token without a colon is sent as `Authorization: Bearer <token>`; a
-    /// token containing a colon is treated as `username:secret` and sent with
-    /// HTTP Basic authentication, which is how Jira Cloud API tokens work.
-    /// The token is never logged and never appears in a `Debug` rendering.
+    /// Jira Cloud authenticates with an account `email` and an API token over
+    /// HTTP Basic. Without an email, a token containing a colon is treated as
+    /// `username:secret` and sent with Basic authentication; any other token is
+    /// sent as `Authorization: Bearer <token>`. The email and token are never
+    /// logged and never appear in a `Debug` rendering.
     ///
     /// # Errors
     ///
-    /// Returns [`SourceError::Invalid`] when `base_url` is empty, and
-    /// [`SourceError::Backend`] when the HTTP client cannot be built.
+    /// Returns [`SourceError::Invalid`] when `base_url` is empty once trailing
+    /// slashes and an accidental `/rest/api[/<version>]` suffix are removed,
+    /// and [`SourceError::Backend`] when the HTTP client cannot be built.
     pub fn new(
         base_url: impl Into<String>,
+        email: Option<&str>,
         token: impl Into<String>,
         identity: Identity,
     ) -> Result<Self, SourceError> {
         let base_url = normalize_base_url(base_url.into())?;
+        let email = email
+            .map(str::trim)
+            .filter(|email| !email.is_empty())
+            .map(str::to_owned);
         let client = Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .build()
@@ -77,6 +91,7 @@ impl JiraSource {
             })?;
         Ok(Self {
             base_url,
+            email,
             token: token.into(),
             identity,
             client,
@@ -89,6 +104,7 @@ impl fmt::Debug for JiraSource {
         formatter
             .debug_struct("JiraSource")
             .field("base_url", &self.base_url)
+            .field("email", &self.email.as_ref().map(|_| "[redacted]"))
             .field("token", &"[redacted]")
             .finish_non_exhaustive()
     }
@@ -110,17 +126,9 @@ impl SourcePort for JiraSource {
                 trigger.source()
             )));
         };
-        let blocked: Vec<String> = self
-            .identity
-            .ignored_authors()
-            .iter()
-            .map(|author| author.to_lowercase())
-            .collect();
-        let persona_prefix = format!("[{}]", self.identity.persona().to_lowercase());
-
         self.search(jql)?
             .into_iter()
-            .map(|issue| self.candidate(issue, jql, &persona_prefix, &blocked))
+            .map(|issue| self.candidate(issue, jql))
             .collect()
     }
 }
@@ -242,9 +250,23 @@ impl JiraSource {
             .get(format!("{}{path}", self.base_url))
             .header(ACCEPT, "application/json")
             .header(USER_AGENT, RUCHE_USER_AGENT);
+        match self.credentials() {
+            Credentials::Bearer(token) => request.bearer_auth(token),
+            Credentials::Basic { username, secret } => request.basic_auth(username, Some(secret)),
+        }
+    }
+
+    /// The credential Jira expects for the configured connection.
+    fn credentials(&self) -> Credentials<'_> {
+        if let Some(email) = self.email.as_deref() {
+            return Credentials::Basic {
+                username: email,
+                secret: &self.token,
+            };
+        }
         match self.token.split_once(':') {
-            Some((username, secret)) => request.basic_auth(username, Some(secret)),
-            None => request.bearer_auth(&self.token),
+            Some((username, secret)) => Credentials::Basic { username, secret },
+            None => Credentials::Bearer(&self.token),
         }
     }
 
@@ -255,24 +277,50 @@ impl JiraSource {
     }
 
     fn read_json(&self, response: Response, status: StatusCode) -> Result<String, SourceError> {
-        if !status.is_success() {
-            return Err(SourceError::Backend(format!(
-                "the Jira API answered HTTP {status}"
-            )));
-        }
-        response.text().map_err(|error| {
+        let body = response.text().map_err(|error| {
             SourceError::Backend(format!("cannot read the Jira API response: {error}"))
-        })
+        })?;
+        if status.is_success() {
+            return Ok(body);
+        }
+        Err(self.backend_error(status, &body))
+    }
+
+    /// The actionable error for a non-2xx Jira response.
+    fn backend_error(&self, status: StatusCode, body: &str) -> SourceError {
+        let detail = self.redacted_snippet(body);
+        if detail.is_empty() {
+            SourceError::Backend(format!("the Jira API answered HTTP {status}"))
+        } else {
+            SourceError::Backend(format!("the Jira API answered HTTP {status}: {detail}"))
+        }
+    }
+
+    /// A short, whitespace-collapsed excerpt of a Jira error body with every
+    /// configured secret removed.
+    fn redacted_snippet(&self, body: &str) -> String {
+        let mut text = body.to_owned();
+        for secret in self.secrets() {
+            text = text.replace(secret, "[redacted]");
+        }
+        text.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(ERROR_SNIPPET_CHARS)
+            .collect()
+    }
+
+    /// Configured values that must never leak through an error message.
+    fn secrets(&self) -> impl Iterator<Item = &str> {
+        let split_secret = self.token.split_once(':').map(|(_, secret)| secret);
+        std::iter::once(self.token.as_str())
+            .chain(split_secret)
+            .filter(|secret| !secret.is_empty())
     }
 
     /// Turn one issue into a Candidate.
-    fn candidate(
-        &self,
-        issue: Issue,
-        jql: &str,
-        persona_prefix: &str,
-        blocked: &[String],
-    ) -> Result<Candidate, SourceError> {
+    fn candidate(&self, issue: Issue, jql: &str) -> Result<Candidate, SourceError> {
         let key = issue.key.trim();
         if key.is_empty() {
             return Err(SourceError::Invalid(
@@ -295,7 +343,7 @@ impl JiraSource {
             .comment
             .comments
             .iter()
-            .filter(|comment| is_relevant(comment, blocked, persona_prefix))
+            .filter(|comment| is_relevant(comment, &self.identity))
             .collect();
         let latest = relevant
             .iter()
@@ -338,6 +386,14 @@ impl JiraSource {
     }
 }
 
+/// The credential one Jira request presents.
+enum Credentials<'a> {
+    /// A bare API token, sent as `Authorization: Bearer <token>`.
+    Bearer(&'a str),
+    /// An account and secret, sent as HTTP Basic.
+    Basic { username: &'a str, secret: &'a str },
+}
+
 /// The outcome of one enhanced search request.
 enum EnhancedFetch {
     Page(EnhancedPage),
@@ -378,18 +434,31 @@ struct Issue {
 /// The issue fields the Source observes.
 #[derive(Debug, Default, Deserialize)]
 struct IssueFields {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_default")]
     summary: String,
     #[serde(default)]
     description: Option<Value>,
     #[serde(default)]
     status: Option<Status>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_default")]
     labels: Vec<String>,
     #[serde(default)]
     assignee: Option<User>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_default")]
     comment: CommentField,
+}
+
+/// Deserialize a field that may be an explicit `null` as its default value.
+///
+/// Jira sometimes sends `null` where its own schema promises a string, a list
+/// or an object. A missing key already falls back through `#[serde(default)]`;
+/// this helper makes an explicit `null` behave the same way.
+fn deserialize_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// The `status` object of an issue.
@@ -402,7 +471,7 @@ struct Status {
 /// The `comment` object of an issue.
 #[derive(Debug, Default, Deserialize)]
 struct CommentField {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_default")]
     comments: Vec<Comment>,
 }
 
@@ -438,18 +507,18 @@ fn comment_order(comment: &Comment) -> (Option<&str>, &str) {
 }
 
 /// Is this comment relevant, given the configured identity?
-fn is_relevant(comment: &Comment, blocked: &[String], persona_prefix: &str) -> bool {
+///
+/// A comment is dropped when any identity value of its author is an ignored
+/// author or the persona's own service account, and when its body already
+/// carries the persona prefix (Ruche wrote it).
+fn is_relevant(comment: &Comment, identity: &Identity) -> bool {
     if let Some(author) = &comment.author
-        && author_fields(author).any(|value| {
-            blocked
-                .iter()
-                .any(|ignored| value.to_lowercase() == ignored.as_str())
-        })
+        && author_fields(author)
+            .any(|value| identity.is_ignored_author(value) || identity.is_self_author(value))
     {
         return false;
     }
-    let body = flatten(comment.body.as_ref());
-    !body.trim_start().to_lowercase().starts_with(persona_prefix)
+    !identity.is_persona_prefixed(&flatten(comment.body.as_ref()))
 }
 
 /// Every non-empty identity value a user exposes.
@@ -607,6 +676,20 @@ fn flatten_value(value: &Value) -> String {
 }
 
 fn flatten_node(node: &Map<String, Value>) -> String {
+    match node.get("type").and_then(Value::as_str) {
+        Some("hardBreak") => return "\n".to_owned(),
+        Some("mention" | "status") => return node_attribute(node, "text"),
+        Some("inlineCard") => return node_attribute(node, "url"),
+        Some("emoji") => {
+            let short_name = node_attribute(node, "shortName");
+            return if short_name.is_empty() {
+                node_attribute(node, "text")
+            } else {
+                short_name
+            };
+        }
+        _ => {}
+    }
     if let Some(text) = node.get("text").and_then(Value::as_str) {
         return text.to_owned();
     }
@@ -619,6 +702,15 @@ fn flatten_node(node: &Map<String, Value>) -> String {
     } else {
         parts.concat()
     }
+}
+
+/// Read one string attribute of an ADF node, or the empty string.
+fn node_attribute(node: &Map<String, Value>, name: &str) -> String {
+    node.get("attrs")
+        .and_then(|attrs| attrs.get(name))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
 }
 
 fn is_block_node(value: &Value) -> bool {
@@ -670,15 +762,24 @@ fn join_blocks(parts: impl Iterator<Item = String>) -> String {
         .join("\n")
 }
 
-/// Trim whitespace and trailing slashes from a Jira base URL.
+/// Trim whitespace and trailing slashes from a Jira base URL, and drop an
+/// accidental `/rest/api`, `/rest/api/2` or `/rest/api/3` suffix so a pasted
+/// API endpoint still resolves to the instance root.
 fn normalize_base_url(base_url: String) -> Result<String, SourceError> {
-    let normalized = base_url.trim().trim_end_matches('/').to_owned();
+    let mut normalized = base_url.trim().trim_end_matches('/');
+    for suffix in API_URL_SUFFIXES {
+        if let Some(root) = normalized.strip_suffix(suffix) {
+            normalized = root.trim_end_matches('/');
+            break;
+        }
+    }
     if normalized.is_empty() {
         return Err(SourceError::Invalid(
-            "the Jira base URL is empty".to_owned(),
+            "the Jira base URL is empty; set the instance root, such as https://example.atlassian.net"
+                .to_owned(),
         ));
     }
-    Ok(normalized)
+    Ok(normalized.to_owned())
 }
 
 #[cfg(test)]
@@ -698,6 +799,9 @@ mod tests {
     use crate::domain::Config;
 
     const TOKEN: &str = "test-token";
+
+    /// `printf %s 'bot@example.test:api-secret' | base64`.
+    const BASIC_AUTH: &str = "Basic Ym90QGV4YW1wbGUudGVzdDphcGktc2VjcmV0";
 
     #[derive(Clone)]
     struct MockState {
@@ -722,6 +826,13 @@ mod tests {
             Self {
                 status,
                 body: String::new(),
+            }
+        }
+
+        fn error(status: StatusCode, body: impl Into<String>) -> Self {
+            Self {
+                status,
+                body: body.into(),
             }
         }
     }
@@ -814,6 +925,10 @@ mod tests {
     }
 
     fn identity_with(persona: &str, ignored: &[&str]) -> Identity {
+        identity_with_service(persona, ignored, None)
+    }
+
+    fn identity_with_service(persona: &str, ignored: &[&str], service: Option<&str>) -> Identity {
         let mut yaml = format!("identity:\n  persona: {persona}\n");
         if !ignored.is_empty() {
             yaml.push_str("  ignored_authors:\n");
@@ -822,6 +937,11 @@ mod tests {
                 yaml.push_str(author);
                 yaml.push('\n');
             }
+        }
+        if let Some(service) = service {
+            yaml.push_str("  service_username: ");
+            yaml.push_str(service);
+            yaml.push('\n');
         }
         Config::parse(&yaml)
             .expect("parse the test identity")
@@ -841,11 +961,16 @@ mod tests {
     }
 
     fn test_source(server: &MockJira, token: &str, identity: Identity) -> JiraSource {
-        JiraSource::new(server.base_url(), token, identity).expect("build the test Jira source")
+        JiraSource::new(server.base_url(), None, token, identity)
+            .expect("build the test Jira source")
     }
 
     fn source_for(server: &MockJira) -> JiraSource {
         test_source(server, TOKEN, identity())
+    }
+
+    fn source_for_identity(server: &MockJira, identity: Identity) -> JiraSource {
+        test_source(server, TOKEN, identity)
     }
 
     fn jira_trigger(jql: &str) -> TriggerSpec {
@@ -1195,6 +1320,48 @@ mod tests {
     }
 
     #[test]
+    fn self_authored_comments_are_not_hydrated_and_do_not_rotate_the_fingerprint() {
+        let service = identity_with_service("ruche-bot", &["ignored-bot"], Some("ruche-service"));
+        let base = issue("SAM-1");
+        let with_self_comments = issue_with("SAM-1", |issue| {
+            issue["fields"]["comment"]["comments"] = json!([
+                {
+                    "id": "96",
+                    "body": "A persona note without its prefix",
+                    "author": {
+                        "accountId": "acc-ruche",
+                        "name": "ruche-bot",
+                        "displayName": "RUCHE-BOT"
+                    },
+                    "created": "2026-01-02T00:00:00.000+0000"
+                },
+                {
+                    "id": "97",
+                    "body": "Automated service triage",
+                    "author": {
+                        "accountId": "acc-service",
+                        "name": "RUCHE-SERVICE",
+                        "displayName": "Ruche Service"
+                    },
+                    "created": "2026-01-02T01:00:00.000+0000"
+                }
+            ]);
+        });
+        let mock = MockJira::with_pages(vec![
+            enhanced_page(vec![base], None, Some(true)),
+            enhanced_page(vec![with_self_comments], None, Some(true)),
+        ]);
+        let source = source_for_identity(&mock, service);
+
+        let first = first_fingerprint(poll_ok(&source, "project = SAM"));
+        let candidates = poll_ok(&source, "project = SAM");
+
+        assert_eq!(first, candidates[0].state_fingerprint);
+        assert!(!candidates[0].hydrated.contains("A persona note"));
+        assert!(!candidates[0].hydrated.contains("Automated service triage"));
+    }
+
+    #[test]
     fn semantic_changes_rotate_the_fingerprint_but_updated_does_not() {
         let base = issue("SAM-1");
         let touched = issue_with("SAM-1", |issue| {
@@ -1263,6 +1430,116 @@ mod tests {
     }
 
     #[test]
+    fn surfaces_the_jira_error_body_without_the_token() {
+        let body = format!(
+            r#"{{
+                "errorMessages": [
+                    "Field 'nope' does not exist or you do not have permission to view it."
+                ],
+                "errors": {{}},
+                "echo": "{TOKEN}"
+            }}"#
+        );
+        let mock = MockJira::start(vec![MockResponse::error(StatusCode::BAD_REQUEST, body)]);
+        let source = source_for(&mock);
+
+        let error = source
+            .poll(&playbook(), &jira_trigger("project = SAM"))
+            .unwrap_err();
+
+        let SourceError::Backend(message) = error else {
+            panic!("a Jira 400 must be a backend error, got {error:?}");
+        };
+        assert!(message.contains("HTTP 400 Bad Request"), "{message}");
+        assert!(message.contains("Field 'nope' does not exist"), "{message}");
+        assert!(!message.contains(TOKEN), "{message}");
+        assert!(message.contains("[redacted]"), "{message}");
+        assert!(!message.contains('\n'), "{message}");
+        assert!(!message.contains("  "), "{message}");
+    }
+
+    #[test]
+    fn truncates_a_long_error_body() {
+        let mock = MockJira::start(vec![MockResponse::error(
+            StatusCode::BAD_REQUEST,
+            "x".repeat(2_000),
+        )]);
+        let source = source_for(&mock);
+
+        let error = source
+            .poll(&playbook(), &jira_trigger("project = SAM"))
+            .unwrap_err();
+
+        let SourceError::Backend(message) = error else {
+            panic!("a Jira 400 must be a backend error, got {error:?}");
+        };
+        assert_eq!(message.matches('x').count(), ERROR_SNIPPET_CHARS);
+    }
+
+    #[test]
+    fn explicit_json_null_fields_decode_as_empty_values() {
+        let nulled = issue_with("SAM-1", |issue| {
+            issue["fields"]["summary"] = Value::Null;
+            issue["fields"]["labels"] = Value::Null;
+            issue["fields"]["comment"] = Value::Null;
+        });
+        let nulled_comments = issue_with("SAM-2", |issue| {
+            issue["fields"]["comment"] = json!({ "comments": null });
+        });
+        let mock = MockJira::with_pages(vec![enhanced_page(
+            vec![nulled, nulled_comments],
+            None,
+            Some(true),
+        )]);
+        let source = source_for(&mock);
+
+        let candidates = poll_ok(&source, "project = SAM");
+
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(
+            candidates[0].payload.get("title").map(String::as_str),
+            Some("")
+        );
+        assert!(candidates[0].hydrated.contains("- Labels: none"));
+        assert!(candidates[0].hydrated.contains("## Comments\n\n- none"));
+        assert!(candidates[1].hydrated.contains("## Comments\n\n- none"));
+    }
+
+    #[test]
+    fn flattens_rich_adf_inline_nodes() {
+        let issue = issue_with("SAM-1", |issue| {
+            issue["fields"]["description"] = rich_adf();
+            issue["fields"]["comment"]["comments"] = json!([{
+                "id": "1",
+                "body": rich_adf(),
+                "author": { "accountId": "acc-alice", "displayName": "Alice" },
+                "created": "2026-01-01T00:00:00.000+0000"
+            }]);
+        });
+        let mock = MockJira::with_pages(vec![enhanced_page(vec![issue], None, Some(true))]);
+        let source = source_for(&mock);
+
+        let candidates = poll_ok(&source, "project = SAM");
+
+        let expected = concat!(
+            "Hello @Alice see https://example.test/browse/SAM-1\n",
+            "Status: In Progress :rocket:\n",
+            "line one\n",
+            "line two\n",
+            "[smile]"
+        );
+        assert!(
+            candidates[0].hydrated.contains(expected),
+            "{}",
+            candidates[0].hydrated
+        );
+        assert!(candidates[0].hydrated.contains(&format!(
+            "- Alice (2026-01-01T00:00:00.000+0000): {expected}"
+        )));
+        assert!(!candidates[0].hydrated.contains("\"type\""));
+    }
+
+    #[test]
     fn refuses_a_trigger_of_another_namespace() {
         let mock = MockJira::with_pages(vec![]);
         let source = source_for(&mock);
@@ -1322,8 +1599,8 @@ mod tests {
     fn the_source_polls_the_playbook_jira_trigger() {
         let mock =
             MockJira::with_pages(vec![enhanced_page(vec![issue("SAM-7")], None, Some(true))]);
-        let source =
-            JiraSource::new(mock.base_url(), TOKEN, identity()).expect("build the Jira source");
+        let source = JiraSource::new(mock.base_url(), None, TOKEN, identity())
+            .expect("build the Jira source");
         let playbook = playbook();
 
         assert_eq!(source.source(), "jira");
@@ -1337,14 +1614,37 @@ mod tests {
     }
 
     #[test]
-    fn debug_redacts_the_token() {
-        let source = JiraSource::new("http://127.0.0.1:1", "secret-token", identity())
-            .expect("build the Jira source");
+    fn debug_redacts_the_email_and_token() {
+        let source = JiraSource::new(
+            "http://127.0.0.1:1",
+            Some("bot@example.test"),
+            "secret-token",
+            identity(),
+        )
+        .expect("build the Jira source");
 
         let rendered = format!("{source:?}");
 
         assert!(!rendered.contains("secret-token"));
+        assert!(!rendered.contains("bot@example.test"));
         assert!(rendered.contains("[redacted]"));
+    }
+
+    #[test]
+    fn an_email_and_token_use_http_basic_auth() {
+        let mock = MockJira::with_pages(vec![enhanced_page(vec![], None, Some(true))]);
+        let source = JiraSource::new(
+            mock.base_url(),
+            Some("bot@example.test"),
+            "api-secret",
+            identity(),
+        )
+        .expect("build the Jira source");
+
+        poll_ok(&source, "project = SAM");
+
+        let requests = mock.requests();
+        assert_eq!(requests[0].authorization.as_deref(), Some(BASIC_AUTH));
     }
 
     #[test]
@@ -1355,12 +1655,59 @@ mod tests {
         poll_ok(&source, "project = SAM");
 
         let requests = mock.requests();
-        let authorization = requests[0]
-            .authorization
-            .as_deref()
-            .expect("the request carries an Authorization header");
-        assert!(authorization.starts_with("Basic "));
-        assert!(!authorization.contains("api-secret"));
+        assert_eq!(requests[0].authorization.as_deref(), Some(BASIC_AUTH));
+    }
+
+    #[test]
+    fn normalizes_a_pasted_api_url() {
+        for input in [
+            "https://example.atlassian.net",
+            "https://example.atlassian.net/",
+            "https://example.atlassian.net/rest/api",
+            "https://example.atlassian.net/rest/api/2",
+            "https://example.atlassian.net/rest/api/3",
+            "https://example.atlassian.net/rest/api/3/",
+            "  https://example.atlassian.net/rest/api/3///  ",
+        ] {
+            assert_eq!(
+                normalize_base_url(input.to_owned()).unwrap(),
+                "https://example.atlassian.net",
+                "input `{input}`"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_a_base_url_that_is_empty_after_normalization() {
+        for input in ["", "   ", "///", "/rest/api", "/rest/api/2", "/rest/api/3"] {
+            let error = normalize_base_url(input.to_owned()).unwrap_err();
+            assert!(
+                matches!(error, SourceError::Invalid(message) if message.contains("base URL is empty")),
+                "input `{input}`"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pasted_api_url_still_targets_the_api_paths() {
+        let mock =
+            MockJira::with_pages(vec![enhanced_page(vec![issue("SAM-1")], None, Some(true))]);
+        let source = JiraSource::new(
+            format!("{}/rest/api/3/", mock.base_url()),
+            None,
+            TOKEN,
+            identity(),
+        )
+        .expect("build the Jira source");
+
+        let candidates = poll_ok(&source, "project = SAM");
+
+        assert_eq!(mock.requests()[0].path, ENHANCED_SEARCH_PATH);
+        let expected_url = format!("{}/browse/SAM-1", mock.base_url());
+        assert_eq!(
+            candidates[0].payload.get("url").map(String::as_str),
+            Some(expected_url.as_str())
+        );
     }
 
     #[test]
@@ -1400,6 +1747,57 @@ mod tests {
                 "type": "paragraph",
                 "content": [{ "type": "text", "text": text }]
             }]
+        })
+    }
+
+    /// One paragraph per ADF feature the flattener must render.
+    fn rich_adf() -> Value {
+        json!({
+            "type": "doc",
+            "version": 1,
+            "content": [
+                {
+                    "type": "paragraph",
+                    "content": [
+                        { "type": "text", "text": "Hello " },
+                        { "type": "mention", "attrs": { "id": "acc-alice", "text": "@Alice" } },
+                        { "type": "text", "text": " see " },
+                        {
+                            "type": "inlineCard",
+                            "attrs": { "url": "https://example.test/browse/SAM-1" }
+                        }
+                    ]
+                },
+                {
+                    "type": "paragraph",
+                    "content": [
+                        { "type": "text", "text": "Status: " },
+                        {
+                            "type": "status",
+                            "attrs": { "text": "In Progress", "color": "blue" }
+                        },
+                        { "type": "text", "text": " " },
+                        {
+                            "type": "emoji",
+                            "attrs": { "shortName": ":rocket:", "text": "Rocket" }
+                        }
+                    ]
+                },
+                {
+                    "type": "paragraph",
+                    "content": [
+                        { "type": "text", "text": "line one" },
+                        { "type": "hardBreak" },
+                        { "type": "text", "text": "line two" }
+                    ]
+                },
+                {
+                    "type": "paragraph",
+                    "content": [
+                        { "type": "emoji", "attrs": { "text": "[smile]" } }
+                    ]
+                }
+            ]
         })
     }
 
