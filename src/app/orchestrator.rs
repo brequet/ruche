@@ -17,9 +17,9 @@ use super::ports::{
     ShellOutcome, ShellPort, StoreError, StorePort, Workspace, WorkspaceError, WorkspacePort,
 };
 use crate::domain::{
-    Candidate, CandidateVars, Config, DurationSpec, FailurePhase, Playbook, Run, RunError, RunId,
-    RunSpec, RunnerKind, SkipReason, StartPhase, TemplateVars, TriggerAudit, TriggerDecision,
-    TriggerPolicy, decide, render,
+    ActivePhase, Candidate, CandidateVars, Config, DurationSpec, FailurePhase, Playbook, Run,
+    RunError, RunId, RunSpec, RunnerKind, SkipReason, StartPhase, TemplateVars, TriggerAudit,
+    TriggerDecision, TriggerPolicy, decide, render,
 };
 
 /// Everything one orchestration cycle needs.
@@ -249,8 +249,8 @@ enum Preparation {
     Started {
         run: Box<Run>,
         env: BTreeMap<String, String>,
-        /// Every past Run of the same resource, across Playbooks, read before
-        /// the current Run existed.
+        /// Every past Run of the same resource, across Playbooks, for
+        /// Hydration; empty for a `shell` Playbook.
         related: Vec<Run>,
     },
 }
@@ -293,10 +293,15 @@ where
     };
 
     // Hydration spans Playbooks: the agent needs what any Playbook already did
-    // on this resource. Read before the current Run is saved so the prompt
-    // never lists the Run that is about to start. `decide` above stays scoped
-    // to this Playbook's own history.
-    let related = store.list_runs(None, Some(&request.candidate.resource_key))?;
+    // on this resource. Only a Harness reads it, so a `shell` cycle skips the
+    // extra read. Read before the current Run is saved so the prompt never
+    // lists the Run that is about to start. `decide` above stays scoped to
+    // this Playbook's own history.
+    let related = if request.playbook.runner() == RunnerKind::Opencode {
+        store.list_runs(None, Some(&request.candidate.resource_key))?
+    } else {
+        Vec::new()
+    };
 
     let start = if request.playbook.hooks().before().is_some() {
         StartPhase::HookBefore
@@ -525,11 +530,7 @@ pub fn render_agent_prompt(
         candidate: CandidateVars {
             // A Source that knows the human-facing key (`SAM-123`) exposes it
             // in its payload; the canonical key stays the fallback.
-            key: candidate
-                .payload
-                .get("key")
-                .cloned()
-                .unwrap_or_else(|| candidate.resource_key.to_string()),
+            key: candidate_key(candidate),
             title: candidate.payload.get("title").cloned(),
             url: candidate.payload.get("url").cloned(),
             source_branch: candidate.payload.get("source_branch").cloned(),
@@ -538,6 +539,24 @@ pub fn render_agent_prompt(
         },
     };
     render(playbook.body(), &vars)
+}
+
+/// The identity a Candidate is known by outside Ruche.
+///
+/// A Source that knows the human-facing key (`SAM-123`) exposes it as
+/// `payload["key"]`; a blank value is treated as absent. Otherwise the
+/// canonical ResourceKey (`jira:SAM-123`, `cron:nightly`) is used.
+///
+/// The agent prompt's `{{event.key}}` and the `$EVENT_KEY` variable both read
+/// this function, so the two can never diverge.
+fn candidate_key(candidate: &Candidate) -> String {
+    candidate
+        .payload
+        .get("key")
+        .map(|key| key.trim())
+        .filter(|key| !key.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| candidate.resource_key.to_string())
 }
 
 /// Finish a successful runner by running `after_success` when present.
@@ -653,8 +672,9 @@ where
 
 /// Fail a Run whose Workspace could not be prepared.
 ///
-/// The failure phase follows the Run's active phase, so the transition is
-/// always legal and the Run can never stay `Active` in the store.
+/// The failure phase follows the Run's active phase, so the transition can
+/// never be refused as a phase mismatch and the Run can never stay `Active` in
+/// the store.
 fn end_unprepared<S, H, C>(
     store: &mut S,
     shell: &mut H,
@@ -669,10 +689,9 @@ where
     H: ShellPort,
     C: Clock,
 {
-    let phase = if request.playbook.hooks().before().is_some() {
-        FailurePhase::HookBefore
-    } else {
-        FailurePhase::Runner
+    let phase = match run.state().phase() {
+        Some(ActivePhase::HookBefore) => FailurePhase::HookBefore,
+        _ => FailurePhase::Runner,
     };
     end_failed(
         store,
@@ -725,6 +744,8 @@ fn environment(
     for (key, value) in &candidate.payload {
         env.insert(payload_variable(key), value.clone());
     }
+    // Same value as `{{event.key}}`, even when the payload has no usable key.
+    env.insert("EVENT_KEY".to_owned(), candidate_key(candidate));
     env
 }
 
@@ -1102,6 +1123,23 @@ mod tests {
             vec!["ci_failed".to_owned(), "assigned".to_owned()],
             payload,
             String::new(),
+        )
+    }
+
+    fn started_run(key: ResourceKey, phase: StartPhase) -> Run {
+        Run::start(
+            RunSpec {
+                id: RunId::new("run-1").unwrap(),
+                playbook: "deploy",
+                runner_kind: RunnerKind::Shell,
+                harness_session_id: None,
+                resource_key: key,
+                state_fingerprint: StateFingerprint::new("fp-1").unwrap(),
+                started_at: 100,
+                tokens: None,
+                cost: None,
+            },
+            phase,
         )
     }
 
@@ -2488,6 +2526,83 @@ mod tests {
     }
 
     #[test]
+    fn a_prepare_failure_follows_the_runs_active_phase() {
+        let playbook = playbook(&[("before", "./before.sh")]);
+        let candidate = candidate("fp-1");
+        let request = request(&playbook, &candidate, "run-1");
+        let mut store = FakeStore::default();
+        let mut shell = FakeShell::default();
+        let clock = FakeClock::starting_at(100);
+        let env = BTreeMap::new();
+        let workspace = shell.workspace(&request.run_id);
+        let target = Target {
+            run_id: &request.run_id,
+            workspace: &workspace,
+            interpreter: "sh",
+            env: &env,
+            timeout: DurationSpec::from_secs(30),
+        };
+        let error = || WorkspaceError::Prepare {
+            workspace: Path::new("/tmp/ruche/runs/run-1").to_path_buf(),
+            reason: "missing template".to_owned(),
+        };
+
+        // A Playbook with a `before` hook, but a Run already executing: the
+        // failure follows the Run, so the transition cannot be a PhaseMismatch.
+        let mut executing = started_run(candidate.resource_key.clone(), StartPhase::Executing);
+        let outcome = end_unprepared(
+            &mut store,
+            &mut shell,
+            &clock,
+            &mut executing,
+            &request,
+            &target,
+            error(),
+        )
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            CycleOutcome::Finished(run)
+                if matches!(
+                    run.state(),
+                    RunState::Failed {
+                        phase: FailurePhase::Runner,
+                        ..
+                    }
+                )
+        ));
+        assert!(
+            store
+                .runs
+                .first()
+                .is_some_and(|stored| !stored.state().is_active())
+        );
+
+        let mut hook_before = started_run(candidate.resource_key.clone(), StartPhase::HookBefore);
+        let outcome = end_unprepared(
+            &mut store,
+            &mut shell,
+            &clock,
+            &mut hook_before,
+            &request,
+            &target,
+            error(),
+        )
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            CycleOutcome::Finished(run)
+                if matches!(
+                    run.state(),
+                    RunState::Failed {
+                        phase: FailurePhase::HookBefore,
+                        ..
+                    }
+                )
+        ));
+    }
+
+    #[test]
     fn opencode_hooks_keep_the_shell_timeout_whatever_the_harness_budget() {
         let playbook = opencode_playbook_with(
             &[
@@ -2528,7 +2643,10 @@ mod tests {
                         runner_kind: RunnerKind::Opencode,
                         harness_session_id: Some("ses-old"),
                         resource_key: candidate.resource_key.clone(),
-                        state_fingerprint: StateFingerprint::new("fp-0").unwrap(),
+                        // Same fingerprint as the Candidate: a resource-wide
+                        // decision would skip as AlreadySucceeded, so this
+                        // proves `decide` stays scoped to `implement`.
+                        state_fingerprint: candidate.state_fingerprint.clone(),
                         started_at: 10,
                         tokens: None,
                         cost: None,
@@ -2567,7 +2685,8 @@ mod tests {
             !prompt.contains("- run-1 (implement)"),
             "the starting Run must not list itself: {prompt}"
         );
-        // `decide` still counts only this Playbook's history.
+        // The other Run already succeeded on the same fingerprint, yet the
+        // decision counts only `implement` Runs, so the Attempt is fresh.
         assert_eq!(
             store.audits[0].decision,
             TriggerDecision::Fire { attempt: 1 }
@@ -2596,6 +2715,62 @@ mod tests {
         assert!(
             prompt.contains("jira:SAM-123 Fix login [SAM-123]"),
             "the canonical key must be the fallback: {prompt}"
+        );
+
+        let mut blank_key = candidate("fp-1");
+        blank_key.payload.insert("key".to_owned(), "   ".to_owned());
+        let prompt = render_agent_prompt(&playbook, &blank_key, cycle_config(), &[], &[]).unwrap();
+        assert!(
+            prompt.contains("jira:SAM-123 Fix login [SAM-123]"),
+            "a blank payload key must fall back: {prompt}"
+        );
+    }
+
+    #[test]
+    fn event_key_variable_matches_the_prompt_key() {
+        let with_key = candidate("fp-1");
+        let run = started_run(with_key.resource_key.clone(), StartPhase::Executing);
+        let env = environment(&run, 1, &with_key, "http://127.0.0.1:7420");
+        assert_eq!(env["EVENT_KEY"], "SAM-123");
+
+        let mut blank_key = candidate("fp-1");
+        blank_key
+            .payload
+            .insert("key".to_owned(), "  \n ".to_owned());
+        let env = environment(&run, 1, &blank_key, "http://127.0.0.1:7420");
+        assert_eq!(
+            env["EVENT_KEY"], "jira:SAM-123",
+            "a blank payload key must fall back to the ResourceKey"
+        );
+    }
+
+    #[test]
+    fn a_cron_candidate_uses_its_resource_key_as_event_key() {
+        let mut payload = BTreeMap::new();
+        payload.insert("title".to_owned(), "Nightly maintenance".to_owned());
+        let candidate = Candidate::new(
+            ResourceKey::cron("deploy").unwrap(),
+            StateFingerprint::new("fp-1").unwrap(),
+            vec!["scheduled".to_owned()],
+            payload,
+            String::new(),
+        );
+        let run = started_run(candidate.resource_key.clone(), StartPhase::Executing);
+
+        let env = environment(&run, 1, &candidate, "http://127.0.0.1:7420");
+        assert_eq!(env["EVENT_KEY"], "cron:deploy");
+
+        let prompt = render_agent_prompt(
+            &opencode_playbook(&[]),
+            &candidate,
+            cycle_config(),
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert!(
+            prompt.contains("cron:deploy Nightly maintenance"),
+            "the prompt must use the same key: {prompt}"
         );
     }
 
