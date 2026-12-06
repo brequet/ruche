@@ -320,8 +320,8 @@ impl Clock for SystemClock {
 }
 
 /// Everything the Source poll loop needs for the Daemon's lifetime.
-struct Poller {
-    clock: Arc<SystemClock>,
+struct Poller<C> {
+    clock: Arc<C>,
     registry: Arc<SourceRegistry>,
     playbooks: Vec<Playbook>,
     store: SharedStore<SqliteStore>,
@@ -330,7 +330,10 @@ struct Poller {
     ruche_url: String,
 }
 
-impl Poller {
+impl<C> Poller<C>
+where
+    C: Clock + Send + Sync + 'static,
+{
     /// Poll the triggers that are due and run what their Sources surface.
     ///
     /// The loop wakes on a fixed tick, asks [`PollSchedule`] which triggers are
@@ -365,8 +368,13 @@ impl Poller {
     /// Poll every trigger due at `now`, then feed its Candidates to the
     /// orchestrator in order.
     ///
-    /// Polling one trigger at a time keeps a Source that is cooling down out of
-    /// the cycle, even when another trigger of the same Playbook is due.
+    /// The whole sweep is planned against one snapshot of [`PollSchedule`]
+    /// before any Source is called. Stamping while planning would let the first
+    /// Playbook claim a Source and starve every later Playbook of the same
+    /// namespace, even though each owns a distinct query. Each Source is
+    /// stamped with the instant its call is dispatched, not with the sweep
+    /// start, so a slow earlier trigger cannot compress the next interval.
+    ///
     /// Returns `false` when the stop signal arrived mid-sweep.
     async fn poll_due(
         &self,
@@ -374,24 +382,30 @@ impl Poller {
         now: u64,
         stop: &tokio::sync::watch::Receiver<bool>,
     ) -> bool {
-        for playbook in &self.playbooks {
-            if *stop.borrow() {
-                return false;
-            }
-            let name = playbook.name().to_owned();
-            // Triggers are cloned so the due list does not borrow the Playbook
-            // across the `.await` that polls its Sources.
-            let due: Vec<TriggerSpec> = schedule
-                .due_triggers(playbook, now, |source| self.registry.poll_interval(source))
-                .into_iter()
-                .cloned()
-                .collect();
+        let plan: Vec<(Playbook, Vec<TriggerSpec>)> = self
+            .playbooks
+            .iter()
+            .map(|playbook| {
+                let due = schedule
+                    .due_triggers(playbook, now, |source| self.registry.poll_interval(source))
+                    .into_iter()
+                    .cloned()
+                    .collect();
+                (playbook.clone(), due)
+            })
+            .collect();
 
-            for trigger in due {
+        for (playbook, triggers) in plan {
+            let name = playbook.name().to_owned();
+            for trigger in triggers {
                 if *stop.borrow() {
                     return false;
                 }
                 let source = trigger.source();
+                // The interval starts when the call is actually dispatched: a
+                // long Run of an earlier trigger may have delayed it.
+                schedule.mark_polled(source, self.clock.now_secs());
+
                 let candidates = {
                     let registry = Arc::clone(&self.registry);
                     let playbook = playbook.clone();
@@ -418,7 +432,7 @@ impl Poller {
                     if *stop.borrow() {
                         return false;
                     }
-                    self.run_cycle(playbook, candidate, &name).await;
+                    self.run_cycle(&playbook, candidate, &name).await;
                 }
             }
         }
@@ -522,17 +536,19 @@ impl PollSchedule {
 
     /// The triggers of `playbook` that may be polled at `now`.
     ///
-    /// A returned trigger's Source is marked as polled at `now`, so a Source
-    /// that fails is still retried no faster than its interval. Two triggers
-    /// of the same Source are both returned when that Source is due.
+    /// Read-only: the Daemon plans every Playbook against the same snapshot and
+    /// stamps each Source only when its call is dispatched with
+    /// [`Self::mark_polled`]. Mutating here would let the first Playbook of a
+    /// sweep claim a shared Source and starve every later Playbook that polls
+    /// the same namespace. Two triggers of the same Source are both returned
+    /// when that Source is due.
     fn due_triggers<'a>(
-        &mut self,
+        &self,
         playbook: &'a Playbook,
         now: u64,
         interval_of: impl Fn(&str) -> Option<DurationSpec>,
     ) -> Vec<&'a TriggerSpec> {
         let mut due = Vec::new();
-        let mut polled: Vec<&'static str> = Vec::new();
 
         for trigger in playbook.triggers() {
             let source = trigger.source();
@@ -545,16 +561,18 @@ impl PollSchedule {
             };
             if is_due {
                 due.push(trigger);
-                if !polled.contains(&source) {
-                    polled.push(source);
-                }
             }
         }
 
-        for source in polled {
-            self.last_polled.insert(source, now);
-        }
         due
+    }
+
+    /// Record that `source` was dispatched at `now`.
+    ///
+    /// Called immediately before the Source call, so a failing poll is still
+    /// retried no faster than its interval.
+    fn mark_polled(&mut self, source: &'static str, now: u64) {
+        self.last_polled.insert(source, now);
     }
 }
 
@@ -765,7 +783,7 @@ pub enum DaemonError {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
     use std::time::Instant;
 
     use super::*;
@@ -1052,11 +1070,29 @@ echo tick
     #[test]
     fn the_first_poll_of_every_source_is_immediate() {
         let playbook = parsed_playbook(MIXED_PLAYBOOK);
-        let mut schedule = PollSchedule::new();
+        let schedule = PollSchedule::new();
 
         let due = schedule.due_triggers(&playbook, 1_000, |_| Some(DurationSpec::from_secs(60)));
 
         assert_eq!(due_sources(&due), ["cron", "jira"]);
+    }
+
+    #[test]
+    fn planning_is_read_only_so_shared_sources_are_not_starved() {
+        let first = parsed_playbook(MIXED_PLAYBOOK);
+        let second = parsed_playbook(JIRA_PLAYBOOK);
+        let schedule = PollSchedule::new();
+        let interval = |_: &str| Some(DurationSpec::from_secs(60));
+
+        let first_due = schedule.due_triggers(&first, 1_000, interval);
+        let second_due = schedule.due_triggers(&second, 1_000, interval);
+
+        assert_eq!(due_sources(&first_due), ["cron", "jira"]);
+        assert_eq!(
+            due_sources(&second_due),
+            ["jira"],
+            "planning one Playbook must not claim Jira from the next one"
+        );
     }
 
     #[test]
@@ -1066,11 +1102,13 @@ echo tick
         let interval = |source: &str| (source == "jira").then(|| DurationSpec::from_secs(60));
 
         assert_eq!(schedule.due_triggers(&playbook, 1_000, interval).len(), 1);
+        schedule.mark_polled("jira", 1_000);
         assert!(
             schedule.due_triggers(&playbook, 1_059, interval).is_empty(),
             "59 s after the last poll, Jira is still cooling down"
         );
         assert_eq!(schedule.due_triggers(&playbook, 1_060, interval).len(), 1);
+        schedule.mark_polled("jira", 1_060);
         assert!(schedule.due_triggers(&playbook, 1_119, interval).is_empty());
         assert_eq!(schedule.due_triggers(&playbook, 1_120, interval).len(), 1);
     }
@@ -1082,6 +1120,7 @@ echo tick
         let interval = |source: &str| (source == "gitlab.mr").then(|| DurationSpec::from_secs(30));
 
         assert_eq!(schedule.due_triggers(&playbook, 1_000, interval).len(), 1);
+        schedule.mark_polled("gitlab.mr", 1_000);
         assert!(schedule.due_triggers(&playbook, 1_029, interval).is_empty());
         assert_eq!(schedule.due_triggers(&playbook, 1_030, interval).len(), 1);
     }
@@ -1093,6 +1132,7 @@ echo tick
         let interval = |_: &str| Some(crate::adapters::sources::cron::CRON_POLL_INTERVAL);
 
         assert_eq!(schedule.due_triggers(&playbook, 500, interval).len(), 1);
+        schedule.mark_polled("cron", 500);
         assert!(
             schedule.due_triggers(&playbook, 500, interval).is_empty(),
             "two ticks in the same second must not poll cron twice"
@@ -1113,15 +1153,19 @@ echo tick
             due_sources(&schedule.due_triggers(&playbook, 1_000, interval)),
             ["cron", "jira"]
         );
+        schedule.mark_polled("cron", 1_000);
+        schedule.mark_polled("jira", 1_000);
         assert_eq!(
             due_sources(&schedule.due_triggers(&playbook, 1_001, interval)),
             ["cron"],
             "Jira must not be polled while cron alone is due"
         );
+        schedule.mark_polled("cron", 1_001);
         assert_eq!(
             due_sources(&schedule.due_triggers(&playbook, 1_010, interval)),
             ["cron"]
         );
+        schedule.mark_polled("cron", 1_010);
         assert_eq!(
             due_sources(&schedule.due_triggers(&playbook, 1_060, interval)),
             ["cron", "jira"],
@@ -1135,6 +1179,7 @@ echo tick
         let mut schedule = PollSchedule::new();
 
         assert_eq!(schedule.due_triggers(&playbook, 1_000, |_| None).len(), 1);
+        schedule.mark_polled("jira", 1_000);
         assert_eq!(
             schedule.due_triggers(&playbook, 1_001, |_| None).len(),
             1,
@@ -1144,9 +1189,62 @@ echo tick
 
     // --- poller sweep -----------------------------------------------------
 
+    /// A clock the test and a Source can move forward explicitly.
+    #[derive(Debug)]
+    struct JumpingClock {
+        now: AtomicU64,
+    }
+
+    impl JumpingClock {
+        fn at(now: u64) -> Self {
+            Self {
+                now: AtomicU64::new(now),
+            }
+        }
+
+        /// Move forward to `now`, never backward.
+        fn advance_to(&self, now: u64) {
+            self.now.fetch_max(now, Ordering::Relaxed);
+        }
+    }
+
+    impl Clock for JumpingClock {
+        fn now_secs(&self) -> u64 {
+            self.now.load(Ordering::Relaxed)
+        }
+    }
+
     struct CountingSource {
         namespace: &'static str,
         polls: Arc<AtomicUsize>,
+        clock: Option<Arc<JumpingClock>>,
+        jump_to: u64,
+    }
+
+    impl CountingSource {
+        fn new(namespace: &'static str, polls: Arc<AtomicUsize>) -> Self {
+            Self {
+                namespace,
+                polls,
+                clock: None,
+                jump_to: 0,
+            }
+        }
+
+        /// A Source whose poll simulates a long Run by advancing the clock.
+        fn jumping(
+            namespace: &'static str,
+            polls: Arc<AtomicUsize>,
+            clock: Arc<JumpingClock>,
+            jump_to: u64,
+        ) -> Self {
+            Self {
+                namespace,
+                polls,
+                clock: Some(clock),
+                jump_to,
+            }
+        }
     }
 
     impl SourcePort for CountingSource {
@@ -1160,21 +1258,28 @@ echo tick
             _trigger: &TriggerSpec,
         ) -> Result<Vec<Candidate>, SourceError> {
             self.polls.fetch_add(1, Ordering::Relaxed);
+            if let Some(clock) = &self.clock {
+                clock.advance_to(self.jump_to);
+            }
             Ok(Vec::new())
         }
     }
 
-    fn counting_poller(
+    fn counting_poller<C>(
         directory: &TempDir,
+        clock: Arc<C>,
         registry: SourceRegistry,
-        playbook: &Playbook,
-    ) -> Poller {
+        playbooks: Vec<Playbook>,
+    ) -> Poller<C>
+    where
+        C: Clock + Send + Sync + 'static,
+    {
         let store: SharedStore<SqliteStore> =
             Arc::new(Mutex::new(SqliteStore::open(&directory.path).unwrap()));
         Poller {
-            clock: Arc::new(SystemClock),
+            clock,
             registry: Arc::new(registry),
-            playbooks: vec![playbook.clone()],
+            playbooks,
             store,
             config: Config::parse(CONFIG).unwrap(),
             state_dir: directory.path.join(".ruche"),
@@ -1182,28 +1287,71 @@ echo tick
         }
     }
 
+    fn named_cron_playbook(name: &str) -> Playbook {
+        parsed_playbook(&format!(
+            "---\nname: {name}\nrunner: shell\non:\n  - source: cron\n    schedule: \"* * * * * *\"\n---\necho tick\n"
+        ))
+    }
+
+    #[tokio::test]
+    async fn every_playbook_sharing_a_source_polls_on_the_first_sweep() {
+        let directory = TempDir::new();
+        let clock = Arc::new(JumpingClock::at(1_000));
+        let cron_polls = Arc::new(AtomicUsize::new(0));
+        let mut registry = SourceRegistry::new();
+        registry.register(
+            Box::new(CountingSource::new("cron", Arc::clone(&cron_polls))),
+            crate::adapters::sources::cron::CRON_POLL_INTERVAL,
+        );
+        let poller = counting_poller(
+            &directory,
+            Arc::clone(&clock),
+            registry,
+            vec![
+                named_cron_playbook("tick-one"),
+                named_cron_playbook("tick-two"),
+            ],
+        );
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+        let mut schedule = PollSchedule::new();
+
+        assert!(poller.poll_due(&mut schedule, 1_000, &stop).await);
+        assert_eq!(
+            cron_polls.load(Ordering::Relaxed),
+            2,
+            "both Playbooks share cron but each owns a distinct query"
+        );
+
+        clock.advance_to(1_001);
+        assert!(poller.poll_due(&mut schedule, 1_001, &stop).await);
+        assert_eq!(
+            cron_polls.load(Ordering::Relaxed),
+            4,
+            "both Playbooks remain due on the next second"
+        );
+    }
+
     #[tokio::test]
     async fn the_poller_submits_only_the_triggers_that_are_due() {
         let directory = TempDir::new();
-        let playbook = parsed_playbook(MIXED_PLAYBOOK);
+        let clock = Arc::new(JumpingClock::at(1_000));
         let cron_polls = Arc::new(AtomicUsize::new(0));
         let jira_polls = Arc::new(AtomicUsize::new(0));
         let mut registry = SourceRegistry::new();
         registry.register(
-            Box::new(CountingSource {
-                namespace: "cron",
-                polls: Arc::clone(&cron_polls),
-            }),
+            Box::new(CountingSource::new("cron", Arc::clone(&cron_polls))),
             crate::adapters::sources::cron::CRON_POLL_INTERVAL,
         );
         registry.register(
-            Box::new(CountingSource {
-                namespace: "jira",
-                polls: Arc::clone(&jira_polls),
-            }),
+            Box::new(CountingSource::new("jira", Arc::clone(&jira_polls))),
             DurationSpec::from_secs(60),
         );
-        let poller = counting_poller(&directory, registry, &playbook);
+        let poller = counting_poller(
+            &directory,
+            Arc::clone(&clock),
+            registry,
+            vec![parsed_playbook(MIXED_PLAYBOOK)],
+        );
         let (_stop_tx, stop) = tokio::sync::watch::channel(false);
         let mut schedule = PollSchedule::new();
         let counts = || {
@@ -1220,14 +1368,65 @@ echo tick
             "the first poll of both Sources is immediate"
         );
 
+        clock.advance_to(1_001);
         assert!(poller.poll_due(&mut schedule, 1_001, &stop).await);
         assert_eq!(counts(), (2, 1), "Jira is cooling down, so only cron polls");
 
+        clock.advance_to(1_060);
         assert!(poller.poll_due(&mut schedule, 1_060, &stop).await);
         assert_eq!(
             counts(),
             (3, 2),
             "Jira is polled again once its interval elapsed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_clock_jump_during_a_sweep_does_not_re_poll_a_source_early() {
+        let directory = TempDir::new();
+        let clock = Arc::new(JumpingClock::at(1_000));
+        let cron_polls = Arc::new(AtomicUsize::new(0));
+        let jira_polls = Arc::new(AtomicUsize::new(0));
+        let mut registry = SourceRegistry::new();
+        // Polling cron stands in for the long Run of an earlier trigger: the
+        // wall clock jumps five minutes before Jira is dispatched.
+        registry.register(
+            Box::new(CountingSource::jumping(
+                "cron",
+                Arc::clone(&cron_polls),
+                Arc::clone(&clock),
+                1_300,
+            )),
+            crate::adapters::sources::cron::CRON_POLL_INTERVAL,
+        );
+        registry.register(
+            Box::new(CountingSource::new("jira", Arc::clone(&jira_polls))),
+            DurationSpec::from_secs(60),
+        );
+        let poller = counting_poller(
+            &directory,
+            Arc::clone(&clock),
+            registry,
+            vec![parsed_playbook(MIXED_PLAYBOOK)],
+        );
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+        let mut schedule = PollSchedule::new();
+        let counts = || {
+            (
+                cron_polls.load(Ordering::Relaxed),
+                jira_polls.load(Ordering::Relaxed),
+            )
+        };
+
+        assert!(poller.poll_due(&mut schedule, 1_000, &stop).await);
+        assert_eq!(counts(), (1, 1));
+
+        clock.advance_to(1_301);
+        assert!(poller.poll_due(&mut schedule, 1_301, &stop).await);
+        assert_eq!(
+            counts(),
+            (2, 1),
+            "Jira measures its interval from its dispatch at 1_300, not the sweep start"
         );
     }
 }

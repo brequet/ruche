@@ -118,6 +118,19 @@ where
         result
     }
 
+    fn latest_audit(
+        &self,
+        playbook: &str,
+        key: &ResourceKey,
+    ) -> Result<Option<TriggerAudit>, StoreError> {
+        let store = self
+            .lock()
+            .map_err(|_| StoreError::backend("store lock poisoned"))?;
+        let result = store.latest_audit(playbook, key);
+        drop(store);
+        result
+    }
+
     fn save_correlation(&mut self, correlation: &Correlation) -> Result<(), StoreError> {
         let mut store = self
             .lock()
