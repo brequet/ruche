@@ -809,7 +809,16 @@ echo deployed
         daemon.shutdown().unwrap();
 
         assert!(options.state_dir.join(LOCK_FILE).is_file());
-        assert!(std::net::TcpStream::connect((DEFAULT_HOST, port)).is_err());
+        // The listener socket may take a moment to disappear after the serving
+        // task returns; poll instead of racing the kernel on the same tick.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while std::net::TcpStream::connect((DEFAULT_HOST, port)).is_ok() {
+            assert!(
+                Instant::now() < deadline,
+                "the daemon kept accepting connections on port {port} after shutdown"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
