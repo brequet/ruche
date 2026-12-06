@@ -412,7 +412,7 @@ impl Poller {
         let resource_key = candidate.resource_key.to_string();
         let mut store = Arc::clone(&self.store);
         let mut shell = ShellRunner::under(&self.state_dir);
-        let mut execution = OpenCodeAdapter::under(&self.state_dir);
+        let mut execution = OpenCodeAdapter::new("opencode");
         let clock = Arc::clone(&self.clock);
         let config = self.config.clone();
         let playbook = playbook.clone();
