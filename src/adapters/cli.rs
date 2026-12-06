@@ -4,16 +4,16 @@
 //! `runs` and `run-summary` are short-lived clients that call the Daemon HTTP
 //! API through `$RUCHE_URL`.
 
-use std::fs;
-use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use thiserror::Error;
 
+use crate::adapters::LoadError;
 use crate::adapters::api::RunDto;
 use crate::adapters::daemon::{self, ServeOptions};
 use crate::adapters::http_client::HttpClient;
+use crate::adapters::loader;
 use crate::adapters::preview::{self, PreviewOptions};
 use crate::domain::{Config, Playbook, ResourceKey, RunId};
 
@@ -69,7 +69,7 @@ enum Command {
         #[arg(long, default_value_t = crate::adapters::api::DEFAULT_PORT)]
         port: u16,
     },
-    /// Record a Correlation between two resources.
+    /// Link two resources with a Correlation.
     Link {
         /// Pointing resource key (defaults to `$RUCHE_RESOURCE_KEY` when omitted).
         #[arg(long)]
@@ -78,7 +78,7 @@ enum Command {
         #[arg(required = true, num_args = 1..=2, value_name = "RESOURCE_KEY")]
         keys: Vec<String>,
     },
-    /// List Runs recorded by the Daemon.
+    /// List Runs stored by the Daemon, one concise row each.
     Runs {
         /// Only Runs for one ResourceKey.
         #[arg(long)]
@@ -87,7 +87,7 @@ enum Command {
         #[arg(long)]
         playbook: Option<String>,
     },
-    /// Print one Run in detail.
+    /// Print one Run in detail, including its Harness session and usage.
     RunSummary {
         /// Run identifier.
         run_id: String,
@@ -99,12 +99,6 @@ enum SchemaTarget {
     /// JSON Schema of a Markdown Playbook's YAML frontmatter.
     Playbook,
     /// JSON Schema of config.yaml.
-    Config,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Playbook,
     Config,
 }
 
@@ -164,23 +158,14 @@ fn print_schema(target: SchemaTarget) -> Result<(), CliError> {
 }
 
 fn validate(paths: &[PathBuf]) -> Result<(), CliError> {
-    let mut files = Vec::new();
-    for path in paths {
-        collect(path, &mut files)?;
-    }
-    files.sort();
-    files.dedup();
-
-    if files.is_empty() {
-        return Err(CliError::NoFiles);
-    }
+    let outcomes = loader::check(paths)?;
 
     let mut failures = 0usize;
-    for file in &files {
-        match check(file) {
-            Ok(()) => println!("ok    {}", file.display()),
-            Err(message) => {
-                eprintln!("fail  {}: {message}", file.display());
+    for outcome in outcomes {
+        match outcome.result {
+            Ok(()) => println!("ok    {}", outcome.path.display()),
+            Err(error) => {
+                eprintln!("fail  {}: {error}", outcome.path.display());
                 failures += 1;
             }
         }
@@ -295,102 +280,12 @@ fn format_run_summary(run: &RunDto) -> String {
     )
 }
 
-fn collect(path: &Path, files: &mut Vec<PathBuf>) -> Result<(), CliError> {
-    let metadata = fs::metadata(path).map_err(|source| CliError::Read {
-        path: path.to_path_buf(),
-        source,
-    })?;
-
-    if metadata.is_file() {
-        files.push(path.to_path_buf());
-        return Ok(());
-    }
-
-    if !metadata.is_dir() {
-        return Err(CliError::UnsupportedPath {
-            path: path.to_path_buf(),
-        });
-    }
-
-    let entries = fs::read_dir(path).map_err(|source| CliError::Read {
-        path: path.to_path_buf(),
-        source,
-    })?;
-
-    for entry in entries {
-        let entry = entry.map_err(|source| CliError::Read {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        let child = entry.path();
-        let name = entry.file_name();
-        if name.to_string_lossy().starts_with('.') {
-            continue;
-        }
-        let file_type = entry.file_type().map_err(|source| CliError::Read {
-            path: child.clone(),
-            source,
-        })?;
-        if file_type.is_symlink() {
-            continue;
-        }
-        if file_type.is_dir() {
-            collect(&child, files)?;
-        } else if kind_of(&child).is_some() {
-            files.push(child);
-        }
-    }
-
-    Ok(())
-}
-
-fn check(path: &Path) -> Result<(), String> {
-    let Some(kind) = kind_of(path) else {
-        return Err("expected a `.md` Playbook or a `config.yaml`".to_owned());
-    };
-    let content = fs::read_to_string(path).map_err(|error| error.to_string())?;
-    match kind {
-        Kind::Playbook => Playbook::parse(&content)
-            .map(|_| ())
-            .map_err(|error| error.to_string()),
-        Kind::Config => Config::parse(&content)
-            .map(|_| ())
-            .map_err(|error| error.to_string()),
-    }
-}
-
-fn kind_of(path: &Path) -> Option<Kind> {
-    let name = path.file_name()?.to_str()?;
-    if name == "config.yaml" || name == "config.yml" {
-        return Some(Kind::Config);
-    }
-    if path.extension().is_some_and(|extension| extension == "md") {
-        return Some(Kind::Playbook);
-    }
-    None
-}
-
 /// Why a CLI subcommand failed.
 #[derive(Debug, Error)]
 pub enum CliError {
-    /// A path could not be read.
-    #[error("cannot read `{path}`: {source}")]
-    Read {
-        /// The offending path.
-        path: PathBuf,
-        /// The underlying I/O error.
-        #[source]
-        source: io::Error,
-    },
-    /// A path was neither a file nor a directory.
-    #[error("`{path}` is neither a file nor a directory")]
-    UnsupportedPath {
-        /// The offending path.
-        path: PathBuf,
-    },
-    /// No checkable file was found.
-    #[error("no `.md` Playbook or `config.yaml` found in the given paths")]
-    NoFiles,
+    /// A path or input selected by an offline command could not be loaded.
+    #[error(transparent)]
+    Load(#[from] LoadError),
     /// At least one file failed validation.
     #[error("{failures} file(s) failed validation")]
     ValidationFailed {

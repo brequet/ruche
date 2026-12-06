@@ -7,6 +7,7 @@ pub mod cli;
 pub mod daemon;
 pub mod http;
 pub mod http_client;
+pub(crate) mod loader;
 pub mod lockfile;
 pub mod opencode;
 pub mod preview;
@@ -17,3 +18,5 @@ mod subprocess;
 #[cfg(test)]
 mod test_support;
 mod workspace;
+
+pub use loader::LoadError;
