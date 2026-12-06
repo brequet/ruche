@@ -66,7 +66,8 @@ pub struct TemplateVars {
 /// the glossary's `Candidate` term.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CandidateVars {
-    /// Canonical ResourceKey, inserted at `{{event.key}}`.
+    /// Human-facing key from the Source payload, falling back to the canonical
+    /// ResourceKey, inserted at `{{event.key}}`.
     pub key: String,
     /// Human-readable title, inserted at `{{event.title}}`.
     pub title: Option<String>,

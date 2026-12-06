@@ -894,6 +894,7 @@ mod tests {
 
         let error = store.get_run(&RunId::new("run-1").unwrap()).unwrap_err();
         assert!(matches!(error, StoreError::Corrupt(_)), "{error:?}");
+        assert!(error.to_string().contains("run-1"), "{error}");
 
         store
             .connection
@@ -904,6 +905,28 @@ mod tests {
             .unwrap();
         let error = store.get_run(&RunId::new("run-1").unwrap()).unwrap_err();
         assert!(matches!(error, StoreError::Corrupt(_)), "{error:?}");
+        assert!(error.to_string().contains("run-1"), "{error}");
+
+        // Listing decodes rows through the same fallible restore path.
+        let error = store.list_runs(None, None).unwrap_err();
+        assert!(matches!(error, StoreError::Corrupt(_)), "{error:?}");
+    }
+
+    #[test]
+    fn an_unknown_stored_runner_is_reported_as_corrupt() {
+        let mut store = SqliteStore::in_memory().unwrap();
+        store.save_run(&active("run-1")).unwrap();
+        store
+            .connection
+            .execute(
+                "UPDATE runs SET runner_kind = 'telepathy' WHERE id = 'run-1'",
+                [],
+            )
+            .unwrap();
+
+        let error = store.get_run(&RunId::new("run-1").unwrap()).unwrap_err();
+        assert!(matches!(error, StoreError::Corrupt(_)), "{error:?}");
+        assert!(error.to_string().contains("telepathy"), "{error}");
     }
 
     #[test]

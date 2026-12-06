@@ -25,7 +25,9 @@ use serde_json::json;
 use ruche::adapters::sources::configured_registry;
 use ruche::adapters::sqlite::SqliteStore;
 use ruche::app::{Clock, StorePort};
-use ruche::domain::{Config, Playbook, Run, RunId, RunSpec, RunState, RunnerKind};
+use ruche::domain::{
+    Config, Playbook, Run, RunId, RunSpec, RunState, RunnerKind, StateFingerprint,
+};
 
 struct TempDir {
     path: PathBuf,
@@ -247,6 +249,10 @@ Reasons: {{event.reasons}}
         .iter()
         .find(|candidate| candidate.resource_key.to_string() == "jira:SAM-1")
         .expect("the mock returned SAM-1");
+    let other = candidates
+        .iter()
+        .find(|candidate| candidate.resource_key.to_string() == "jira:SAM-2")
+        .expect("the mock returned SAM-2");
     {
         let mut store = SqliteStore::open(&state_dir).unwrap();
         store
@@ -266,6 +272,30 @@ Reasons: {{event.reasons}}
                     RunState::Succeeded {
                         ended_at: 200,
                         summary: Some("seeded".to_owned()),
+                    },
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        // A Run of another Playbook, on a different fingerprint: the decision
+        // stays FIRE, but Hydration must still show it in SAM-2's prompt.
+        store
+            .save_run(
+                &Run::restore(
+                    RunSpec {
+                        id: RunId::new("run-other").unwrap(),
+                        playbook: "maintain-ticket",
+                        runner_kind: RunnerKind::Opencode,
+                        harness_session_id: None,
+                        resource_key: other.resource_key.clone(),
+                        state_fingerprint: StateFingerprint::new("fp-other").unwrap(),
+                        started_at: 150,
+                        tokens: None,
+                        cost: None,
+                    },
+                    RunState::Succeeded {
+                        ended_at: 160,
+                        summary: Some("seeded elsewhere".to_owned()),
                     },
                 )
                 .unwrap(),
@@ -291,6 +321,7 @@ Reasons: {{event.reasons}}
         "candidate: jira:SAM-2",
         "decision: FIRE (attempt 1)",
         "prompt: ",
+        "## Source context",
         "# Implement SAM-1",
         "# Implement SAM-2",
     ] {
@@ -299,6 +330,14 @@ Reasons: {{event.reasons}}
             "missing `{expected}` in:\n{stdout}"
         );
     }
+    assert!(
+        !stdout.contains("# Implement jira:SAM-1"),
+        "`event.key` must not render the canonical ResourceKey:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("- run-other (maintain-ticket): succeeded, started 150, ended 160"),
+        "Hydration must include another Playbook's Run for the resource:\n{stdout}"
+    );
     assert!(
         stdout.contains("characters"),
         "the prompt line must include a character count:\n{stdout}"

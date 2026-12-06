@@ -141,8 +141,11 @@ fn report_playbook(
         println!("    decision: {}", format_decision(&decision, now));
 
         if show_prompt && playbook.runner() == RunnerKind::Opencode {
+            // The decision is Playbook-scoped, but Hydration sees every Run of
+            // the resource, whichever Playbook produced it.
+            let prompt_runs = history.runs_for_resource(candidate)?;
             let correlations = history.correlations_for(candidate)?;
-            match render_agent_prompt(playbook, candidate, config, &runs, &correlations) {
+            match render_agent_prompt(playbook, candidate, config, &prompt_runs, &correlations) {
                 Ok(prompt) => {
                     println!("    prompt: {} characters", prompt.chars().count());
                     for line in prompt.lines() {
@@ -253,6 +256,13 @@ impl History {
     fn runs_for(&self, playbook: &str, candidate: &Candidate) -> Result<Vec<Run>, StoreError> {
         match &self.store {
             Some(store) => store.list_runs_for_resource(playbook, &candidate.resource_key),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn runs_for_resource(&self, candidate: &Candidate) -> Result<Vec<Run>, StoreError> {
+        match &self.store {
+            Some(store) => store.list_runs(None, Some(&candidate.resource_key)),
             None => Ok(Vec::new()),
         }
     }

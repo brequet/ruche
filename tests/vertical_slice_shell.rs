@@ -87,6 +87,20 @@ impl ExecutionPort for NoHarness {
     }
 }
 
+const TEMPLATE_PLAYBOOK: &str = r#"---
+name: templated-ticket
+runner: shell
+on:
+  - source: jira
+    jql: "project = SAM"
+workspace_template: "__TEMPLATE__"
+hooks:
+  before: test "$(cat marker.txt)" = "seeded-by-template" && cp marker.txt before-marker.txt
+---
+test "$(cat marker.txt)" = "seeded-by-template"
+echo "template seen"
+"#;
+
 struct TempDir {
     path: PathBuf,
 }
@@ -316,6 +330,54 @@ fn a_shell_playbook_succeeds_once_and_skips_until_the_fingerprint_changes() {
 
     drop(lock);
     assert!(ruche_dir.join("ruche.lock").is_file());
+}
+
+#[test]
+fn a_before_hook_sees_the_workspace_template_before_the_body() {
+    let temp = TempDir::new();
+    let ruche_dir = temp.path.join(".ruche");
+    let template_dir = temp.path.join("template");
+    fs::create_dir_all(&template_dir).unwrap();
+    fs::write(template_dir.join("marker.txt"), "seeded-by-template\n").unwrap();
+
+    let _lock = RucheLock::acquire(&ruche_dir).unwrap();
+    let mut store = SqliteStore::open(&ruche_dir).unwrap();
+    let mut shell = ShellRunner::under(&ruche_dir);
+    let playbook =
+        Playbook::parse(&TEMPLATE_PLAYBOOK.replace("__TEMPLATE__", template_dir.to_str().unwrap()))
+            .unwrap();
+    let candidate = jira_candidate("fp-1");
+    let config = config();
+    let clock = FakeClock::advancing(1_000, 50);
+
+    let outcome = evaluate_and_run_playbook(
+        &mut store,
+        &mut shell,
+        &mut NoHarness,
+        &clock,
+        &request(&playbook, &candidate, &config, "run-1"),
+    )
+    .unwrap();
+
+    let CycleOutcome::Finished(run) = outcome else {
+        panic!("expected the templated cycle to run, got {outcome:?}");
+    };
+    assert!(
+        matches!(run.state(), RunState::Succeeded { .. }),
+        "the before hook must see the seeded template, got {:?}",
+        run.state()
+    );
+
+    let workspace = ruche_dir.join("runs/run-1");
+    assert_eq!(
+        fs::read_to_string(workspace.join("marker.txt")).unwrap(),
+        "seeded-by-template\n"
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.join("before-marker.txt")).unwrap(),
+        "seeded-by-template\n",
+        "the before hook must read the template marker"
+    );
 }
 
 #[test]
