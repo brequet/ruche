@@ -16,7 +16,7 @@ use crate::app::{
 };
 use crate::domain::RunId;
 
-use super::subprocess::{Completion, Process};
+use super::subprocess::{Completion, Process, deadline_after};
 
 /// Directory of per-Run Workspaces inside `.ruche/`.
 pub const RUNS_DIR: &str = "runs";
@@ -87,7 +87,7 @@ impl ShellPort for ShellRunner {
 
         let timeout = Duration::from_secs(command.timeout.as_secs());
         let started = Instant::now();
-        let deadline = started.checked_add(timeout).unwrap_or(started);
+        let deadline = deadline_after(started, timeout);
         match process.wait_until(deadline) {
             Ok(Completion::Exited(status)) => {
                 let stdout = process.stdout();

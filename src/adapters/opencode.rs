@@ -23,7 +23,7 @@ use crate::app::{
 };
 use crate::domain::RunId;
 
-use super::subprocess::{Completion, POLL_INTERVAL, Process};
+use super::subprocess::{Completion, POLL_INTERVAL, Process, deadline_after};
 
 /// Where a Harness' standard output is spooled inside its Workspace.
 const STDOUT_FILE: &str = ".ruche.opencode.stdout";
@@ -39,9 +39,9 @@ const STDERR_TAIL: usize = 400;
 
 /// Executes agent prompts through the `opencode` Harness.
 ///
-/// One adapter owns the running executions of a daemon lifetime. A Run can be
-/// started, waited for and cancelled; an execution that is never waited for is
-/// stopped when the adapter is dropped.
+/// An adapter owns the executions it has started; the daemon builds one per
+/// cycle. A Run can be started, waited for and cancelled; an execution that is
+/// never waited for is stopped when the adapter is dropped.
 #[derive(Debug)]
 pub struct OpenCodeAdapter {
     binary: PathBuf,
@@ -73,11 +73,6 @@ impl OpenCodeAdapter {
             }
         };
 
-        // A second start for the same Run replaces the first rather than
-        // dropping a live child on the floor.
-        if let Some(mut previous) = self.running.remove(run) {
-            previous.process.shutdown();
-        }
         self.running.insert(
             run.clone(),
             Running {
@@ -100,13 +95,20 @@ impl Drop for OpenCodeAdapter {
 
 impl ExecutionPort for OpenCodeAdapter {
     fn start(&mut self, request: ExecutionRequest<'_>) -> Result<ExecutionHandle, ExecutionError> {
+        // The spools are truncated before the new process starts, so retire a
+        // previous execution (usually a retained cancelled one) first: shutting
+        // it down afterwards would remove the new execution's spools.
+        if let Some(mut previous) = self.running.remove(request.run) {
+            previous.process.shutdown();
+        }
+
         let workspace = request.workspace.path();
         fs::create_dir_all(workspace)
             .map_err(|error| start_error("cannot create the workspace", &error))?;
 
         let timeout = Duration::from_secs(request.timeout.as_secs());
         let started = Instant::now();
-        let deadline = started.checked_add(timeout).unwrap_or(started);
+        let deadline = deadline_after(started, timeout);
         let mut process = Process::spawn(
             harness_command(&self.binary, request, workspace),
             workspace,
@@ -216,7 +218,8 @@ impl ExecutionPort for OpenCodeAdapter {
     }
 }
 
-/// One Harness process still running, with everything `wait` needs after it.
+/// One Harness execution retained until `wait`, running or cancelled, with
+/// everything `wait` needs after it.
 #[derive(Debug)]
 struct Running {
     process: Process,
@@ -231,7 +234,7 @@ struct Report {
     summary: Option<String>,
     tokens: Option<u64>,
     cost: Option<f64>,
-    /// Text of an error stream line, if any. Any error stream line fails the
+    /// Text of a fatal error event, if any. Any error event fails the
     /// execution, even when the process exits with code 0.
     error: Option<String>,
 }
@@ -283,8 +286,8 @@ fn session_id_of_value(value: &Value) -> Option<String> {
 
 /// Turn the NDJSON stream lines into the outcome fields the Run records.
 ///
-/// Any error stream line fails the execution, whatever its `type`; the Run
-/// ends failed and the last resolved error text is kept.
+/// Any error event fails the execution; transient `retry` lines do not. The
+/// last resolved error text wins and the Run ends failed.
 fn parse_report(stdout: &str) -> Report {
     let mut report = Report::default();
 
@@ -300,7 +303,7 @@ fn parse_report(stdout: &str) -> Report {
         if let Some(session_id) = session_id_of_value(&value) {
             report.session_id = Some(session_id);
         }
-        if let Some(error) = reported_error(&value) {
+        if let Some(error) = fatal_error(&value) {
             report.error = Some(error);
         }
 
@@ -331,6 +334,26 @@ fn parse_report(stdout: &str) -> Report {
     }
 
     report
+}
+
+/// The text of a fatal error event, if this line is one.
+///
+/// `opencode` also emits `retry` lines carrying a transient error; those are
+/// not fatal. A fatal line is an `error` or `session.error` event, or any other
+/// line carrying a `part.error`.
+fn fatal_error(value: &Value) -> Option<String> {
+    let kind = value.get("type").and_then(Value::as_str);
+    let part_kind = value.pointer("/part/type").and_then(Value::as_str);
+    let is_error_event = matches!(kind, Some("error") | Some("session.error"));
+    let is_part_error = value.pointer("/part/error").is_some()
+        && kind != Some("retry")
+        && part_kind != Some("retry");
+
+    if is_error_event || is_part_error {
+        reported_error(value)
+    } else {
+        None
+    }
 }
 
 /// The first non-empty error text among the shapes `opencode` emits.
@@ -383,8 +406,8 @@ fn token_total(tokens: &Value) -> u64 {
 
 /// Turn the process exit and the reported error into the Run's status.
 ///
-/// Any error stream line fails the execution, even when the harness exits with
-/// code 0: its reported error decides a failure on its own.
+/// Any error event fails the execution, even when the harness exits with code
+/// 0: its reported error decides a failure on its own.
 fn exit_status(status: ExitStatus, stderr: &str, report: &Report) -> ExecutionStatus {
     if status.success() && report.error.is_none() {
         return ExecutionStatus::Succeeded;
@@ -399,15 +422,16 @@ fn exit_status(status: ExitStatus, stderr: &str, report: &Report) -> ExecutionSt
 fn exit_without_session(status: ExitStatus, stdout: &str, stderr: &str) -> ExecutionError {
     let report = parse_report(stdout);
     if status.success() {
+        let mut message = "the harness exited without a session id".to_owned();
         let stderr = stderr.trim();
-        let message = if stderr.is_empty() {
-            "the harness exited without a session id".to_owned()
-        } else {
-            format!(
-                "the harness exited without a session id: {}",
-                tail(stderr, STDERR_TAIL)
-            )
-        };
+        if !stderr.is_empty() {
+            message.push_str(": ");
+            message.push_str(&tail(stderr, STDERR_TAIL));
+        }
+        if let Some(error) = report.error.as_deref() {
+            message.push_str(": harness error: ");
+            message.push_str(error);
+        }
         ExecutionError::Start(message)
     } else {
         ExecutionError::Start(failure_message(
@@ -745,6 +769,69 @@ exit 0
     }
 
     #[test]
+    fn a_transient_retry_does_not_fail_the_execution() {
+        let temp = TempDir::new();
+        let mut adapter = adapter(
+            &temp,
+            r#"#!/bin/sh
+echo '{"type":"step_start","timestamp":1,"sessionID":"ses_1","part":{"type":"step-start"}}'
+echo '{"type":"retry","timestamp":2,"sessionID":"ses_1","error":{"type":"provider.rate-limit","message":"rate limited","status":429}}'
+echo '{"type":"text","timestamp":3,"sessionID":"ses_1","part":{"type":"text","text":"recovered"}}'
+echo '{"type":"step_finish","timestamp":4,"sessionID":"ses_1","part":{"type":"step-finish","tokens":{"total":77},"cost":0.5}}'
+exit 0
+"#,
+        );
+        let workspace = run_workspace(&temp);
+        let env = env();
+
+        let handle = adapter
+            .start(request(&workspace, "do it", &env, 10))
+            .unwrap();
+        let outcome = adapter.wait(&handle).unwrap();
+
+        assert_eq!(outcome.status, ExecutionStatus::Succeeded);
+        assert_eq!(outcome.harness_session_id, "ses_1");
+        assert_eq!(outcome.summary.as_deref(), Some("recovered"));
+        assert_eq!(outcome.tokens, Some(77));
+        assert_eq!(outcome.cost, Some(0.5));
+        assert!(!workspace.path().join(STDOUT_FILE).exists());
+        assert!(!workspace.path().join(STDERR_FILE).exists());
+    }
+
+    #[test]
+    fn only_error_events_are_fatal() {
+        let retry = serde_json::json!({
+            "type": "retry",
+            "error": {"message": "rate limited"}
+        });
+        assert_eq!(fatal_error(&retry), None);
+
+        let retry_part = serde_json::json!({
+            "type": "message.part.updated",
+            "part": {"type": "retry", "error": {"message": "rate limited"}}
+        });
+        assert_eq!(fatal_error(&retry_part), None);
+
+        let error = serde_json::json!({"type": "error", "error": {"message": "boom"}});
+        assert_eq!(fatal_error(&error).as_deref(), Some("boom"));
+
+        let session_error = serde_json::json!({
+            "type": "session.error",
+            "error": {"name": "ProviderAuthError"}
+        });
+        assert_eq!(
+            fatal_error(&session_error).as_deref(),
+            Some("ProviderAuthError")
+        );
+
+        let part_error = serde_json::json!({
+            "type": "message.part.updated",
+            "part": {"error": {"message": "part boom"}}
+        });
+        assert_eq!(fatal_error(&part_error).as_deref(), Some("part boom"));
+    }
+
+    #[test]
     fn error_text_falls_back_through_the_real_shapes() {
         let cases = [
             (
@@ -914,6 +1001,51 @@ sleep 5
         assert!(!workspace.path().join(STDERR_FILE).exists());
     }
 
+    #[test]
+    fn restarting_a_run_keeps_the_second_executions_usage() {
+        let temp = TempDir::new();
+        let mut adapter = adapter(
+            &temp,
+            r#"#!/bin/sh
+if [ -f first-run.txt ]; then
+  echo '{"type":"step_start","sessionID":"session-2"}'
+  echo '{"type":"text","part":{"text":"second run"}}'
+  echo '{"type":"step_finish","part":{"tokens":{"total":20},"cost":0.2}}'
+else
+  touch first-run.txt
+  echo '{"type":"step_start","sessionID":"session-1"}'
+  echo '{"type":"text","part":{"text":"first run"}}'
+  echo '{"type":"step_finish","part":{"tokens":{"total":10},"cost":0.1}}'
+  sleep 5
+fi
+"#,
+        );
+        let workspace = run_workspace(&temp);
+        let env = env();
+
+        let first = adapter
+            .start(request(&workspace, "first", &env, 10))
+            .unwrap();
+        let marker = workspace.path().join("first-run.txt");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !marker.exists() {
+            assert!(Instant::now() < deadline, "the first harness never started");
+            sleep(Duration::from_millis(10));
+        }
+        adapter.cancel(&first).unwrap();
+
+        let second = adapter
+            .start(request(&workspace, "second", &env, 10))
+            .unwrap();
+        let outcome = adapter.wait(&second).unwrap();
+
+        assert_eq!(outcome.status, ExecutionStatus::Succeeded);
+        assert_eq!(outcome.harness_session_id, "session-2");
+        assert_eq!(outcome.summary.as_deref(), Some("second run"));
+        assert_eq!(outcome.tokens, Some(20));
+        assert_eq!(outcome.cost, Some(0.2));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn cancelling_an_exited_harness_keeps_its_real_status() {
@@ -1049,6 +1181,33 @@ exit 0
         assert!(matches!(error, ExecutionError::Start(_)), "{error:?}");
         assert!(!workspace.path().join(STDOUT_FILE).exists());
         assert!(!workspace.path().join(STDERR_FILE).exists());
+    }
+
+    #[test]
+    fn reports_a_harness_error_when_it_exits_without_a_session_id() {
+        let temp = TempDir::new();
+        let mut adapter = adapter(
+            &temp,
+            r#"#!/bin/sh
+echo '{"type":"error","timestamp":1,"error":{"message":"model exploded"}}'
+exit 0
+"#,
+        );
+        let workspace = run_workspace(&temp);
+        let env = env();
+
+        let error = adapter
+            .start(request(&workspace, "do it", &env, 10))
+            .unwrap_err();
+
+        let ExecutionError::Start(message) = error else {
+            panic!("expected a start error, got {error:?}");
+        };
+        assert!(message.contains("without a session id"), "{message}");
+        assert!(
+            message.contains("harness error: model exploded"),
+            "{message}"
+        );
     }
 
     #[test]
