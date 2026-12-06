@@ -35,8 +35,6 @@ pub struct CycleRequest<'a> {
     pub playbook: &'a Playbook,
     /// The Candidate the engine decides on.
     pub candidate: &'a Candidate,
-    /// Limits taken from the Playbook configuration.
-    pub policy: TriggerPolicy,
     /// Configuration supplying the persona, repositories and default limits.
     pub config: &'a Config,
     /// Identity allocated for the Run this cycle may start.
@@ -269,13 +267,8 @@ where
     let has_active_run = store.has_active_run()?;
     let history =
         store.list_runs_for_resource(request.playbook.name(), &request.candidate.resource_key)?;
-    let decision = decide(
-        request.candidate,
-        request.policy,
-        now,
-        has_active_run,
-        &history,
-    );
+    let policy = TriggerPolicy::for_playbook(request.playbook, request.config);
+    let decision = decide(request.candidate, policy, now, has_active_run, &history);
 
     let attempt = match &decision {
         TriggerDecision::Fire { attempt } => *attempt,
@@ -1174,14 +1167,30 @@ mod tests {
         candidate: &'a Candidate,
         run_id: &str,
     ) -> CycleRequest<'a> {
+        request_with_config(playbook, candidate, run_id, cycle_config())
+    }
+
+    fn request_with_config<'a>(
+        playbook: &'a Playbook,
+        candidate: &'a Candidate,
+        run_id: &str,
+        config: &'a Config,
+    ) -> CycleRequest<'a> {
         CycleRequest {
             playbook,
             candidate,
-            policy: TriggerPolicy::new(3, 10, 0).unwrap(),
-            config: cycle_config(),
+            config,
             run_id: RunId::new(run_id).unwrap(),
             ruche_url: "http://127.0.0.1:7420",
         }
+    }
+
+    fn one_run_config() -> &'static Config {
+        static CONFIG: OnceLock<Config> = OnceLock::new();
+        CONFIG.get_or_init(|| {
+            Config::parse("identity:\n  persona: ruche-bot\nlimits:\n  max_runs_per_resource: 1\n")
+                .unwrap()
+        })
     }
 
     /// Drive a `shell` Playbook through the unified use case.
@@ -1726,11 +1735,8 @@ mod tests {
 
         // One Run is the whole budget, so every fingerprint below is skipped
         // for the same reason; only the observation changes.
-        let policy = TriggerPolicy::new(3, 1, 0).unwrap();
-        let mut first_request = request(&playbook, &first, "run-1");
-        first_request.policy = policy;
-        let mut second_request = request(&playbook, &second, "run-2");
-        second_request.policy = policy;
+        let first_request = request_with_config(&playbook, &first, "run-1", one_run_config());
+        let second_request = request_with_config(&playbook, &second, "run-2", one_run_config());
 
         let outcome = run_shell(
             &mut store,

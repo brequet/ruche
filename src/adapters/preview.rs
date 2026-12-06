@@ -114,15 +114,7 @@ fn report_playbook(
         return Ok(());
     }
 
-    let policy = TriggerPolicy::new(
-        playbook.max_attempts(),
-        config.limits().max_runs_per_resource(),
-        playbook
-            .cooldown()
-            .map(|cooldown| cooldown.as_secs())
-            .unwrap_or(0),
-    )
-    .map_err(|error| PreviewError::Policy(error.to_string()))?;
+    let policy = TriggerPolicy::for_playbook(playbook, config);
 
     let has_active_run = history.has_active_run();
     for candidate in &candidates {
@@ -374,9 +366,6 @@ pub enum PreviewError {
         /// Missing trigger namespaces.
         sources: String,
     },
-    /// The Playbook's trigger policy is unusable.
-    #[error("invalid trigger policy: {0}")]
-    Policy(String),
     /// At least one Playbook could not be polled.
     #[error("{playbooks} Playbook(s) could not be polled")]
     PollFailed {

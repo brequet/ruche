@@ -6,6 +6,7 @@
 pub mod hydration;
 pub mod orchestrator;
 pub mod ports;
+pub mod preview;
 
 pub use hydration::Hydration;
 pub use orchestrator::{
@@ -14,6 +15,7 @@ pub use orchestrator::{
 };
 pub use ports::{
     Clock, ExecutionError, ExecutionHandle, ExecutionOutcome, ExecutionPort, ExecutionRequest,
-    ExecutionStatus, IdGenerator, ShellCommand, ShellError, ShellOutcome, ShellPort, SourceError,
-    SourcePort, StoreError, StorePort, Workspace, WorkspaceError, WorkspacePort,
+    ExecutionStatus, ShellCommand, ShellError, ShellOutcome, ShellPort, SourceError, SourcePort,
+    StoreError, StorePort, Workspace, WorkspaceError, WorkspacePort,
 };
+pub use preview::{CandidatePreview, preview_candidates};

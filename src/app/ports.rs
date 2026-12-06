@@ -20,12 +20,6 @@ pub trait Clock {
     fn now_secs(&self) -> u64;
 }
 
-/// Source of unique Run identifiers.
-pub trait IdGenerator {
-    /// Allocate the identifier of the next Run.
-    fn next_run_id(&mut self) -> RunId;
-}
-
 /// Why the persistent store failed.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum StoreError {

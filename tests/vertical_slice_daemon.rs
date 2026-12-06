@@ -30,7 +30,6 @@ use ruche::app::{
 };
 use ruche::domain::{
     Candidate, Config, ResourceKey, RunId, RunState, StateFingerprint, TriggerDecision,
-    TriggerPolicy,
 };
 
 const CONFIG: &str = r#"identity:
@@ -188,7 +187,6 @@ fn the_daemon_http_api_and_cli_form_one_vertical_slice() {
         &CycleRequest {
             playbook: &playbook,
             candidate: &candidate,
-            policy: TriggerPolicy::new(playbook.max_attempts(), 10, 0).unwrap(),
             config: &config,
             run_id: RunId::new("run-1").unwrap(),
             ruche_url: &base_url,

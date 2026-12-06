@@ -23,7 +23,7 @@ use ruche::app::{
 };
 use ruche::domain::{
     Candidate, Config, Playbook, ResourceKey, RunId, RunState, RunnerKind, SkipReason,
-    StateFingerprint, TriggerDecision, TriggerPolicy,
+    StateFingerprint, TriggerDecision,
 };
 
 const CONFIG: &str = r#"identity:
@@ -175,7 +175,6 @@ fn request<'a>(
     CycleRequest {
         playbook,
         candidate,
-        policy: TriggerPolicy::new(playbook.max_attempts(), 10, 0).unwrap(),
         config,
         run_id: RunId::new(run_id).unwrap(),
         ruche_url: "http://127.0.0.1:7420",

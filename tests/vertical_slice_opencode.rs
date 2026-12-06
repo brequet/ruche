@@ -28,7 +28,6 @@ use ruche::adapters::shell::ShellRunner;
 use ruche::app::{Clock, CycleOutcome, CycleRequest, StorePort, evaluate_and_run_playbook};
 use ruche::domain::{
     Candidate, FailurePhase, Playbook, ResourceKey, RunId, RunState, StateFingerprint,
-    TriggerPolicy,
 };
 
 const CONFIG: &str = r#"identity:
@@ -294,7 +293,6 @@ fn cycle(fixture: &Fixture, execution: &mut OpenCodeAdapter, run_id: &str) -> Cy
         &CycleRequest {
             playbook: &playbook,
             candidate: &candidate,
-            policy: TriggerPolicy::new(playbook.max_attempts(), 10, 0).unwrap(),
             config: &config,
             run_id: RunId::new(run_id).unwrap(),
             ruche_url: &base_url,

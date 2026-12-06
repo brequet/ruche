@@ -17,7 +17,7 @@ use crate::adapters::shell::ShellRunner;
 use crate::adapters::sources::{SourceRegistry, configured_registry};
 use crate::adapters::sqlite::SqliteStore;
 use crate::app::{Clock, CycleRequest, evaluate_and_run_playbook, recover_on_startup};
-use crate::domain::{Candidate, Config, DurationSpec, Playbook, RunId, TriggerPolicy, TriggerSpec};
+use crate::domain::{Candidate, Config, DurationSpec, Playbook, RunId, TriggerSpec};
 
 /// How often the Daemon's polling loop wakes.
 ///
@@ -441,27 +441,9 @@ where
 
     /// Feed one Candidate to the orchestrator on a blocking thread.
     ///
-    /// A Candidate that cannot even be evaluated (bad policy or Run id
-    /// allocation) is logged and skipped rather than ending the loop.
+    /// A Candidate whose Run id cannot be allocated is logged and skipped
+    /// rather than ending the loop.
     async fn run_cycle(&self, playbook: &Playbook, candidate: Candidate, name: &str) {
-        let policy = match TriggerPolicy::new(
-            playbook.max_attempts(),
-            self.config.limits().max_runs_per_resource(),
-            playbook
-                .cooldown()
-                .map(|cooldown| cooldown.as_secs())
-                .unwrap_or(0),
-        ) {
-            Ok(policy) => policy,
-            Err(error) => {
-                eprintln!(
-                    "ruche: cannot evaluate {} for Playbook `{name}`: {error}",
-                    candidate.resource_key
-                );
-                return;
-            }
-        };
-
         let run_id = match next_run_id() {
             Ok(run_id) => run_id,
             Err(error) => {
@@ -483,7 +465,6 @@ where
             let request = CycleRequest {
                 playbook: &playbook,
                 candidate: &candidate,
-                policy,
                 config: &config,
                 run_id,
                 ruche_url: &ruche_url,

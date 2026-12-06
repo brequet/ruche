@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::candidate::Candidate;
+use super::config::Config;
+use super::playbook::Playbook;
 use super::run::{Run, RunState};
 
 /// Limits that bound how often a Playbook may fire for one resource.
@@ -54,6 +56,24 @@ impl TriggerPolicy {
     /// Minimum delay after the latest terminal Run.
     pub const fn cooldown_secs(self) -> u64 {
         self.cooldown_secs
+    }
+
+    /// The policy a Playbook declares under its configuration.
+    ///
+    /// Infallible by construction: [`Playbook::parse`] rejects a zero
+    /// `max_attempts`, and [`Config::parse`] rejects a zero
+    /// `max_runs_per_resource`, so the limits can never make progress
+    /// impossible. That keeps every caller from re-deriving them, and keeps
+    /// the Daemon and the read-only preview on the exact same policy.
+    pub fn for_playbook(playbook: &Playbook, config: &Config) -> Self {
+        Self {
+            max_attempts: playbook.max_attempts(),
+            max_runs_per_resource: config.limits().max_runs_per_resource(),
+            cooldown_secs: playbook
+                .cooldown()
+                .map(|cooldown| cooldown.as_secs())
+                .unwrap_or(0),
+        }
     }
 }
 
@@ -590,5 +610,24 @@ mod tests {
         assert_eq!(policy.max_attempts(), 2);
         assert_eq!(policy.max_runs_per_resource(), 5);
         assert_eq!(policy.cooldown_secs(), 30);
+    }
+
+    #[test]
+    fn for_playbook_reads_the_playbook_and_config_limits() {
+        let playbook = Playbook::parse(
+            "---\nname: deploy\nrunner: shell\n\
+             on:\n  - source: cron\n    schedule: \"0 * * * *\"\n\
+             max_attempts: 2\ncooldown: 90s\n---\necho hi\n",
+        )
+        .unwrap();
+        let config =
+            Config::parse("identity:\n  persona: bot\nlimits:\n  max_runs_per_resource: 5\n")
+                .unwrap();
+
+        let policy = TriggerPolicy::for_playbook(&playbook, &config);
+
+        assert_eq!(policy.max_attempts(), 2);
+        assert_eq!(policy.max_runs_per_resource(), 5);
+        assert_eq!(policy.cooldown_secs(), 90);
     }
 }
