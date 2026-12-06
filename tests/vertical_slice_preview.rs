@@ -25,9 +25,7 @@ use serde_json::json;
 use ruche::adapters::sources::configured_registry;
 use ruche::adapters::sqlite::SqliteStore;
 use ruche::app::{Clock, StorePort};
-use ruche::domain::{
-    Config, Playbook, Run, RunId, RunSpec, RunState, RunnerKind, StateFingerprint,
-};
+use ruche::domain::{Config, Playbook, Run, RunId, RunSpec, RunState, RunnerKind};
 
 struct TempDir {
     path: PathBuf,
@@ -277,8 +275,10 @@ Reasons: {{event.reasons}}
                 .unwrap(),
             )
             .unwrap();
-        // A Run of another Playbook, on a different fingerprint: the decision
-        // stays FIRE, but Hydration must still show it in SAM-2's prompt.
+        // A Run of another Playbook, on the same fingerprint as SAM-2: the
+        // decision stays FIRE because triggering is Playbook-scoped, while
+        // Hydration must still show the other Playbook's Run in the prompt. A
+        // resource-scoped decision would wrongly say AlreadySucceeded here.
         store
             .save_run(
                 &Run::restore(
@@ -288,7 +288,7 @@ Reasons: {{event.reasons}}
                         runner_kind: RunnerKind::Opencode,
                         harness_session_id: None,
                         resource_key: other.resource_key.clone(),
-                        state_fingerprint: StateFingerprint::new("fp-other").unwrap(),
+                        state_fingerprint: other.state_fingerprint.clone(),
                         started_at: 150,
                         tokens: None,
                         cost: None,
