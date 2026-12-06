@@ -25,7 +25,9 @@ use ruche::adapters::daemon::{RunningDaemon, ServeOptions};
 use ruche::adapters::http_client::HttpClient;
 use ruche::adapters::opencode::OpenCodeAdapter;
 use ruche::adapters::shell::ShellRunner;
-use ruche::app::{Clock, CycleOutcome, CycleRequest, StorePort, evaluate_and_run_playbook};
+use ruche::app::{
+    CancellationToken, Clock, CycleOutcome, CycleRequest, StorePort, evaluate_and_run_playbook,
+};
 use ruche::domain::{
     Candidate, FailurePhase, Playbook, ResourceKey, RunId, RunState, StateFingerprint,
 };
@@ -284,6 +286,7 @@ fn cycle(fixture: &Fixture, execution: &mut OpenCodeAdapter, run_id: &str) -> Cy
     let base_url = fixture.daemon.base_url().to_owned();
     let candidate = jira_candidate();
     let clock = FakeClock::advancing(1_000, 50);
+    let cancel = CancellationToken::new();
 
     evaluate_and_run_playbook(
         &mut store,
@@ -296,6 +299,7 @@ fn cycle(fixture: &Fixture, execution: &mut OpenCodeAdapter, run_id: &str) -> Cy
             config: &config,
             run_id: RunId::new(run_id).unwrap(),
             ruche_url: &base_url,
+            cancel: &cancel,
         },
     )
     .unwrap()

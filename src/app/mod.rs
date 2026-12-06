@@ -14,8 +14,8 @@ pub use orchestrator::{
     render_agent_prompt,
 };
 pub use ports::{
-    Clock, ExecutionError, ExecutionHandle, ExecutionOutcome, ExecutionPort, ExecutionRequest,
-    ExecutionStatus, ShellCommand, ShellError, ShellOutcome, ShellPort, SourceError, SourcePort,
-    StoreError, StorePort, Workspace, WorkspaceError, WorkspacePort,
+    CancellationToken, Clock, ExecutionError, ExecutionHandle, ExecutionOutcome, ExecutionPort,
+    ExecutionRequest, ExecutionStatus, ShellCommand, ShellError, ShellOutcome, ShellPort,
+    SourceError, SourcePort, StoreError, StorePort, Workspace, WorkspaceError, WorkspacePort,
 };
 pub use preview::{CandidatePreview, preview_candidates};

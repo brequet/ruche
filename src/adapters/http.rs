@@ -1,4 +1,4 @@
-//! `axum` HTTP server for the Daemon.
+//! `axum` HTTP listener for the Daemon.
 
 use std::sync::{Arc, Mutex};
 

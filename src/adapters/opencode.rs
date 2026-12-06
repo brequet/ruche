@@ -18,12 +18,12 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::app::{
-    ExecutionError, ExecutionHandle, ExecutionOutcome, ExecutionPort, ExecutionRequest,
-    ExecutionStatus,
+    CancellationToken, ExecutionError, ExecutionHandle, ExecutionOutcome, ExecutionPort,
+    ExecutionRequest, ExecutionStatus,
 };
 use crate::domain::RunId;
 
-use super::subprocess::{Completion, POLL_INTERVAL, Process, deadline_after};
+use super::subprocess::{POLL_INTERVAL, Process, WaitOutcome, deadline_after};
 
 /// Where a Harness' standard output is spooled inside its Workspace.
 const STDOUT_FILE: &str = ".ruche.opencode.stdout";
@@ -39,7 +39,7 @@ const STDERR_TAIL: usize = 400;
 
 /// Executes agent prompts through the `opencode` Harness.
 ///
-/// An adapter owns the executions it has started; the daemon builds one per
+/// An adapter owns the executions it has started; the Daemon builds one per
 /// cycle. A Run can be started, waited for and cancelled; an execution that is
 /// never waited for is stopped when the adapter is dropped.
 #[derive(Debug)]
@@ -64,6 +64,7 @@ impl OpenCodeAdapter {
         session_id: String,
         mut process: Process,
         deadline: Instant,
+        cancel: CancellationToken,
     ) -> Result<ExecutionHandle, ExecutionError> {
         let handle = match ExecutionHandle::new(run.clone(), session_id) {
             Ok(handle) => handle,
@@ -79,6 +80,7 @@ impl OpenCodeAdapter {
                 process,
                 deadline,
                 cancelled: false,
+                cancel,
             },
         );
         Ok(handle)
@@ -109,6 +111,10 @@ impl ExecutionPort for OpenCodeAdapter {
         let timeout = Duration::from_secs(request.timeout.as_secs());
         let started = Instant::now();
         let deadline = deadline_after(started, timeout);
+        let cancel = request.cancel.clone();
+        if cancel.is_cancelled() {
+            return Err(ExecutionError::Cancelled);
+        }
         let mut process = Process::spawn(
             harness_command(&self.binary, request, workspace),
             workspace,
@@ -120,13 +126,21 @@ impl ExecutionPort for OpenCodeAdapter {
         let mut buffer = String::new();
         let mut offset = 0;
         loop {
+            // A Daemon shutdown that lands before the Harness named its
+            // session leaves no handle to store: stop the process group and
+            // report a cancellation the orchestrator can record cleanly.
+            if cancel.is_cancelled() {
+                process.shutdown();
+                return Err(ExecutionError::Cancelled);
+            }
+
             if let Err(error) = process.read_stdout_growth(&mut offset, &mut buffer) {
                 process.shutdown();
                 return Err(start_error("cannot read the harness output", &error));
             }
 
             if let Some(session_id) = session_id_in_complete_lines(&buffer) {
-                return self.register(request.run, session_id, process, deadline);
+                return self.register(request.run, session_id, process, deadline, cancel);
             }
 
             match process.try_wait() {
@@ -135,7 +149,7 @@ impl ExecutionPort for OpenCodeAdapter {
                     // between two polls; read everything before giving up.
                     let stdout_text = process.stdout();
                     if let Some(session_id) = session_id_in_lines(&stdout_text) {
-                        return self.register(request.run, session_id, process, deadline);
+                        return self.register(request.run, session_id, process, deadline, cancel);
                     }
                     let stderr_text = process.stderr();
                     process.remove_spools();
@@ -161,7 +175,10 @@ impl ExecutionPort for OpenCodeAdapter {
             return Err(ExecutionError::Transport("no such execution".to_owned()));
         };
 
-        let completion = match running.process.wait_until(running.deadline) {
+        let completion = match running
+            .process
+            .wait_until_cancelled(running.deadline, || running.cancel.is_cancelled())
+        {
             Ok(completion) => completion,
             Err(error) => {
                 running.process.shutdown();
@@ -172,16 +189,20 @@ impl ExecutionPort for OpenCodeAdapter {
         };
 
         let report = parse_report(&running.process.stdout());
-        let status = if running.cancelled {
+        let cancelled = running.cancelled
+            || running.cancel.is_cancelled()
+            || matches!(completion, WaitOutcome::Cancelled);
+        let status = if cancelled {
             // A cancellation is a request: the Run ends Cancelled even if the
             // killed process has a status of its own.
             ExecutionStatus::Cancelled
         } else {
             match completion {
-                Completion::TimedOut => ExecutionStatus::TimedOut,
-                Completion::Exited(status) => {
+                WaitOutcome::TimedOut => ExecutionStatus::TimedOut,
+                WaitOutcome::Exited(status) => {
                     exit_status(status, &running.process.stderr(), &report)
                 }
+                WaitOutcome::Cancelled => ExecutionStatus::Cancelled,
             }
         };
         running.process.remove_spools();
@@ -225,6 +246,8 @@ struct Running {
     process: Process,
     deadline: Instant,
     cancelled: bool,
+    /// The cycle's cancellation flag, observed while waiting.
+    cancel: CancellationToken,
 }
 
 /// What the Harness stream lines described, independent of how the process ended.
@@ -568,12 +591,30 @@ mod tests {
         env: &'a BTreeMap<String, String>,
         timeout_secs: u64,
     ) -> ExecutionRequest<'a> {
+        static CANCEL: std::sync::OnceLock<CancellationToken> = std::sync::OnceLock::new();
+        request_with_token(
+            workspace,
+            prompt,
+            env,
+            timeout_secs,
+            CANCEL.get_or_init(CancellationToken::new),
+        )
+    }
+
+    fn request_with_token<'a>(
+        workspace: &'a Workspace,
+        prompt: &'a str,
+        env: &'a BTreeMap<String, String>,
+        timeout_secs: u64,
+        cancel: &'a CancellationToken,
+    ) -> ExecutionRequest<'a> {
         ExecutionRequest {
             run: run_id(),
             workspace,
             prompt,
             env,
             timeout: DurationSpec::from_secs(timeout_secs),
+            cancel,
         }
     }
 
@@ -954,6 +995,66 @@ sleep 5
         let outcome = adapter.wait(&handle).unwrap();
         assert_eq!(outcome.status, ExecutionStatus::Cancelled);
         assert_eq!(outcome.harness_session_id, "session-1");
+        assert!(!workspace.path().join(STDOUT_FILE).exists());
+        assert!(!workspace.path().join(STDERR_FILE).exists());
+    }
+
+    #[test]
+    fn a_cancelled_token_stops_the_harness_while_waiting() {
+        let temp = TempDir::new();
+        let mut adapter = adapter(
+            &temp,
+            r#"#!/bin/sh
+echo '{"type":"step_start","sessionID":"session-1"}'
+echo '{"type":"step_finish","part":{"tokens":{"total":12},"cost":0.25}}'
+sleep 30
+"#,
+        );
+        let workspace = run_workspace(&temp);
+        let env = env();
+        let cancel = CancellationToken::new();
+
+        let handle = adapter
+            .start(request_with_token(&workspace, "do it", &env, 60, &cancel))
+            .unwrap();
+        cancel.cancel();
+        let started = Instant::now();
+        let outcome = adapter.wait(&handle).unwrap();
+
+        assert_eq!(outcome.status, ExecutionStatus::Cancelled);
+        assert_eq!(outcome.harness_session_id, "session-1");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "a cancelled wait must not block for the harness timeout"
+        );
+        assert!(!workspace.path().join(STDOUT_FILE).exists());
+        assert!(!workspace.path().join(STDERR_FILE).exists());
+    }
+
+    #[test]
+    fn a_cancelled_token_aborts_the_session_id_wait() {
+        let temp = TempDir::new();
+        let mut adapter = adapter(&temp, "#!/bin/sh\nsleep 30\n");
+        let workspace = run_workspace(&temp);
+        let env = env();
+        let cancel = CancellationToken::new();
+        let canceller = cancel.clone();
+        let cancelling = std::thread::spawn(move || {
+            sleep(Duration::from_millis(100));
+            canceller.cancel();
+        });
+
+        let started = Instant::now();
+        let error = adapter
+            .start(request_with_token(&workspace, "do it", &env, 60, &cancel))
+            .unwrap_err();
+        cancelling.join().unwrap();
+
+        assert_eq!(error, ExecutionError::Cancelled);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "a cancelled start must not wait for a session id that never comes"
+        );
         assert!(!workspace.path().join(STDOUT_FILE).exists());
         assert!(!workspace.path().join(STDERR_FILE).exists());
     }

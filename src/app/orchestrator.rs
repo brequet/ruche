@@ -13,8 +13,9 @@ use thiserror::Error;
 
 use super::hydration::Hydration;
 use super::ports::{
-    Clock, ExecutionError, ExecutionPort, ExecutionRequest, ExecutionStatus, ShellCommand,
-    ShellOutcome, ShellPort, StoreError, StorePort, Workspace, WorkspaceError, WorkspacePort,
+    CancellationToken, Clock, ExecutionError, ExecutionPort, ExecutionRequest, ExecutionStatus,
+    ShellCommand, ShellOutcome, ShellPort, StoreError, StorePort, Workspace, WorkspaceError,
+    WorkspacePort,
 };
 use crate::domain::{
     ActivePhase, Candidate, CandidateVars, Config, DurationSpec, FailurePhase, Playbook, Run,
@@ -41,6 +42,8 @@ pub struct CycleRequest<'a> {
     pub run_id: RunId,
     /// Base URL of the local Daemon injected as `$RUCHE_URL` into every step.
     pub ruche_url: &'a str,
+    /// The cycle's cancellation flag, propagated to the Harness.
+    pub cancel: &'a CancellationToken,
 }
 
 /// What one cycle did.
@@ -409,6 +412,7 @@ where
         prompt: &prompt,
         env: target.env,
         timeout,
+        cancel: request.cancel,
     }) {
         Ok(handle) => handle,
         Err(ExecutionError::TimedOut) => {
@@ -422,6 +426,7 @@ where
                 FailurePhase::Runner,
             );
         }
+        Err(ExecutionError::Cancelled) => return end_cancelled(store, clock, run),
         Err(error) => {
             return end_failed(
                 store,
@@ -477,13 +482,10 @@ where
                     target,
                     FailurePhase::Runner,
                 ),
-                ExecutionStatus::Cancelled => {
-                    run.cancel(clock.now_secs())?;
-                    store.save_run(run)?;
-                    Ok(CycleOutcome::Finished(Box::new(run.clone())))
-                }
+                ExecutionStatus::Cancelled => end_cancelled(store, clock, run),
             }
         }
+        Err(ExecutionError::Cancelled) => end_cancelled(store, clock, run),
         Err(error) => end_failed(
             store,
             shell,
@@ -672,6 +674,21 @@ where
     run.timeout(clock.now_secs(), phase)?;
     store.save_run(run)?;
     run_after_failure(shell, request.playbook, target);
+    Ok(CycleOutcome::Finished(Box::new(run.clone())))
+}
+
+/// End a Run whose Harness was cancelled, without treating it as a failure.
+fn end_cancelled<S, C>(
+    store: &mut S,
+    clock: &C,
+    run: &mut Run,
+) -> Result<CycleOutcome, OrchestratorError>
+where
+    S: StorePort,
+    C: Clock,
+{
+    run.cancel(clock.now_secs())?;
+    store.save_run(run)?;
     Ok(CycleOutcome::Finished(Box::new(run.clone())))
 }
 
@@ -1040,6 +1057,13 @@ mod tests {
                 ..Self::default()
             }
         }
+
+        fn cancelled_at_start() -> Self {
+            Self {
+                start_error: Some(ExecutionError::Cancelled),
+                ..Self::default()
+            }
+        }
     }
 
     impl ExecutionPort for FakeExecution {
@@ -1176,12 +1200,14 @@ mod tests {
         run_id: &str,
         config: &'a Config,
     ) -> CycleRequest<'a> {
+        static CANCEL: OnceLock<CancellationToken> = OnceLock::new();
         CycleRequest {
             playbook,
             candidate,
             config,
             run_id: RunId::new(run_id).unwrap(),
             ruche_url: "http://127.0.0.1:7420",
+            cancel: CANCEL.get_or_init(CancellationToken::new),
         }
     }
 
@@ -2530,6 +2556,67 @@ mod tests {
         );
         assert_eq!(store.runs.first().and_then(Run::tokens), Some(1_500));
         assert_eq!(store.runs.first().and_then(Run::cost), Some(0.25));
+    }
+
+    #[test]
+    fn a_cancelled_start_ends_cancelled_without_after_failure() {
+        let playbook = opencode_playbook(&[("after_failure", "./after_failure.sh")]);
+        let candidate = candidate("fp-1");
+        let mut store = FakeStore::default();
+        let mut shell = FakeShell::default();
+        let mut execution = FakeExecution::cancelled_at_start();
+        let clock = FakeClock::advancing(100, 5);
+
+        let outcome = evaluate_and_run_playbook(
+            &mut store,
+            &mut shell,
+            &mut execution,
+            &clock,
+            &request(&playbook, &candidate, "run-1"),
+        )
+        .unwrap();
+
+        let CycleOutcome::Finished(run) = outcome else {
+            panic!("expected a finished run, got {outcome:?}");
+        };
+        assert_eq!(run.state(), &RunState::Cancelled { ended_at: 105 });
+        assert_eq!(run.harness_session_id(), None);
+        assert!(shell.scripts.is_empty());
+        assert_eq!(
+            store.runs.first().map(Run::state),
+            Some(&RunState::Cancelled { ended_at: 105 })
+        );
+        assert!(!store.runs.iter().any(|run| run.state().is_active()));
+    }
+
+    #[test]
+    fn a_cancelled_wait_ends_cancelled_without_after_failure() {
+        let playbook = opencode_playbook(&[("after_failure", "./after_failure.sh")]);
+        let candidate = candidate("fp-1");
+        let mut store = FakeStore::default();
+        let mut shell = FakeShell::default();
+        let mut execution = FakeExecution::with_outcomes([Err(ExecutionError::Cancelled)]);
+        let clock = FakeClock::advancing(100, 5);
+
+        let outcome = evaluate_and_run_playbook(
+            &mut store,
+            &mut shell,
+            &mut execution,
+            &clock,
+            &request(&playbook, &candidate, "run-1"),
+        )
+        .unwrap();
+
+        let CycleOutcome::Finished(run) = outcome else {
+            panic!("expected a finished run, got {outcome:?}");
+        };
+        assert_eq!(run.state(), &RunState::Cancelled { ended_at: 105 });
+        assert_eq!(run.harness_session_id(), Some("session-1"));
+        assert!(shell.scripts.is_empty());
+        assert_eq!(
+            store.runs.first().map(Run::state),
+            Some(&RunState::Cancelled { ended_at: 105 })
+        );
     }
 
     #[test]
