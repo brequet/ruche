@@ -77,14 +77,20 @@ pub(crate) fn load_playbook_selection(paths: &[PathBuf]) -> Result<Vec<Playbook>
             return Err(LoadError::UnsupportedPath { path: path.clone() });
         }
     }
+    // Selecting a file and its containing directory names the same Playbook
+    // twice; that is one selection, not a duplicate declaration.
+    files.sort();
+    files.dedup();
     deduplicate(load_playbook_files(&files)?)
 }
 
 /// Check every selected file offline, without resolving `$ENV_VAR`.
 ///
 /// Every file is reported even when another one is invalid, and duplicate
-/// Playbook names are rejected across the whole selection. A directory
-/// contributes its direct `*.md` Playbooks and `config.yaml`/`config.yml`.
+/// Playbook names are rejected across the whole selection. A directory is
+/// walked recursively (dotfiles and symlinks ignored), contributing every
+/// `*.md` Playbook and `config.yaml`/`config.yml`; `validate` must not miss a
+/// broken nested Playbook.
 ///
 /// # Errors
 ///
@@ -276,16 +282,23 @@ fn discover(paths: &[PathBuf]) -> Result<Vec<SelectedFile>, LoadError> {
         if !metadata.is_dir() {
             return Err(LoadError::UnsupportedPath { path: path.clone() });
         }
-        files.extend(
-            visible_children(path)?
-                .into_iter()
-                .filter(|child| child.file_type.is_file() && kind_of(&child.path).is_some())
-                .map(|child| SelectedFile { path: child.path }),
-        );
+        collect_checkable(path, &mut files)?;
     }
     files.sort_by(|left, right| left.path.cmp(&right.path));
     files.dedup_by(|left, right| left.path == right.path);
     Ok(files)
+}
+
+/// Walk `directory` recursively, collecting its checkable files.
+fn collect_checkable(directory: &Path, files: &mut Vec<SelectedFile>) -> Result<(), LoadError> {
+    for child in visible_children(directory)? {
+        if child.file_type.is_dir() {
+            collect_checkable(&child.path, files)?;
+        } else if child.file_type.is_file() && kind_of(&child.path).is_some() {
+            files.push(SelectedFile { path: child.path });
+        }
+    }
+    Ok(())
 }
 
 /// Load every Playbook file, keeping the path each one came from.
@@ -620,6 +633,36 @@ mod tests {
                 && error.contains(&first.display().to_string()),
             "unexpected message: {error}"
         );
+    }
+
+    #[test]
+    fn a_file_selected_with_its_directory_is_not_a_duplicate() {
+        let directory = TempDir::new();
+        let file = directory.write("a.md", &playbook("a"));
+
+        let playbooks = load_playbook_selection(&[file, directory.path.clone()]).unwrap();
+
+        let names: Vec<&str> = playbooks.iter().map(Playbook::name).collect();
+        assert_eq!(names, ["a"]);
+    }
+
+    #[test]
+    fn check_walks_nested_directories() {
+        let directory = TempDir::new();
+        directory.write("top.md", &playbook("top"));
+        directory.write(
+            "nested/broken.md",
+            "---\nname: broken\nrunner: shell\non: [\n---\n",
+        );
+
+        let outcomes = check(std::slice::from_ref(&directory.path)).unwrap();
+
+        assert_eq!(outcomes.len(), 2, "both the top and nested Playbooks");
+        let nested = outcomes
+            .iter()
+            .find(|outcome| outcome.path.ends_with("nested/broken.md"))
+            .expect("the nested Playbook was not checked");
+        assert!(nested.result.is_err());
     }
 
     #[test]

@@ -25,8 +25,9 @@ pub struct CandidatePreview {
 
 /// Evaluate `decide` for every Candidate of `playbook`, without writing.
 ///
-/// History and the execution slot are read once, against the same clock
-/// instant, so the report is a coherent snapshot. Prompts are rendered only
+/// The execution slot is read once and each Candidate's history is read
+/// against the same clock instant, so the report is a coherent snapshot.
+/// Prompts are rendered only
 /// for an `opencode` Playbook when `show_prompt` is set; their hydration spans
 /// every Run of the resource, whichever Playbook produced it.
 ///

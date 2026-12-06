@@ -26,7 +26,9 @@ Rust 2024, one Cargo package, three layers.
 
 `link`, `runs` and `run-summary` are CLI clients: they call the Daemon API
 through `$RUCHE_URL` and fail fast when it is down. `schema`, `validate` and
-`preview` run without a Daemon.
+`preview` run without a Daemon. On SIGINT/SIGTERM, `serve` cancels an in-flight
+Harness Run; shell hooks and `runner: shell` bodies still finish or reach their
+shell timeout.
 
 The toolchain is pinned in `rust-toolchain.toml`; the flake reads it.
 With direnv + nix-direnv (already enabled), `.envrc` loads the shell on `cd`;
@@ -66,7 +68,7 @@ sources:
 ```
 
 The token is never logged. `identity.persona` is required. In v1 the Daemon
-runs one Run at a time: `limits.max_concurrent_runs` must be `1` (a higher
+runs one Run at a time: `limits.max_concurrent_runs` must be `1` (any other
 value is rejected when the configuration is parsed), while
 `limits.max_runs_per_resource` defaults to `10` and is enforced by the trigger
 policy.
@@ -85,6 +87,8 @@ policy.
 - Playbook config: `$ENV_VAR` only. Hooks and shell runners: environment
   variables only, never `{{...}}`. Agent prompts: validated `{{...}}` only.
 - Parse, don't validate: an invalid Playbook must not exist in memory.
+- A Daemon shutdown records an in-flight Run as `Interrupted`, not `Cancelled`:
+  a stop is retryable, while `Cancelled` is reserved for a human decision.
 
 ## Vocabulary
 

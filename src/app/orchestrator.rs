@@ -426,7 +426,7 @@ where
                 FailurePhase::Runner,
             );
         }
-        Err(ExecutionError::Cancelled) => return end_cancelled(store, clock, run),
+        Err(ExecutionError::Cancelled) => return end_interrupted(store, clock, run),
         Err(error) => {
             return end_failed(
                 store,
@@ -482,10 +482,10 @@ where
                     target,
                     FailurePhase::Runner,
                 ),
-                ExecutionStatus::Cancelled => end_cancelled(store, clock, run),
+                ExecutionStatus::Cancelled => end_interrupted(store, clock, run),
             }
         }
-        Err(ExecutionError::Cancelled) => end_cancelled(store, clock, run),
+        Err(ExecutionError::Cancelled) => end_interrupted(store, clock, run),
         Err(error) => end_failed(
             store,
             shell,
@@ -677,8 +677,14 @@ where
     Ok(CycleOutcome::Finished(Box::new(run.clone())))
 }
 
-/// End a Run whose Harness was cancelled, without treating it as a failure.
-fn end_cancelled<S, C>(
+/// End a Run whose Harness was stopped by Daemon shutdown.
+///
+/// This is an interruption, not a human cancellation: the state records that
+/// the Daemon went away while the Run was active, so the same
+/// StateFingerprint may be retried and the interrupted Run consumes neither an
+/// Attempt nor Run budget. A deliberate human cancellation would use
+/// [`Run::cancel`] instead.
+fn end_interrupted<S, C>(
     store: &mut S,
     clock: &C,
     run: &mut Run,
@@ -687,7 +693,7 @@ where
     S: StorePort,
     C: Clock,
 {
-    run.cancel(clock.now_secs())?;
+    run.interrupt(clock.now_secs())?;
     store.save_run(run)?;
     Ok(CycleOutcome::Finished(Box::new(run.clone())))
 }
@@ -2525,7 +2531,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cancelled_execution_ends_cancelled_without_after_failure() {
+    fn a_cancelled_execution_interrupts_the_run_without_after_failure() {
         let playbook = opencode_playbook(&[("after_failure", "./after_failure.sh")]);
         let candidate = candidate("fp-1");
         let mut store = FakeStore::default();
@@ -2546,21 +2552,21 @@ mod tests {
         let CycleOutcome::Finished(run) = outcome else {
             panic!("expected a finished run, got {outcome:?}");
         };
-        assert_eq!(run.state(), &RunState::Cancelled { ended_at: 105 });
+        assert_eq!(run.state(), &RunState::Interrupted { ended_at: 105 });
         assert_eq!(run.harness_session_id(), Some("session-1"));
         assert_eq!(run.tokens(), Some(1_500));
         assert_eq!(run.cost(), Some(0.25));
         assert!(shell.scripts.is_empty());
         assert_eq!(
             store.runs.first().map(Run::state),
-            Some(&RunState::Cancelled { ended_at: 105 })
+            Some(&RunState::Interrupted { ended_at: 105 })
         );
         assert_eq!(store.runs.first().and_then(Run::tokens), Some(1_500));
         assert_eq!(store.runs.first().and_then(Run::cost), Some(0.25));
     }
 
     #[test]
-    fn a_cancelled_start_ends_cancelled_without_after_failure() {
+    fn a_cancelled_start_interrupts_the_run_without_after_failure() {
         let playbook = opencode_playbook(&[("after_failure", "./after_failure.sh")]);
         let candidate = candidate("fp-1");
         let mut store = FakeStore::default();
@@ -2580,18 +2586,18 @@ mod tests {
         let CycleOutcome::Finished(run) = outcome else {
             panic!("expected a finished run, got {outcome:?}");
         };
-        assert_eq!(run.state(), &RunState::Cancelled { ended_at: 105 });
+        assert_eq!(run.state(), &RunState::Interrupted { ended_at: 105 });
         assert_eq!(run.harness_session_id(), None);
         assert!(shell.scripts.is_empty());
         assert_eq!(
             store.runs.first().map(Run::state),
-            Some(&RunState::Cancelled { ended_at: 105 })
+            Some(&RunState::Interrupted { ended_at: 105 })
         );
         assert!(!store.runs.iter().any(|run| run.state().is_active()));
     }
 
     #[test]
-    fn a_cancelled_wait_ends_cancelled_without_after_failure() {
+    fn a_cancelled_wait_interrupts_the_run_without_after_failure() {
         let playbook = opencode_playbook(&[("after_failure", "./after_failure.sh")]);
         let candidate = candidate("fp-1");
         let mut store = FakeStore::default();
@@ -2611,12 +2617,12 @@ mod tests {
         let CycleOutcome::Finished(run) = outcome else {
             panic!("expected a finished run, got {outcome:?}");
         };
-        assert_eq!(run.state(), &RunState::Cancelled { ended_at: 105 });
+        assert_eq!(run.state(), &RunState::Interrupted { ended_at: 105 });
         assert_eq!(run.harness_session_id(), Some("session-1"));
         assert!(shell.scripts.is_empty());
         assert_eq!(
             store.runs.first().map(Run::state),
-            Some(&RunState::Cancelled { ended_at: 105 })
+            Some(&RunState::Interrupted { ended_at: 105 })
         );
     }
 

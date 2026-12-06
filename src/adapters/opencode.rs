@@ -189,9 +189,10 @@ impl ExecutionPort for OpenCodeAdapter {
         };
 
         let report = parse_report(&running.process.stdout());
-        let cancelled = running.cancelled
-            || running.cancel.is_cancelled()
-            || matches!(completion, WaitOutcome::Cancelled);
+        // Only a cancellation observed while the process was still running may
+        // rewrite its status. A token cancelled after a successful exit must
+        // not turn the work into an interruption.
+        let cancelled = running.cancelled || matches!(completion, WaitOutcome::Cancelled);
         let status = if cancelled {
             // A cancellation is a request: the Run ends Cancelled even if the
             // killed process has a status of its own.
@@ -1023,6 +1024,8 @@ sleep 30
 
         assert_eq!(outcome.status, ExecutionStatus::Cancelled);
         assert_eq!(outcome.harness_session_id, "session-1");
+        assert_eq!(outcome.tokens, Some(12));
+        assert_eq!(outcome.cost, Some(0.25));
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "a cancelled wait must not block for the harness timeout"
@@ -1203,6 +1206,63 @@ echo $$ > harness.pid
         assert_eq!(outcome.cost, Some(0.5));
         assert!(!workspace.path().join(STDOUT_FILE).exists());
         assert!(!workspace.path().join(STDERR_FILE).exists());
+    }
+
+    #[test]
+    fn a_token_cancelled_after_a_successful_exit_keeps_the_success() {
+        let temp = TempDir::new();
+        let mut adapter = adapter(
+            &temp,
+            r#"#!/bin/sh
+echo '{"type":"step_start","sessionID":"session-1"}'
+echo '{"type":"text","part":{"text":"finished"}}'
+echo '{"type":"step_finish","part":{"tokens":{"total":9},"cost":0.5}}'
+echo $$ > harness.pid
+"#,
+        );
+        let workspace = run_workspace(&temp);
+        let env = env();
+        let cancel = CancellationToken::new();
+
+        let handle = adapter
+            .start(request_with_token(&workspace, "do it", &env, 10, &cancel))
+            .unwrap();
+        let pid_file = workspace.path().join("harness.pid");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !pid_file.exists() {
+            assert!(Instant::now() < deadline, "the harness never started");
+            sleep(Duration::from_millis(10));
+        }
+        let pid: i32 = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let stat_file = PathBuf::from(format!("/proc/{pid}/stat"));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let exited = fs::read_to_string(&stat_file)
+                .ok()
+                .and_then(|stat| stat.split_once(") ").map(|(_, rest)| rest.starts_with('Z')))
+                .unwrap_or(false);
+            if exited {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the harness process {pid} did not exit"
+            );
+            sleep(Duration::from_millis(10));
+        }
+
+        // The process did its work; a shutdown token arriving now must not
+        // rewrite the terminal state as an interruption.
+        cancel.cancel();
+        let outcome = adapter.wait(&handle).unwrap();
+
+        assert_eq!(outcome.status, ExecutionStatus::Succeeded);
+        assert_eq!(outcome.tokens, Some(9));
+        assert_eq!(outcome.cost, Some(0.5));
     }
 
     #[test]

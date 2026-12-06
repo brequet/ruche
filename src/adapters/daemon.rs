@@ -125,7 +125,7 @@ impl ActiveCycle {
     /// Install a fresh token for one cycle and return it with its sequence.
     ///
     /// A cycle that starts after shutdown raced it gets an already-cancelled
-    /// token, so it cannot hold the join open either.
+    /// token, so it cannot reach its Harness.
     fn install(&self) -> (u64, CancellationToken) {
         let token = CancellationToken::new();
         let sequence = self.next_sequence.fetch_add(1, Ordering::SeqCst);
@@ -186,6 +186,12 @@ pub struct RunningDaemon {
     store: SharedStore<SqliteStore>,
     config: Config,
     playbooks: Vec<Playbook>,
+    /// Proof of `.ruche/` ownership, held until the thread has joined.
+    ///
+    /// Keeping it here, rather than inside the serving future, closes the
+    /// window in which the listener has stopped but a `spawn_blocking` cycle
+    /// still writes to `.ruche/`.
+    _lock: RucheLock,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     join: Option<std::thread::JoinHandle<()>>,
     failure: Arc<Mutex<Option<DaemonError>>>,
@@ -289,10 +295,6 @@ impl RunningDaemon {
                             daemon_error("cannot register the daemon listener", error)
                         })?;
 
-                    // The lock is held for as long as this future lives, which
-                    // is exactly as long as the HTTP listener is accepting
-                    // requests.
-                    let _lock = lock;
                     let _ = ready_tx.send(());
 
                     // One oneshot fans out to the HTTP listener and the polling
@@ -336,6 +338,7 @@ impl RunningDaemon {
             store,
             config,
             playbooks,
+            _lock: lock,
             shutdown: Some(shutdown),
             join: Some(join),
             failure,
@@ -597,6 +600,12 @@ where
         let playbook = playbook.clone();
         let ruche_url = self.ruche_url.clone();
         let (sequence, cancel) = self.active.install();
+        if cancel.is_cancelled() {
+            // Shutdown raced this cycle: do not create a Run, a Workspace or
+            // an audit row that would only be discarded.
+            self.active.clear(sequence);
+            return;
+        }
 
         let result = tokio::task::spawn_blocking(move || {
             let mut execution = execution_factory();
@@ -1202,6 +1211,70 @@ echo tick
         );
     }
 
+    /// A Harness that ignores cancellation and finishes after a delay.
+    ///
+    /// It holds the Daemon thread inside `spawn_blocking` so a test can prove
+    /// the `.ruche/` lock is still held while shutdown joins.
+    #[derive(Debug)]
+    struct StubbornExecution;
+
+    impl ExecutionPort for StubbornExecution {
+        fn start(
+            &mut self,
+            request: ExecutionRequest<'_>,
+        ) -> Result<ExecutionHandle, ExecutionError> {
+            ExecutionHandle::new(request.run.clone(), "stubborn-session")
+        }
+
+        fn wait(&mut self, handle: &ExecutionHandle) -> Result<ExecutionOutcome, ExecutionError> {
+            std::thread::sleep(Duration::from_millis(400));
+            Ok(ExecutionOutcome {
+                harness_session_id: handle.harness_session_id().to_owned(),
+                status: ExecutionStatus::Succeeded,
+                summary: None,
+                tokens: None,
+                cost: None,
+            })
+        }
+
+        fn cancel(&mut self, _handle: &ExecutionHandle) -> Result<(), ExecutionError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_state_directory_lock_is_held_while_shutdown_joins_a_cycle() {
+        let directory = TempDir::new();
+        write_config(&directory, CONFIG);
+        write_playbook(&directory, "slow.md", SLOW_OPENCODE_PLAYBOOK);
+        let options = directory.options();
+        let state_dir = options.state_dir.clone();
+
+        let factory: ExecutionFactory =
+            Arc::new(|| CycleExecution::Fake(Box::new(StubbornExecution)));
+        let daemon = RunningDaemon::start_with(options, factory).unwrap();
+        let store = daemon.store();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !store.lock().unwrap().has_active_run().unwrap() {
+            assert!(Instant::now() < deadline, "the cycle never became active");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let shutdown = std::thread::spawn(move || daemon.shutdown());
+        // The listener has stopped by now, but the blocking cycle still owns
+        // the state directory until the thread joins.
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            matches!(RucheLock::acquire(&state_dir), Err(LockError::Held { .. })),
+            "the lock must not be released before the blocking cycle finishes"
+        );
+
+        shutdown.join().unwrap().unwrap();
+        let lock = RucheLock::acquire(&state_dir).unwrap();
+        drop(lock);
+    }
+
     #[test]
     fn shutdown_cancels_both_the_installed_and_any_later_cycle_token() {
         let active = ActiveCycle::default();
@@ -1218,13 +1291,13 @@ echo tick
         let (later_sequence, later) = active.install();
         assert!(
             later.is_cancelled(),
-            "a cycle installed after shutdown must not run"
+            "a cycle installed after shutdown must not reach its Harness"
         );
         active.clear(later_sequence);
     }
 
     #[test]
-    fn shutdown_cancels_a_running_harness_and_records_the_run_cancelled() {
+    fn shutdown_cancels_a_running_harness_and_records_the_run_interrupted() {
         let directory = TempDir::new();
         write_config(&directory, CONFIG);
         write_playbook(&directory, "slow.md", SLOW_OPENCODE_PLAYBOOK);
@@ -1259,8 +1332,8 @@ echo tick
         assert_eq!(runs.len(), 1, "the cycle must have persisted its Run");
         assert_eq!(runs[0].playbook(), "slow-tick");
         assert!(
-            matches!(runs[0].state(), RunState::Cancelled { .. }),
-            "the interrupted Run must end Cancelled, got {:?}",
+            matches!(runs[0].state(), RunState::Interrupted { .. }),
+            "the interrupted Run must end Interrupted, got {:?}",
             runs[0].state()
         );
         assert!(!runs[0].state().is_active());

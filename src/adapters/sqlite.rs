@@ -169,9 +169,13 @@ impl SqliteStore {
 /// percent-encoded, which round-trips any path on Unix and Windows alike.
 fn immutable_uri(path: &Path) -> String {
     let mut uri = String::from("file:");
-    for byte in path.to_string_lossy().bytes() {
-        let unreserved =
-            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/');
+    for (index, byte) in path.to_string_lossy().bytes().enumerate() {
+        // A leading `//` would make SQLite parse the next component as a URI
+        // authority. Encode the second slash so `//tmp/x` stays a path.
+        let authority_slash = index == 1 && byte == b'/';
+        let unreserved = byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'.' | b'_' | b'~')
+            || (byte == b'/' && !authority_slash);
         if unreserved {
             uri.push(char::from(byte));
         } else {
@@ -1514,6 +1518,38 @@ mod tests {
             uri,
             "file:/tmp/odd%20%3F%23%25%5C%20dir/ruche.sqlite3?immutable=1"
         );
+    }
+
+    #[test]
+    fn the_read_only_uri_does_not_create_a_uri_authority_from_a_double_slash() {
+        let uri = immutable_uri(Path::new("//tmp/ruche/ruche.sqlite3"));
+
+        assert_eq!(uri, "file:/%2Ftmp/ruche/ruche.sqlite3?immutable=1");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_snapshot_accepts_a_double_slash_path() {
+        let directory = TempDir::new();
+        {
+            let mut store = SqliteStore::open(&directory.path).unwrap();
+            store
+                .save_run(&simple(
+                    "run-1",
+                    RunState::Succeeded {
+                        ended_at: 110,
+                        summary: Some("done".to_owned()),
+                    },
+                ))
+                .unwrap();
+        }
+
+        // POSIX treats a leading `//` like `/`; SQLite must not read it as a
+        // URI authority.
+        let double_slash = PathBuf::from(format!("/{}", directory.path.display()));
+        let store = SqliteStore::open_read_only(&double_slash).unwrap();
+
+        assert_eq!(store.list_runs(None, None).unwrap().len(), 1);
     }
 
     #[cfg(unix)]

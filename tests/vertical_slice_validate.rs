@@ -108,6 +108,26 @@ fn invalid_yaml_fails_with_a_useful_message() {
 }
 
 #[test]
+fn a_nested_broken_playbook_is_checked() {
+    let temp = TempDir::new();
+    let playbooks = temp.path.join("playbooks");
+    temp.write("playbooks/top.md", &playbook("top"));
+    let nested = temp.write(
+        "playbooks/nested/broken.md",
+        "---\nname: broken\nrunner: shell\non: [\n---\necho broken\n",
+    );
+
+    let output = validate(&[&playbooks]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(!output.status.success(), "validate unexpectedly passed");
+    assert!(
+        stderr.contains(&format!("fail  {}:", nested.display())),
+        "a broken nested Playbook must be reported:\n{stderr}"
+    );
+}
+
+#[test]
 fn two_playbooks_with_the_same_name_fail_clearly() {
     let temp = TempDir::new();
     let first = temp.write("a.md", &playbook("deploy"));
