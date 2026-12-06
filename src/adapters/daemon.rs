@@ -1,8 +1,9 @@
 //! The `ruche serve` Daemon lifecycle.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(test)]
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -11,6 +12,7 @@ use thiserror::Error;
 
 use crate::adapters::api::{DEFAULT_HOST, DEFAULT_PORT};
 use crate::adapters::http::SharedStore;
+use crate::adapters::loader::{self, LoadError, SystemClock};
 use crate::adapters::lockfile::RucheLock;
 use crate::adapters::opencode::OpenCodeAdapter;
 use crate::adapters::shell::ShellRunner;
@@ -83,12 +85,12 @@ impl RunningDaemon {
     /// another Daemon holds the `.ruche/` lock, if SQLite cannot be opened or
     /// recovered, or if the listener cannot be bound.
     pub fn start(options: ServeOptions) -> Result<Self, DaemonError> {
-        let config = load_config(&options.config_path)?;
-        let playbooks = load_playbooks(&options.playbooks_dir)?;
+        let config = loader::load_config(&options.config_path)?;
+        let playbooks = loader::load_playbooks(&options.playbooks_dir)?;
 
         let lock = RucheLock::acquire(&options.state_dir)?;
         let mut store = SqliteStore::open(&options.state_dir)?;
-        recover_on_startup(&mut store, current_unix_secs())?;
+        recover_on_startup(&mut store, SystemClock.now_secs())?;
         let store: SharedStore<SqliteStore> = Arc::new(Mutex::new(store));
 
         let listener =
@@ -307,16 +309,6 @@ async fn wait_for_shutdown_signal() -> Result<(), DaemonError> {
     tokio::signal::ctrl_c()
         .await
         .map_err(|error| daemon_error("cannot listen for SIGINT", error))
-}
-
-/// Wall-clock time as Unix seconds, shared by the poller and the orchestrator.
-#[derive(Debug, Clone, Copy, Default)]
-struct SystemClock;
-
-impl Clock for SystemClock {
-    fn now_secs(&self) -> u64 {
-        current_unix_secs()
-    }
 }
 
 /// Everything the Source poll loop needs for the Daemon's lifetime.
@@ -602,97 +594,6 @@ async fn wait_for_stop(mut stop: tokio::sync::watch::Receiver<bool>) {
     }
 }
 
-/// Load, parse and resolve `config.yaml`.
-pub(crate) fn load_config(path: &Path) -> Result<Config, DaemonError> {
-    let yaml = fs::read_to_string(path).map_err(|source| DaemonError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let config = Config::parse(&yaml).map_err(|source| DaemonError::Config {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    config
-        .resolve_env(|name| std::env::var(name).ok())
-        .map_err(|source| DaemonError::Config {
-            path: path.to_path_buf(),
-            source,
-        })
-}
-
-/// Load, parse and resolve every `*.md` Playbook directly inside `directory`.
-pub(crate) fn load_playbooks(directory: &Path) -> Result<Vec<Playbook>, DaemonError> {
-    let entries = fs::read_dir(directory).map_err(|source| DaemonError::Io {
-        path: directory.to_path_buf(),
-        source,
-    })?;
-
-    let mut paths = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|source| DaemonError::Io {
-            path: directory.to_path_buf(),
-            source,
-        })?;
-        if entry.file_name().to_string_lossy().starts_with('.') {
-            continue;
-        }
-        let file_type = entry.file_type().map_err(|source| DaemonError::Io {
-            path: entry.path(),
-            source,
-        })?;
-        // Symlinks are deliberately ignored so the loaded set depends only on
-        // the Playbook directory the operator passed.
-        if !file_type.is_file() {
-            continue;
-        }
-        let path = entry.path();
-        if path.extension().and_then(|extension| extension.to_str()) != Some("md") {
-            continue;
-        }
-        paths.push(path);
-    }
-    paths.sort();
-
-    let mut seen = BTreeSet::new();
-    let mut playbooks = Vec::with_capacity(paths.len());
-    for path in paths {
-        let playbook = load_playbook(&path)?;
-        if !seen.insert(playbook.name().to_owned()) {
-            return Err(DaemonError::DuplicatePlaybook {
-                name: playbook.name().to_owned(),
-                path,
-            });
-        }
-        playbooks.push(playbook);
-    }
-    Ok(playbooks)
-}
-
-/// Load, parse and resolve one Playbook file.
-pub(crate) fn load_playbook(path: &Path) -> Result<Playbook, DaemonError> {
-    let markdown = fs::read_to_string(path).map_err(|source| DaemonError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let playbook = Playbook::parse(&markdown).map_err(|source| DaemonError::Playbook {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    playbook
-        .resolve_env(|name| std::env::var(name).ok())
-        .map_err(|source| DaemonError::Playbook {
-            path: path.to_path_buf(),
-            source,
-        })
-}
-
-fn current_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
 fn daemon_error(context: impl std::fmt::Display, error: impl std::fmt::Display) -> DaemonError {
     DaemonError::Runtime(format!("{context}: {error}"))
 }
@@ -763,6 +664,22 @@ pub enum DaemonError {
     /// The HTTP listener or runtime failed.
     #[error("daemon runtime failed: {0}")]
     Runtime(String),
+}
+
+impl From<LoadError> for DaemonError {
+    fn from(error: LoadError) -> Self {
+        match error {
+            LoadError::Read { path, source } => Self::Io { path, source },
+            LoadError::Config { path, source } => Self::Config { path, source },
+            LoadError::Playbook { path, source } => Self::Playbook { path, source },
+            LoadError::DuplicatePlaybook { name, path, .. } => {
+                Self::DuplicatePlaybook { name, path }
+            }
+            unsupported @ (LoadError::UnsupportedPath { .. } | LoadError::NoFiles) => {
+                Self::Runtime(unsupported.to_string())
+            }
+        }
+    }
 }
 
 #[cfg(test)]
