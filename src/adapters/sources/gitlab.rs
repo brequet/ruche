@@ -44,6 +44,10 @@ const RUCHE_USER_AGENT: &str = concat!("ruche/", env!("CARGO_PKG_VERSION"));
 /// GitLab merge request states are lowercase enum values; pipeline and
 /// detailed merge statuses are uppercase. Subgroups are always included, and
 /// `mergedAfter` is left null by non-merged polls.
+///
+/// Two caps bound the thread data: `discussions(first: 100)` keeps the first
+/// 100 threads of a merge request, and `notes(last: 100)` keeps the newest 100
+/// notes of each thread, which is what the pending rule must inspect.
 const GRAPHQL_QUERY: &str = r#"query($group: ID!, $state: MergeRequestState!, $after: String, $mergedAfter: Time) {
   group(fullPath: $group) {
     mergeRequests(state: $state, after: $after, first: 100, sort: UPDATED_DESC, includeSubgroups: true, mergedAfter: $mergedAfter) {
@@ -57,7 +61,7 @@ const GRAPHQL_QUERY: &str = r#"query($group: ID!, $state: MergeRequestState!, $a
         discussions(first: 100) {
           nodes {
             id resolvable resolved
-            notes(first: 100) {
+            notes(last: 100) {
               nodes { id body createdAt system author { username } }
             }
           }
@@ -385,11 +389,16 @@ where
         condition_names.sort_unstable();
         condition_names.dedup();
         let head_sha = node.diff_head_sha.as_deref().unwrap_or("");
+        // Only a title-tagged match adds a fingerprint field: an author match
+        // and a poll without `match_persona` keep the pre-existing encoding.
+        let matched_by_title =
+            match_persona == Some(true) && self.identity.title_has_persona(&node.title);
         let fingerprint = fingerprint(
             full_path,
             iid,
             state_name(state),
             head_sha,
+            matched_by_title,
             &condition_names,
             &threads,
         );
@@ -762,14 +771,18 @@ fn error_snippet(body: &str, token: &str) -> Option<String> {
 
 /// Hash the semantic state that matters for triggering.
 ///
-/// Deliberately absent: `updatedAt`, title, description, discussion and note
-/// ordering. Fields are length-prefixed in a fixed order so two structurally
-/// different observations can never produce the same byte sequence.
+/// Deliberately absent: `updatedAt`, the title text, description, discussion
+/// and note ordering. In `match_persona` mode a title-tagged match mixes a
+/// canonical `matched_by_title` field, so losing the tag is an observable
+/// state change instead of being hidden by the excluded title. Fields are
+/// length-prefixed in a fixed order so two structurally different observations
+/// can never produce the same byte sequence.
 fn fingerprint(
     full_path: &str,
     iid: u64,
     state: &str,
     head_sha: &str,
+    matched_by_title: bool,
     conditions: &[&str],
     threads: &[PendingThread<'_>],
 ) -> StateFingerprint {
@@ -778,6 +791,9 @@ fn fingerprint(
     builder.field_display("iid", iid);
     builder.field("state", state);
     builder.field("head_sha", head_sha);
+    if matched_by_title {
+        builder.field("matched_by_title", "true");
+    }
     for condition in conditions {
         builder.field("condition", condition);
     }
@@ -1648,11 +1664,19 @@ mod tests {
     }
 
     fn golden_fingerprint(mr: Value, conditions: &[GitlabMrCondition]) -> StateFingerprint {
+        golden_fingerprint_with_mode(mr, None, conditions)
+    }
+
+    fn golden_fingerprint_with_mode(
+        mr: Value,
+        match_persona: Option<bool>,
+        conditions: &[GitlabMrCondition],
+    ) -> StateFingerprint {
         let (candidates, _) = poll_ok(
             vec![Reply::json(response(vec![mr], false, None))],
             &identity("ruche-bot", &["dependabot"], None),
             NOW,
-            &trigger(GitlabMrState::Opened, None, conditions, None),
+            &trigger(GitlabMrState::Opened, match_persona, conditions, None),
         );
         assert_eq!(candidates.len(), 1);
         candidates[0].state_fingerprint.clone()
@@ -1671,6 +1695,59 @@ mod tests {
             fingerprint.as_str(),
             "b3c884671345cbee155f95180c1ce81ff05371fd4e46c3dd41d49e2dcb805444"
         );
+    }
+
+    #[test]
+    fn only_a_title_match_adds_the_matched_by_title_field() {
+        let conditions = [GitlabMrCondition::PendingThreads];
+        let plain = golden_fingerprint(golden_mr(), &conditions);
+
+        // An author match in persona mode adds no field: the encoding is the
+        // same as a poll without `match_persona`.
+        let mut authored = golden_mr();
+        authored["author"] = json!({ "username": "RUCHE-BOT" });
+        assert_eq!(
+            golden_fingerprint_with_mode(authored, Some(true), &conditions),
+            plain
+        );
+
+        // A title match adds the canonical field and rotates the fingerprint.
+        let mut titled = golden_mr();
+        titled["title"] = json!("[RUCHE-BOT] Golden fixture");
+        assert_ne!(
+            golden_fingerprint_with_mode(titled, Some(true), &conditions),
+            plain
+        );
+    }
+
+    #[test]
+    fn losing_a_title_tag_rotates_the_fingerprint_in_persona_mode() {
+        let identity = identity("SAM-E", &[], None);
+        let mut tagged = base_mr(72, "SAM-E");
+        tagged["title"] = json!("[SAM-E] Fix login");
+        let mut untagged = tagged.clone();
+        untagged["title"] = json!("Fix login");
+
+        let poll = |mr: Value| {
+            let (candidates, _) = poll_ok(
+                vec![Reply::json(response(vec![mr], false, None))],
+                &identity,
+                NOW,
+                &trigger(GitlabMrState::Opened, Some(true), &[], None),
+            );
+            assert_eq!(candidates.len(), 1);
+            candidates[0].state_fingerprint.clone()
+        };
+
+        let successful = poll(tagged.clone());
+        let without_tag = poll(untagged);
+        assert_ne!(
+            successful, without_tag,
+            "the state after the tag is lost must not collide with the successful title match"
+        );
+        // Regaining the tag returns to the title-mode fingerprint, which is
+        // distinct from the author-only state observed while the tag was gone.
+        assert_eq!(successful, poll(tagged));
     }
 
     #[test]
@@ -1810,6 +1887,8 @@ mod tests {
         let query = pending[0].body["query"].as_str().expect("query string");
         assert!(query.contains("includeSubgroups: true"));
         assert!(query.contains("discussions(first: 100)"));
+        assert!(query.contains("notes(last: 100)"));
+        assert!(!query.contains("notes(first: 100)"));
 
         let mut without_discussions = base_mr(91, "alice");
         without_discussions["headPipeline"]["status"] = json!("FAILED");
