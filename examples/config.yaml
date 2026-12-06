@@ -1,0 +1,53 @@
+# Reference configuration for a Jira Cloud + GitLab deployment.
+#
+# Every connection value is read from the environment, so this file is safe to
+# commit. Set the variables in your shell (or in a secret manager that exports
+# them) before running `ruche serve` or `ruche preview`:
+#
+#   JIRA_URL         https://your-domain.atlassian.net
+#   JIRA_EMAIL       the Atlassian account email
+#   JIRA_API_TOKEN   an API token for that account
+#   GITLAB_URL       the GitLab instance root (defaults to https://gitlab.com)
+#   GITLAB_TOKEN     a personal or project access token with `api` scope
+#   RUCHE_PERSONA    the GitLab username (or bot display name) Ruche acts as
+#   JIRA_PROJECT_KEY the Jira project key to implement, such as KAN
+#   GITLAB_GROUP     a GitLab group full path; subgroups are included
+#
+# The example Playbooks read `$JIRA_PROJECT_KEY` and `$GITLAB_GROUP`.
+#
+# Prefer a dedicated bot account. With a personal access token, Ruche and the
+# human share one GitLab username, so `match_persona` cannot tell the human's
+# review comments from Ruche's own replies. A distinct persona with the
+# `[<persona>]` title tag is the alternative.
+
+identity:
+  # The persona is the agent's external identity: it is compared with merge
+  # request authors and titles, and prefixes every comment Ruche writes.
+  persona: ${RUCHE_PERSONA:-ruche}
+  ignored_authors:
+    - dependabot
+    - renovate
+
+sources:
+  jira:
+    url: $JIRA_URL
+    email: $JIRA_EMAIL
+    token: $JIRA_API_TOKEN
+    poll_interval: 60s
+  gitlab:
+    url: ${GITLAB_URL:-https://gitlab.com}
+    token: $GITLAB_TOKEN
+    poll_interval: 60s
+
+# Local checkouts the agent may work in. Uncomment and adapt.
+# repos:
+#   - name: backend
+#     path: $HOME/Projects/backend
+#     description: The backend service
+
+limits:
+  # v1 owns a single execution slot; this must stay 1.
+  max_concurrent_runs: 1
+  max_runs_per_resource: 10
+  default_timeout_opencode: 1h
+  default_timeout_shell: 5m
