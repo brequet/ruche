@@ -24,7 +24,11 @@ pub const DATABASE_FILE: &str = "ruche.sqlite3";
 pub const BUSY_TIMEOUT_MS: i64 = 5_000;
 
 /// Numbered migrations, applied in order by `PRAGMA user_version`.
-const MIGRATIONS: &[&str] = &[MIGRATION_001_INIT, MIGRATION_002_RESOURCE_HISTORY];
+const MIGRATIONS: &[&str] = &[
+    MIGRATION_001_INIT,
+    MIGRATION_002_RESOURCE_HISTORY,
+    MIGRATION_003_AUDIT_BY_RESOURCE,
+];
 
 /// The initial schema: Runs, Correlations and trigger audits.
 const MIGRATION_001_INIT: &str = "
@@ -69,6 +73,10 @@ CREATE TABLE trigger_audit (
 /// Cross-Playbook Hydration reads every Run of one ResourceKey in start order.
 const MIGRATION_002_RESOURCE_HISTORY: &str =
     "CREATE INDEX runs_by_resource_started ON runs (resource_key, started_at);";
+
+/// Audit deduplication reads the newest audit of one Playbook and ResourceKey.
+const MIGRATION_003_AUDIT_BY_RESOURCE: &str =
+    "CREATE INDEX audit_by_resource ON trigger_audit (playbook, resource_key, id);";
 
 const RUN_COLUMNS: &str = "id, playbook, runner_kind, harness_session_id, state_kind, phase, \
                            resource_key, state_fingerprint, started_at, ended_at, summary, error, \
@@ -1100,6 +1108,97 @@ mod tests {
         assert!(store.list_audits(Some("maintain")).unwrap().is_empty());
     }
 
+    fn audit_for(
+        playbook: &str,
+        key: &ResourceKey,
+        fingerprint: &str,
+        evaluated_at: u64,
+        decision: TriggerDecision,
+    ) -> TriggerAudit {
+        TriggerAudit::new(
+            playbook,
+            key.clone(),
+            StateFingerprint::new(fingerprint).unwrap(),
+            evaluated_at,
+            decision,
+            None,
+        )
+    }
+
+    #[test]
+    fn latest_audit_selects_the_newest_row_for_the_exact_playbook_and_key() {
+        use crate::domain::SkipReason;
+
+        let mut store = SqliteStore::in_memory().unwrap();
+        let first_key = key();
+        let second_key = ResourceKey::jira("SAM-2").unwrap();
+        let third_key = ResourceKey::gitlab_mr("group/project", 7).unwrap();
+
+        // Interleave Playbooks and ResourceKeys so neither row id nor the
+        // Playbook filter alone can produce the right answer.
+        let rows = [
+            audit_for(
+                "deploy",
+                &first_key,
+                "fp-a",
+                100,
+                TriggerDecision::Skip(SkipReason::SlotBusy),
+            ),
+            audit_for(
+                "maintain",
+                &first_key,
+                "fp-b",
+                110,
+                TriggerDecision::Fire { attempt: 1 },
+            ),
+            audit_for(
+                "deploy",
+                &second_key,
+                "fp-c",
+                120,
+                TriggerDecision::Skip(SkipReason::AlreadySucceeded),
+            ),
+            audit_for(
+                "deploy",
+                &first_key,
+                "fp-d",
+                130,
+                TriggerDecision::Fire { attempt: 2 },
+            ),
+            audit_for(
+                "maintain",
+                &third_key,
+                "fp-e",
+                140,
+                TriggerDecision::Skip(SkipReason::Cancelled),
+            ),
+            audit_for(
+                "deploy",
+                &second_key,
+                "fp-f",
+                150,
+                TriggerDecision::Skip(SkipReason::InCooldown { until: 200 }),
+            ),
+        ];
+        for row in &rows {
+            store.record_audit(row).unwrap();
+        }
+
+        let latest = store.latest_audit("deploy", &first_key).unwrap().unwrap();
+        assert_eq!(latest, rows[3], "the newest row of the exact pair must win");
+        assert_eq!(latest.state_fingerprint.to_string(), "fp-d");
+
+        let latest = store.latest_audit("deploy", &second_key).unwrap().unwrap();
+        assert_eq!(latest, rows[5]);
+
+        assert_eq!(store.latest_audit("maintain", &second_key).unwrap(), None);
+        assert_eq!(store.latest_audit("review", &first_key).unwrap(), None);
+        assert_eq!(
+            store.latest_audit("maintain", &third_key).unwrap(),
+            Some(rows[4].clone())
+        );
+    }
+
     #[test]
     fn correlations_are_readable_from_both_sides() {
         let mut store = SqliteStore::in_memory().unwrap();
@@ -1157,7 +1256,7 @@ mod tests {
     }
 
     #[test]
-    fn an_existing_database_gains_the_resource_history_index() {
+    fn an_existing_database_gains_the_new_indexes() {
         let temp = TempDir::new();
         let ruche_dir = temp.path.join(".ruche");
         fs::create_dir_all(&ruche_dir).unwrap();
@@ -1176,19 +1275,24 @@ mod tests {
             .unwrap();
         assert_eq!(user_version, MIGRATIONS.len() as i64);
 
-        let index: i64 = store
-            .connection
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master \
-                 WHERE type = 'index' AND name = 'runs_by_resource_started'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(
-            index, 1,
-            "migration 002 must add the cross-Playbook history index"
-        );
+        for (name, migration) in [
+            ("runs_by_resource_started", "002"),
+            ("audit_by_resource", "003"),
+        ] {
+            let index: i64 = store
+                .connection
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master \
+                     WHERE type = 'index' AND name = ?1",
+                    [name],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                index, 1,
+                "migration {migration} must add the `{name}` index"
+            );
+        }
         assert!(store.list_runs(None, None).unwrap().is_empty());
     }
 
