@@ -22,6 +22,20 @@ use process_wrap::std::{ChildWrapper, CommandWrap};
 /// How often the child process is polled.
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
+/// Fallback used when a configured timeout overflows an [`Instant`].
+const FALLBACK_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
+/// The instant `timeout` after `started`, or a far-future fallback.
+///
+/// An absurd configured timeout must mean "effectively no timeout", never an
+/// already-expired deadline.
+pub(crate) fn deadline_after(started: Instant, timeout: Duration) -> Instant {
+    started
+        .checked_add(timeout)
+        .or_else(|| started.checked_add(FALLBACK_TIMEOUT))
+        .unwrap_or(started)
+}
+
 /// One started child process, with its output spooled inside the Workspace.
 #[derive(Debug)]
 pub(crate) struct Process {
@@ -155,5 +169,19 @@ fn read_text(path: &Path) -> String {
     match fs::read(path) {
         Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
         Err(_) => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_overflowing_timeout_falls_back_to_a_far_future_deadline() {
+        let started = Instant::now();
+        let deadline = deadline_after(started, Duration::MAX);
+
+        assert!(deadline > started);
+        assert!(deadline >= started + FALLBACK_TIMEOUT);
     }
 }
