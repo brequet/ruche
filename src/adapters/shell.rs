@@ -5,23 +5,18 @@
 //! is spooled to files so a chatty command cannot deadlock on a full pipe while
 //! its timeout is being enforced.
 
-use std::fs::{self, File};
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
-use std::thread::sleep;
+use std::process::{Command, ExitStatus};
 use std::time::{Duration, Instant};
-
-#[cfg(windows)]
-use process_wrap::std::JobObject;
-#[cfg(unix)]
-use process_wrap::std::ProcessGroup;
-use process_wrap::std::{ChildWrapper, CommandWrap};
 
 use crate::app::{
     ShellCommand, ShellError, ShellOutcome, ShellPort, Workspace, WorkspaceError, WorkspacePort,
 };
 use crate::domain::RunId;
+
+use super::subprocess::{Completion, Process};
 
 /// Directory of per-Run Workspaces inside `.ruche/`.
 pub const RUNS_DIR: &str = "runs";
@@ -31,9 +26,6 @@ const STDOUT_FILE: &str = ".ruche.stdout";
 
 /// Where a command's standard error is spooled inside its Workspace.
 const STDERR_FILE: &str = ".ruche.stderr";
-
-/// How often the child process is polled while a command runs.
-const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Executes shell commands in isolated per-Run Workspaces.
 #[derive(Debug)]
@@ -85,78 +77,44 @@ impl ShellPort for ShellRunner {
         fs::create_dir_all(workspace)
             .map_err(|error| execution("cannot create the workspace", &error))?;
 
-        let stdout_path = workspace.join(STDOUT_FILE);
-        let stderr_path = workspace.join(STDERR_FILE);
-        let stdout = File::create(&stdout_path)
-            .map_err(|error| execution("cannot capture standard output", &error))?;
-        let stderr = File::create(&stderr_path)
-            .map_err(|error| execution("cannot capture standard error", &error))?;
-
-        let mut child = match spawn(command, workspace, stdout, stderr) {
-            Ok(child) => child,
-            Err(error) => {
-                remove_outputs(&stdout_path, &stderr_path);
-                return Err(execution("cannot start the interpreter", &error));
-            }
-        };
+        let mut process = Process::spawn(
+            command_line(command, workspace),
+            workspace,
+            STDOUT_FILE,
+            STDERR_FILE,
+        )
+        .map_err(|error| execution("cannot start the interpreter", &error))?;
 
         let timeout = Duration::from_secs(command.timeout.as_secs());
         let started = Instant::now();
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) => {}
-                Err(error) => {
-                    stop(&mut child);
-                    remove_outputs(&stdout_path, &stderr_path);
-                    return Err(execution("cannot wait for the command", &error));
-                }
+        let deadline = started.checked_add(timeout).unwrap_or(started);
+        match process.wait_until(deadline) {
+            Ok(Completion::Exited(status)) => {
+                let stdout = process.stdout();
+                let stderr = process.stderr();
+                process.remove_spools();
+                Ok(outcome(status, stdout, stderr))
             }
-            if started.elapsed() >= timeout {
-                stop(&mut child);
-                remove_outputs(&stdout_path, &stderr_path);
-                return Ok(ShellOutcome::TimedOut);
+            Ok(Completion::TimedOut) => {
+                process.remove_spools();
+                Ok(ShellOutcome::TimedOut)
             }
-            sleep(POLL_INTERVAL);
-        };
-
-        let standard_output = read_output(&stdout_path);
-        let standard_error = read_output(&stderr_path);
-        remove_outputs(&stdout_path, &stderr_path);
-        Ok(outcome(status, standard_output, standard_error))
+            Err(error) => {
+                process.shutdown();
+                Err(execution("cannot wait for the command", &error))
+            }
+        }
     }
 }
 
-fn spawn(
-    command: ShellCommand<'_>,
-    workspace: &Path,
-    stdout: File,
-    stderr: File,
-) -> io::Result<Box<dyn ChildWrapper>> {
+fn command_line(command: ShellCommand<'_>, workspace: &Path) -> Command {
     let mut process = Command::new(command.interpreter);
     process
         .arg("-c")
         .arg(command.script)
         .current_dir(workspace)
-        .envs(command.env)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(stdout))
-        .stderr(Stdio::from(stderr));
-
-    // Put the command in its own process group so that stopping it also stops
-    // anything it spawned; otherwise a timeout would orphan grandchildren.
-    let mut wrapped = CommandWrap::from(process);
-    #[cfg(unix)]
-    wrapped.wrap(ProcessGroup::leader());
-    #[cfg(windows)]
-    wrapped.wrap(JobObject);
-
-    wrapped.spawn()
-}
-
-fn stop(child: &mut Box<dyn ChildWrapper>) {
-    // `kill` signals the whole process group and reaps every member.
-    let _ = child.kill();
+        .envs(command.env);
+    process
 }
 
 fn outcome(status: ExitStatus, stdout: String, stderr: String) -> ShellOutcome {
@@ -170,18 +128,6 @@ fn outcome(status: ExitStatus, stdout: String, stderr: String) -> ShellOutcome {
     }
 }
 
-fn read_output(path: &Path) -> String {
-    match fs::read(path) {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-        Err(_) => String::new(),
-    }
-}
-
-fn remove_outputs(stdout: &Path, stderr: &Path) {
-    let _ = fs::remove_file(stdout);
-    let _ = fs::remove_file(stderr);
-}
-
 fn execution(context: &str, error: &io::Error) -> ShellError {
     ShellError::Execution(format!("{context}: {error}"))
 }
@@ -190,6 +136,7 @@ fn execution(context: &str, error: &io::Error) -> ShellError {
 mod tests {
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::thread::sleep;
 
     use super::*;
     use crate::domain::DurationSpec;

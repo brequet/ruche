@@ -13,4 +13,5 @@ pub mod preview;
 pub mod shell;
 pub mod sources;
 pub mod sqlite;
+mod subprocess;
 mod workspace;
