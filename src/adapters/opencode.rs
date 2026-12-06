@@ -1,25 +1,20 @@
 //! Harness execution through the `opencode` command-line runner.
 //!
-//! A Run's Harness is started as `opencode run --format json <prompt>` inside
-//! its Workspace. The adapter spools standard output and error to files so the
-//! Harness can be chatty without filling a pipe, waits for the first event that
-//! names the Harness session, and parses the remaining NDJSON events once the
-//! process exits. Standard output is deliberately kept away from the caller:
-//! only the Run summary, token count and cost cross the port.
+//! A Run's Harness is started as `opencode run --format json -- <prompt>`
+//! inside its Workspace. The adapter spools standard output and error to files
+//! so the Harness can be chatty without filling a pipe, waits for the first
+//! stream line that names the Harness session, and parses the remaining NDJSON
+//! lines once the process exits. Standard output is deliberately kept away from
+//! the caller: only the Run summary, token count and cost cross the port.
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-#[cfg(windows)]
-use process_wrap::std::JobObject;
-#[cfg(unix)]
-use process_wrap::std::ProcessGroup;
-use process_wrap::std::{ChildWrapper, CommandWrap};
 use serde_json::Value;
 
 use crate::app::{
@@ -29,6 +24,7 @@ use crate::app::{
 use crate::domain::RunId;
 
 use super::shell::RUNS_DIR;
+use super::subprocess::{Completion, POLL_INTERVAL, Process};
 
 /// Where a Harness' standard output is spooled inside its Workspace.
 const STDOUT_FILE: &str = ".ruche.opencode.stdout";
@@ -36,10 +32,7 @@ const STDOUT_FILE: &str = ".ruche.opencode.stdout";
 /// Where a Harness' standard error is spooled inside its Workspace.
 const STDERR_FILE: &str = ".ruche.opencode.stderr";
 
-/// How often the Harness process and its output are polled.
-const POLL_INTERVAL: Duration = Duration::from_millis(10);
-
-/// Longest summary kept from the last line of the last text event.
+/// Longest summary kept from the last line of the last text stream line.
 const SUMMARY_LIMIT: usize = 200;
 
 /// How much of standard error is kept when describing a failure.
@@ -88,17 +81,13 @@ impl OpenCodeAdapter {
         &mut self,
         run: &RunId,
         session_id: String,
-        child: Box<dyn ChildWrapper>,
-        stdout: PathBuf,
-        stderr: PathBuf,
+        mut process: Process,
         deadline: Instant,
     ) -> Result<ExecutionHandle, ExecutionError> {
         let handle = match ExecutionHandle::new(run.clone(), session_id) {
             Ok(handle) => handle,
             Err(error) => {
-                let mut child = child;
-                stop(&mut child);
-                remove_spools(&stdout, &stderr);
+                process.shutdown();
                 return Err(error);
             }
         };
@@ -106,19 +95,19 @@ impl OpenCodeAdapter {
         // A second start for the same Run replaces the first rather than
         // dropping a live child on the floor.
         if let Some(mut previous) = self.running.remove(run) {
-            stop(&mut previous.child);
-            remove_spools(&previous.stdout, &previous.stderr);
+            previous.process.shutdown();
         }
-        self.running.insert(
-            run.clone(),
-            Running {
-                child,
-                stdout,
-                stderr,
-                deadline,
-            },
-        );
+        self.running
+            .insert(run.clone(), Running { process, deadline });
         Ok(handle)
+    }
+}
+
+impl Drop for OpenCodeAdapter {
+    fn drop(&mut self) {
+        for mut running in std::mem::take(&mut self.running).into_values() {
+            running.process.shutdown();
+        }
     }
 }
 
@@ -147,79 +136,50 @@ impl ExecutionPort for OpenCodeAdapter {
         fs::create_dir_all(workspace)
             .map_err(|error| start_error("cannot create the workspace", &error))?;
 
-        let stdout_path = workspace.join(STDOUT_FILE);
-        let stderr_path = workspace.join(STDERR_FILE);
-        let stdout = File::create(&stdout_path)
-            .map_err(|error| start_error("cannot capture the harness output", &error))?;
-        let stderr = match File::create(&stderr_path) {
-            Ok(stderr) => stderr,
-            Err(error) => {
-                let _ = fs::remove_file(&stdout_path);
-                return Err(start_error("cannot capture the harness errors", &error));
-            }
-        };
-
         let timeout = Duration::from_secs(request.timeout.as_secs());
         let started = Instant::now();
-        let mut child = match spawn(&self.binary, request, workspace, stdout, stderr) {
-            Ok(child) => child,
-            Err(error) => {
-                remove_spools(&stdout_path, &stderr_path);
-                return Err(start_error("cannot start the harness", &error));
-            }
-        };
         let deadline = started.checked_add(timeout).unwrap_or(started);
+        let mut process = Process::spawn(
+            harness_command(&self.binary, request, workspace),
+            workspace,
+            STDOUT_FILE,
+            STDERR_FILE,
+        )
+        .map_err(|error| start_error("cannot start the harness", &error))?;
 
         let mut buffer = String::new();
         let mut offset = 0;
         loop {
-            if let Err(error) = read_growth(&stdout_path, &mut offset, &mut buffer) {
-                stop(&mut child);
-                remove_spools(&stdout_path, &stderr_path);
+            if let Err(error) = process.read_stdout_growth(&mut offset, &mut buffer) {
+                process.shutdown();
                 return Err(start_error("cannot read the harness output", &error));
             }
 
             if let Some(session_id) = session_id_in_complete_lines(&buffer) {
-                return self.register(
-                    request.run,
-                    session_id,
-                    child,
-                    stdout_path,
-                    stderr_path,
-                    deadline,
-                );
+                return self.register(request.run, session_id, process, deadline);
             }
 
-            match child.try_wait() {
+            match process.try_wait() {
                 Ok(Some(status)) => {
                     // The child may have written its session id and exited
                     // between two polls; read everything before giving up.
-                    let stdout_text = read_text(&stdout_path);
+                    let stdout_text = process.stdout();
                     if let Some(session_id) = session_id_in_lines(&stdout_text) {
-                        return self.register(
-                            request.run,
-                            session_id,
-                            child,
-                            stdout_path,
-                            stderr_path,
-                            deadline,
-                        );
+                        return self.register(request.run, session_id, process, deadline);
                     }
-                    let stderr_text = read_text(&stderr_path);
-                    remove_spools(&stdout_path, &stderr_path);
+                    let stderr_text = process.stderr();
+                    process.remove_spools();
                     return Err(exit_without_session(status, &stdout_text, &stderr_text));
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    stop(&mut child);
-                    remove_spools(&stdout_path, &stderr_path);
+                    process.shutdown();
                     return Err(start_error("cannot wait for the harness", &error));
                 }
             }
 
             if Instant::now() >= deadline {
-                stop(&mut child);
-                remove_spools(&stdout_path, &stderr_path);
+                process.shutdown();
                 return Err(ExecutionError::TimedOut);
             }
             sleep(POLL_INTERVAL);
@@ -237,53 +197,26 @@ impl ExecutionPort for OpenCodeAdapter {
             });
         };
 
-        let status = loop {
-            match running.child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) => {}
-                Err(error) => {
-                    stop(&mut running.child);
-                    remove_spools(&running.stdout, &running.stderr);
-                    return Err(ExecutionError::Transport(format!(
-                        "cannot wait for the harness: {error}"
-                    )));
-                }
+        let completion = match running.process.wait_until(running.deadline) {
+            Ok(completion) => completion,
+            Err(error) => {
+                running.process.shutdown();
+                return Err(ExecutionError::Transport(format!(
+                    "cannot wait for the harness: {error}"
+                )));
             }
-            if Instant::now() >= running.deadline {
-                stop(&mut running.child);
-                let stdout = read_text(&running.stdout);
-                remove_spools(&running.stdout, &running.stderr);
-                let report = parse_report(&stdout);
-                return Ok(ExecutionOutcome {
-                    harness_session_id: report
-                        .session_id
-                        .unwrap_or_else(|| handle.harness_session_id().to_owned()),
-                    status: ExecutionStatus::TimedOut,
-                    summary: report.summary,
-                    tokens: report.tokens,
-                    cost: report.cost,
-                });
-            }
-            sleep(POLL_INTERVAL);
         };
 
-        let stdout = read_text(&running.stdout);
-        let stderr = read_text(&running.stderr);
-        remove_spools(&running.stdout, &running.stderr);
-
+        let stdout = running.process.stdout();
         let report = parse_report(&stdout);
+        let status = match completion {
+            Completion::TimedOut => ExecutionStatus::TimedOut,
+            Completion::Exited(status) => exit_status(status, &running.process.stderr(), &report),
+        };
+        running.process.remove_spools();
         let harness_session_id = report
             .session_id
             .unwrap_or_else(|| handle.harness_session_id().to_owned());
-        let status = if status.success() {
-            ExecutionStatus::Succeeded
-        } else {
-            ExecutionStatus::Failed(failure_message(
-                status.code(),
-                &stderr,
-                report.error.as_deref(),
-            ))
-        };
         Ok(ExecutionOutcome {
             harness_session_id,
             status,
@@ -295,8 +228,7 @@ impl ExecutionPort for OpenCodeAdapter {
 
     fn cancel(&mut self, handle: &ExecutionHandle) -> Result<(), ExecutionError> {
         if let Some(mut running) = self.running.remove(handle.run()) {
-            stop(&mut running.child);
-            remove_spools(&running.stdout, &running.stderr);
+            running.process.shutdown();
         }
         Ok(())
     }
@@ -305,13 +237,11 @@ impl ExecutionPort for OpenCodeAdapter {
 /// One Harness process still running, with everything `wait` needs after it.
 #[derive(Debug)]
 struct Running {
-    child: Box<dyn ChildWrapper>,
-    stdout: PathBuf,
-    stderr: PathBuf,
+    process: Process,
     deadline: Instant,
 }
 
-/// What the Harness events described, independent of how the process ended.
+/// What the Harness stream lines described, independent of how the process ended.
 #[derive(Debug, Default)]
 struct Report {
     session_id: Option<String>,
@@ -321,62 +251,17 @@ struct Report {
     error: Option<String>,
 }
 
-fn spawn(
-    binary: &Path,
-    request: ExecutionRequest<'_>,
-    workspace: &Path,
-    stdout: File,
-    stderr: File,
-) -> io::Result<Box<dyn ChildWrapper>> {
+fn harness_command(binary: &Path, request: ExecutionRequest<'_>, workspace: &Path) -> Command {
     let mut process = Command::new(binary);
     process
         .arg("run")
         .arg("--format")
         .arg("json")
+        .arg("--")
         .arg(request.prompt)
         .current_dir(workspace)
-        .envs(request.env)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(stdout))
-        .stderr(Stdio::from(stderr));
-
-    // A Harness may spawn helpers of its own; putting it at the head of a new
-    // process group lets a cancellation stop the whole tree.
-    let mut wrapped = CommandWrap::from(process);
-    #[cfg(unix)]
-    wrapped.wrap(ProcessGroup::leader());
-    #[cfg(windows)]
-    wrapped.wrap(JobObject);
-
-    wrapped.spawn()
-}
-
-/// Stop the Harness and every process in its group, then reap them.
-fn stop(child: &mut Box<dyn ChildWrapper>) {
-    let _ = child.kill();
-}
-
-/// Append bytes written since `offset` to `buffer`.
-fn read_growth(path: &Path, offset: &mut u64, buffer: &mut String) -> io::Result<()> {
-    let mut file = File::open(path)?;
-    file.seek(SeekFrom::Start(*offset))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    *offset += bytes.len() as u64;
-    buffer.push_str(&String::from_utf8_lossy(&bytes));
-    Ok(())
-}
-
-fn read_text(path: &Path) -> String {
-    match fs::read(path) {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-        Err(_) => String::new(),
-    }
-}
-
-fn remove_spools(stdout: &Path, stderr: &Path) {
-    let _ = fs::remove_file(stdout);
-    let _ = fs::remove_file(stderr);
+        .envs(request.env);
+    process
 }
 
 /// The first session id among complete lines, ignoring a partially written one.
@@ -411,7 +296,7 @@ fn session_id_of_value(value: &Value) -> Option<String> {
     }
 }
 
-/// Turn the NDJSON events into the outcome fields the Run records.
+/// Turn the NDJSON stream lines into the outcome fields the Run records.
 fn parse_report(stdout: &str) -> Report {
     let mut report = Report::default();
 
@@ -496,6 +381,21 @@ fn token_total(tokens: &Value) -> u64 {
     direct.saturating_add(cached)
 }
 
+/// Turn the process exit and the reported error into the Run's status.
+///
+/// A harness can report an error and still exit with code 0, so the reported
+/// error decides a failure on its own.
+fn exit_status(status: ExitStatus, stderr: &str, report: &Report) -> ExecutionStatus {
+    if status.success() && report.error.is_none() {
+        return ExecutionStatus::Succeeded;
+    }
+    ExecutionStatus::Failed(failure_message(
+        status.code(),
+        stderr,
+        report.error.as_deref(),
+    ))
+}
+
 fn exit_without_session(status: ExitStatus, stdout: &str, stderr: &str) -> ExecutionError {
     let report = parse_report(stdout);
     if status.success() {
@@ -518,24 +418,33 @@ fn exit_without_session(status: ExitStatus, stdout: &str, stderr: &str) -> Execu
     }
 }
 
-/// Describe a non-zero exit in a form fit for the Run's error field.
-fn failure_message(exit_code: Option<i32>, stderr: &str, event_error: Option<&str>) -> String {
+/// Describe a failed execution in a form fit for the Run's error field.
+fn failure_message(exit_code: Option<i32>, stderr: &str, harness_error: Option<&str>) -> String {
     let mut message = match exit_code {
+        Some(0) => String::new(),
         Some(code) => format!("exited with code {code}"),
         None => "was terminated by a signal".to_owned(),
     };
 
     let stderr = stderr.trim();
     if !stderr.is_empty() {
-        message.push_str(": ");
+        if !message.is_empty() {
+            message.push_str(": ");
+        }
         message.push_str(&tail(stderr, STDERR_TAIL));
     }
-    if let Some(event_error) = event_error {
-        let event_error = event_error.trim();
-        if !event_error.is_empty() {
-            message.push_str(": harness error: ");
-            message.push_str(event_error);
+    if let Some(harness_error) = harness_error {
+        let harness_error = harness_error.trim();
+        if !harness_error.is_empty() {
+            if !message.is_empty() {
+                message.push_str(": ");
+            }
+            message.push_str("harness error: ");
+            message.push_str(harness_error);
         }
+    }
+    if message.is_empty() {
+        message.push_str("reported an error");
     }
 
     message
@@ -631,7 +540,7 @@ mod tests {
     }
 
     #[test]
-    fn runs_the_harness_and_parses_its_events() {
+    fn runs_the_harness_and_parses_its_stream_lines() {
         let temp = TempDir::new();
         let mut adapter = adapter(
             &temp,
@@ -673,7 +582,7 @@ echo '{"type":"step_finish","part":{"tokens":{"total":100},"cost":0.5}}'
         let args = fs::read_to_string(workspace.path().join("args.txt")).unwrap();
         assert_eq!(
             args.lines().collect::<Vec<_>>(),
-            ["run", "--format", "json", prompt]
+            ["run", "--format", "json", "--", prompt]
         );
         assert_eq!(
             fs::read_to_string(workspace.path().join("cwd.txt"))
@@ -693,6 +602,7 @@ echo '{"type":"step_finish","part":{"tokens":{"total":100},"cost":0.5}}'
             &temp,
             r#"#!/bin/sh
 echo '{"type":"step_start","sessionID":"session-1"}'
+echo '{"type":"step_finish","part":{"tokens":{"total":7},"cost":0.5}}'
 echo 'boom' >&2
 echo '{"type":"error","error":{"data":{"message":"model exploded"}}}'
 exit 3
@@ -712,6 +622,41 @@ exit 3
         assert!(message.contains('3'), "{message}");
         assert!(message.contains("boom"), "{message}");
         assert!(message.contains("model exploded"), "{message}");
+        assert_eq!(outcome.tokens, Some(7));
+        assert_eq!(outcome.cost, Some(0.5));
+        assert!(!workspace.path().join(STDOUT_FILE).exists());
+        assert!(!workspace.path().join(STDERR_FILE).exists());
+    }
+
+    #[test]
+    fn a_reported_error_fails_even_with_a_zero_exit() {
+        let temp = TempDir::new();
+        let mut adapter = adapter(
+            &temp,
+            r#"#!/bin/sh
+echo '{"type":"step_start","sessionID":"session-1"}'
+echo '{"type":"text","part":{"text":"half done"}}'
+echo '{"type":"step_finish","part":{"tokens":{"total":42},"cost":0.125}}'
+echo '{"type":"error","error":{"data":{"message":"model exploded"}}}'
+exit 0
+"#,
+        );
+        let workspace = adapter.workspace(run_id());
+        let env = env();
+
+        let handle = adapter
+            .start(request(&workspace, "do it", &env, 10))
+            .unwrap();
+        let outcome = adapter.wait(&handle).unwrap();
+
+        let message = match &outcome.status {
+            ExecutionStatus::Failed(message) => message.to_owned(),
+            other => panic!("expected a failed outcome, got {other:?}"),
+        };
+        assert!(message.contains("model exploded"), "{message}");
+        assert_eq!(outcome.summary.as_deref(), Some("half done"));
+        assert_eq!(outcome.tokens, Some(42));
+        assert_eq!(outcome.cost, Some(0.125));
         assert!(!workspace.path().join(STDOUT_FILE).exists());
         assert!(!workspace.path().join(STDERR_FILE).exists());
     }
@@ -753,6 +698,35 @@ exit 3
     }
 
     #[test]
+    fn a_timed_out_run_keeps_its_usage() {
+        let temp = TempDir::new();
+        let mut adapter = adapter(
+            &temp,
+            r#"#!/bin/sh
+echo '{"type":"step_start","sessionID":"session-1"}'
+echo '{"type":"text","part":{"text":"half done"}}'
+echo '{"type":"step_finish","part":{"tokens":{"total":64},"cost":0.25}}'
+sleep 5
+"#,
+        );
+        let workspace = adapter.workspace(run_id());
+        let env = env();
+
+        let handle = adapter
+            .start(request(&workspace, "do it", &env, 1))
+            .unwrap();
+        let outcome = adapter.wait(&handle).unwrap();
+
+        assert_eq!(outcome.status, ExecutionStatus::TimedOut);
+        assert_eq!(outcome.harness_session_id, "session-1");
+        assert_eq!(outcome.summary.as_deref(), Some("half done"));
+        assert_eq!(outcome.tokens, Some(64));
+        assert_eq!(outcome.cost, Some(0.25));
+        assert!(!workspace.path().join(STDOUT_FILE).exists());
+        assert!(!workspace.path().join(STDERR_FILE).exists());
+    }
+
+    #[test]
     fn cancelling_stops_a_running_harness() {
         let temp = TempDir::new();
         let mut adapter = adapter(
@@ -772,6 +746,49 @@ exit 3
         assert_eq!(outcome.harness_session_id, "session-1");
         assert!(!workspace.path().join(STDOUT_FILE).exists());
         assert!(!workspace.path().join(STDERR_FILE).exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dropping_the_adapter_kills_a_running_harness_and_removes_its_spools() {
+        let temp = TempDir::new();
+        let mut adapter = adapter(
+            &temp,
+            "#!/bin/sh\necho '{\"type\":\"step_start\",\"sessionID\":\"session-1\"}'\necho $$ > harness.pid\nsleep 5\n",
+        );
+        let workspace = adapter.workspace(run_id());
+        let env = env();
+        let _handle = adapter
+            .start(request(&workspace, "do it", &env, 10))
+            .unwrap();
+
+        let pid_file = workspace.path().join("harness.pid");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !pid_file.exists() {
+            assert!(Instant::now() < deadline, "the harness never started");
+            sleep(Duration::from_millis(10));
+        }
+        let pid: i32 = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(workspace.path().join(STDOUT_FILE).exists());
+        assert!(workspace.path().join(STDERR_FILE).exists());
+
+        drop(adapter);
+
+        assert!(!workspace.path().join(STDOUT_FILE).exists());
+        assert!(!workspace.path().join(STDERR_FILE).exists());
+        let process_dir = PathBuf::from(format!("/proc/{pid}"));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while process_dir.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "the harness process {pid} survived the adapter drop"
+            );
+            sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]

@@ -1,0 +1,159 @@
+//! Child processes whose output is spooled to files and that stop as a group.
+//!
+//! Shell commands and Harnesses are both chatty: writing their output to a pipe
+//! could deadlock the child once the pipe buffer fills while a timeout is being
+//! enforced. Both adapters therefore spool standard output and error to files
+//! inside the Workspace, poll the child, and kill the whole process group on
+//! timeout or cancellation. The mechanics live here so both share one copy.
+
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+use process_wrap::std::JobObject;
+#[cfg(unix)]
+use process_wrap::std::ProcessGroup;
+use process_wrap::std::{ChildWrapper, CommandWrap};
+
+/// How often the child process is polled.
+pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// One started child process, with its output spooled inside the Workspace.
+#[derive(Debug)]
+pub(crate) struct Process {
+    child: Box<dyn ChildWrapper>,
+    stdout: PathBuf,
+    stderr: PathBuf,
+}
+
+/// How waiting for a process ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Completion {
+    /// The process exited with this status.
+    Exited(ExitStatus),
+    /// The deadline passed and the process group was killed.
+    TimedOut,
+}
+
+impl Process {
+    /// Spool the command's output into `workspace`, then start it at the head
+    /// of its own process group.
+    ///
+    /// Output goes to `stdout` and `stderr` inside `workspace`; stdin is
+    /// closed. The spool files are removed when starting fails.
+    pub(crate) fn spawn(
+        mut command: Command,
+        workspace: &Path,
+        stdout: &str,
+        stderr: &str,
+    ) -> io::Result<Self> {
+        let stdout = workspace.join(stdout);
+        let stderr = workspace.join(stderr);
+        let stdout_file = File::create(&stdout)?;
+        let stderr_file = match File::create(&stderr) {
+            Ok(file) => file,
+            Err(error) => {
+                let _ = fs::remove_file(&stdout);
+                return Err(error);
+            }
+        };
+
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(stdout_file))
+            .stderr(Stdio::from(stderr_file));
+
+        // A child may spawn helpers of its own; putting it at the head of a new
+        // process group lets a stop take the whole tree.
+        let mut wrapped = CommandWrap::from(command);
+        #[cfg(unix)]
+        wrapped.wrap(ProcessGroup::leader());
+        #[cfg(windows)]
+        wrapped.wrap(JobObject);
+
+        match wrapped.spawn() {
+            Ok(child) => Ok(Self {
+                child,
+                stdout,
+                stderr,
+            }),
+            Err(error) => {
+                let _ = fs::remove_file(&stdout);
+                let _ = fs::remove_file(&stderr);
+                Err(error)
+            }
+        }
+    }
+
+    /// Poll until the process exits, or kill its group once `deadline` passes.
+    pub(crate) fn wait_until(&mut self, deadline: Instant) -> io::Result<Completion> {
+        loop {
+            if let Some(status) = self.try_wait()? {
+                return Ok(Completion::Exited(status));
+            }
+            if Instant::now() >= deadline {
+                self.stop();
+                return Ok(Completion::TimedOut);
+            }
+            sleep(POLL_INTERVAL);
+        }
+    }
+
+    /// Report the exit status without blocking.
+    pub(crate) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    /// Kill the process and every process in its group, then reap them.
+    pub(crate) fn stop(&mut self) {
+        let _ = self.child.kill();
+    }
+
+    /// Stop the process and remove its spool files.
+    pub(crate) fn shutdown(&mut self) {
+        self.stop();
+        self.remove_spools();
+    }
+
+    /// Everything the process has written to standard output so far.
+    pub(crate) fn stdout(&self) -> String {
+        read_text(&self.stdout)
+    }
+
+    /// Everything the process has written to standard error so far.
+    pub(crate) fn stderr(&self) -> String {
+        read_text(&self.stderr)
+    }
+
+    /// Append standard-output bytes written since `offset` to `buffer`.
+    pub(crate) fn read_stdout_growth(
+        &self,
+        offset: &mut u64,
+        buffer: &mut String,
+    ) -> io::Result<()> {
+        let mut file = File::open(&self.stdout)?;
+        file.seek(SeekFrom::Start(*offset))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        *offset += bytes.len() as u64;
+        buffer.push_str(&String::from_utf8_lossy(&bytes));
+        Ok(())
+    }
+
+    /// Remove the standard output and error spools.
+    pub(crate) fn remove_spools(&self) {
+        let _ = fs::remove_file(&self.stdout);
+        let _ = fs::remove_file(&self.stderr);
+    }
+}
+
+fn read_text(path: &Path) -> String {
+    match fs::read(path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(_) => String::new(),
+    }
+}
