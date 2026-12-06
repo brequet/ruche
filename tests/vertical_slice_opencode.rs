@@ -200,7 +200,7 @@ impl Fixture {
     }
 
     fn execution(&self, script: &str) -> OpenCodeAdapter {
-        OpenCodeAdapter::under(&self.state_dir()).with_binary(write_mock(&self.temp.path, script))
+        OpenCodeAdapter::new(write_mock(&self.temp.path, script))
     }
 }
 

@@ -19,11 +19,10 @@ use serde_json::Value;
 
 use crate::app::{
     ExecutionError, ExecutionHandle, ExecutionOutcome, ExecutionPort, ExecutionRequest,
-    ExecutionStatus, Workspace, WorkspaceError, WorkspacePort,
+    ExecutionStatus,
 };
 use crate::domain::RunId;
 
-use super::shell::RUNS_DIR;
 use super::subprocess::{Completion, POLL_INTERVAL, Process};
 
 /// Where a Harness' standard output is spooled inside its Workspace.
@@ -41,39 +40,21 @@ const STDERR_TAIL: usize = 400;
 /// Executes agent prompts through the `opencode` Harness.
 ///
 /// One adapter owns the running executions of a daemon lifetime. A Run can be
-/// started, waited for and cancelled; an execution forgotten by `cancel` is
-/// killed rather than leaked.
+/// started, waited for and cancelled; an execution that is never waited for is
+/// stopped when the adapter is dropped.
 #[derive(Debug)]
 pub struct OpenCodeAdapter {
-    runs_root: PathBuf,
     binary: PathBuf,
     running: BTreeMap<RunId, Running>,
 }
 
 impl OpenCodeAdapter {
-    /// An adapter whose Workspaces live under `runs_root`, using `binary`.
-    pub fn new(runs_root: impl Into<PathBuf>, binary: impl Into<PathBuf>) -> Self {
+    /// An adapter that runs `binary` as the Harness.
+    pub fn new(binary: impl Into<PathBuf>) -> Self {
         Self {
-            runs_root: runs_root.into(),
             binary: binary.into(),
             running: BTreeMap::new(),
         }
-    }
-
-    /// An adapter rooted at `.ruche/runs/` that calls the `opencode` on `PATH`.
-    pub fn under(ruche_dir: &Path) -> Self {
-        Self::new(ruche_dir.join(RUNS_DIR), "opencode")
-    }
-
-    /// Use another executable as the Harness.
-    pub fn with_binary(mut self, binary: impl Into<PathBuf>) -> Self {
-        self.binary = binary.into();
-        self
-    }
-
-    /// The directory that holds every Run Workspace.
-    pub fn runs_root(&self) -> &Path {
-        &self.runs_root
     }
 
     /// Record a started Harness and return its handle.
@@ -97,8 +78,14 @@ impl OpenCodeAdapter {
         if let Some(mut previous) = self.running.remove(run) {
             previous.process.shutdown();
         }
-        self.running
-            .insert(run.clone(), Running { process, deadline });
+        self.running.insert(
+            run.clone(),
+            Running {
+                process,
+                deadline,
+                cancelled: false,
+            },
+        );
         Ok(handle)
     }
 }
@@ -108,25 +95,6 @@ impl Drop for OpenCodeAdapter {
         for mut running in std::mem::take(&mut self.running).into_values() {
             running.process.shutdown();
         }
-    }
-}
-
-impl WorkspacePort for OpenCodeAdapter {
-    fn workspace(&self, run: &RunId) -> Workspace {
-        Workspace::under(&self.runs_root, run)
-    }
-
-    fn prepare(
-        &mut self,
-        workspace: &Workspace,
-        template: Option<&str>,
-    ) -> Result<(), WorkspaceError> {
-        super::workspace::prepare(workspace.path(), template).map_err(|error| {
-            WorkspaceError::Prepare {
-                workspace: workspace.path().to_path_buf(),
-                reason: error.to_string(),
-            }
-        })
     }
 }
 
@@ -188,13 +156,7 @@ impl ExecutionPort for OpenCodeAdapter {
 
     fn wait(&mut self, handle: &ExecutionHandle) -> Result<ExecutionOutcome, ExecutionError> {
         let Some(mut running) = self.running.remove(handle.run()) else {
-            return Ok(ExecutionOutcome {
-                harness_session_id: handle.harness_session_id().to_owned(),
-                status: ExecutionStatus::Cancelled,
-                summary: None,
-                tokens: None,
-                cost: None,
-            });
+            return Err(ExecutionError::Transport("no such execution".to_owned()));
         };
 
         let completion = match running.process.wait_until(running.deadline) {
@@ -207,11 +169,18 @@ impl ExecutionPort for OpenCodeAdapter {
             }
         };
 
-        let stdout = running.process.stdout();
-        let report = parse_report(&stdout);
-        let status = match completion {
-            Completion::TimedOut => ExecutionStatus::TimedOut,
-            Completion::Exited(status) => exit_status(status, &running.process.stderr(), &report),
+        let report = parse_report(&running.process.stdout());
+        let status = if running.cancelled {
+            // A cancellation is a request: the Run ends Cancelled even if the
+            // killed process has a status of its own.
+            ExecutionStatus::Cancelled
+        } else {
+            match completion {
+                Completion::TimedOut => ExecutionStatus::TimedOut,
+                Completion::Exited(status) => {
+                    exit_status(status, &running.process.stderr(), &report)
+                }
+            }
         };
         running.process.remove_spools();
         let harness_session_id = report
@@ -227,9 +196,22 @@ impl ExecutionPort for OpenCodeAdapter {
     }
 
     fn cancel(&mut self, handle: &ExecutionHandle) -> Result<(), ExecutionError> {
-        if let Some(mut running) = self.running.remove(handle.run()) {
-            running.process.shutdown();
+        let Some(running) = self.running.get_mut(handle.run()) else {
+            return Ok(());
+        };
+        if running.cancelled {
+            return Ok(());
         }
+        // An execution that already ended keeps its real status; cancelling it
+        // afterwards must not rewrite that status to Cancelled.
+        if matches!(running.process.try_wait(), Ok(Some(_))) {
+            return Ok(());
+        }
+
+        // Keep the entry and its spools so `wait` can still report the usage
+        // the Harness produced before it was stopped.
+        running.process.stop();
+        running.cancelled = true;
         Ok(())
     }
 }
@@ -239,6 +221,7 @@ impl ExecutionPort for OpenCodeAdapter {
 struct Running {
     process: Process,
     deadline: Instant,
+    cancelled: bool,
 }
 
 /// What the Harness stream lines described, independent of how the process ended.
@@ -248,6 +231,8 @@ struct Report {
     summary: Option<String>,
     tokens: Option<u64>,
     cost: Option<f64>,
+    /// Text of an error stream line, if any. Any error stream line fails the
+    /// execution, even when the process exits with code 0.
     error: Option<String>,
 }
 
@@ -297,6 +282,9 @@ fn session_id_of_value(value: &Value) -> Option<String> {
 }
 
 /// Turn the NDJSON stream lines into the outcome fields the Run records.
+///
+/// Any error stream line fails the execution, whatever its `type`; the Run
+/// ends failed and the last resolved error text is kept.
 fn parse_report(stdout: &str) -> Report {
     let mut report = Report::default();
 
@@ -311,6 +299,9 @@ fn parse_report(stdout: &str) -> Report {
 
         if let Some(session_id) = session_id_of_value(&value) {
             report.session_id = Some(session_id);
+        }
+        if let Some(error) = reported_error(&value) {
+            report.error = Some(error);
         }
 
         match value.get("type").and_then(Value::as_str) {
@@ -335,27 +326,36 @@ fn parse_report(stdout: &str) -> Report {
                     report.cost = Some(report.cost.unwrap_or(0.0) + cost);
                 }
             }
-            Some("error") => {
-                let message = value
-                    .pointer("/error/data/message")
-                    .and_then(Value::as_str)
-                    .or_else(|| {
-                        value
-                            .pointer("/part/error/data/message")
-                            .and_then(Value::as_str)
-                    });
-                if let Some(message) = message {
-                    let message = message.trim();
-                    if !message.is_empty() {
-                        report.error = Some(message.to_owned());
-                    }
-                }
-            }
             _ => {}
         }
     }
 
     report
+}
+
+/// The first non-empty error text among the shapes `opencode` emits.
+///
+/// Run-level errors put the text under `error`; part-level errors put it under
+/// `part.error`. A real error may carry a `data.message` object, a plain
+/// `message`, or only the error `name`.
+fn reported_error(value: &Value) -> Option<String> {
+    const PATHS: [&str; 6] = [
+        "/error/data/message",
+        "/error/message",
+        "/error/name",
+        "/part/error/data/message",
+        "/part/error/message",
+        "/part/error/name",
+    ];
+
+    PATHS.iter().find_map(|path| {
+        let text = value.pointer(path)?.as_str()?.trim();
+        if text.is_empty() {
+            None
+        } else {
+            Some(text.to_owned())
+        }
+    })
 }
 
 /// Tokens reported by one `step_finish`, preferring the aggregate `total`.
@@ -383,8 +383,8 @@ fn token_total(tokens: &Value) -> u64 {
 
 /// Turn the process exit and the reported error into the Run's status.
 ///
-/// A harness can report an error and still exit with code 0, so the reported
-/// error decides a failure on its own.
+/// Any error stream line fails the execution, even when the harness exits with
+/// code 0: its reported error decides a failure on its own.
 fn exit_status(status: ExitStatus, stderr: &str, report: &Report) -> ExecutionStatus {
     if status.success() && report.error.is_none() {
         return ExecutionStatus::Succeeded;
@@ -473,6 +473,7 @@ mod tests {
 
     use super::*;
     use crate::adapters::test_support::serialize_processes;
+    use crate::app::Workspace;
     use crate::domain::DurationSpec;
 
     /// A test directory that also serializes tests starting child processes.
@@ -522,7 +523,12 @@ mod tests {
         permissions.set_mode(0o755);
         fs::set_permissions(&staging, permissions).unwrap();
         fs::rename(&staging, &binary).unwrap();
-        OpenCodeAdapter::new(temp.path.join("runs"), binary)
+        OpenCodeAdapter::new(binary)
+    }
+
+    /// The Workspace the orchestrator would pass in an `ExecutionRequest`.
+    fn run_workspace(temp: &TempDir) -> Workspace {
+        Workspace::under(&temp.path.join("runs"), run_id())
     }
 
     fn env() -> BTreeMap<String, String> {
@@ -564,7 +570,7 @@ echo '{"type":"step_finish","part":{"tokens":{"input":10,"output":5,"reasoning":
 echo '{"type":"step_finish","part":{"tokens":{"total":100},"cost":0.5}}'
 "#,
         );
-        let workspace = adapter.workspace(run_id());
+        let workspace = run_workspace(&temp);
         let env = env();
         let prompt = "implement SAM-123";
         let handle = adapter
@@ -616,7 +622,7 @@ echo '{"type":"error","error":{"data":{"message":"model exploded"}}}'
 exit 3
 "#,
         );
-        let workspace = adapter.workspace(run_id());
+        let workspace = run_workspace(&temp);
         let env = env();
 
         let handle = adapter
@@ -649,7 +655,7 @@ echo '{"type":"error","error":{"data":{"message":"model exploded"}}}'
 exit 0
 "#,
         );
-        let workspace = adapter.workspace(run_id());
+        let workspace = run_workspace(&temp);
         let env = env();
 
         let handle = adapter
@@ -670,10 +676,117 @@ exit 0
     }
 
     #[test]
+    fn a_run_level_error_message_fails_the_execution() {
+        let temp = TempDir::new();
+        let mut adapter = adapter(
+            &temp,
+            r#"#!/bin/sh
+echo '{"type":"step_start","timestamp":1,"sessionID":"ses_1","part":{"type":"step-start"}}'
+echo '{"type":"text","timestamp":2,"sessionID":"ses_1","part":{"type":"text","text":"half done"}}'
+echo '{"type":"step_finish","timestamp":3,"sessionID":"ses_1","part":{"type":"step-finish","tokens":{"total":12},"cost":0.25}}'
+echo '{"type":"error","timestamp":1,"sessionID":"ses_1","error":{"type":"provider.no-route","message":"Model unavailable: bogus/bogus"}}'
+exit 0
+"#,
+        );
+        let workspace = run_workspace(&temp);
+        let env = env();
+
+        let handle = adapter
+            .start(request(&workspace, "do it", &env, 10))
+            .unwrap();
+        let outcome = adapter.wait(&handle).unwrap();
+
+        let message = match &outcome.status {
+            ExecutionStatus::Failed(message) => message.to_owned(),
+            other => panic!("expected a failed outcome, got {other:?}"),
+        };
+        assert!(
+            message.contains("Model unavailable: bogus/bogus"),
+            "{message}"
+        );
+        assert_eq!(outcome.harness_session_id, "ses_1");
+        assert_eq!(outcome.summary.as_deref(), Some("half done"));
+        assert_eq!(outcome.tokens, Some(12));
+        assert_eq!(outcome.cost, Some(0.25));
+    }
+
+    #[test]
+    fn a_session_error_name_fails_even_with_a_zero_exit() {
+        let temp = TempDir::new();
+        let mut adapter = adapter(
+            &temp,
+            r#"#!/bin/sh
+echo '{"type":"step_start","timestamp":1,"sessionID":"ses_2","part":{"type":"step-start"}}'
+echo '{"type":"text","timestamp":2,"sessionID":"ses_2","part":{"type":"text","text":"partial answer"}}'
+echo '{"type":"step_finish","timestamp":3,"sessionID":"ses_2","part":{"type":"step-finish","tokens":{"total":42},"cost":0.125}}'
+echo '{"type":"session.error","timestamp":4,"sessionID":"ses_2","error":{"name":"ProviderAuthError"}}'
+exit 0
+"#,
+        );
+        let workspace = run_workspace(&temp);
+        let env = env();
+
+        let handle = adapter
+            .start(request(&workspace, "do it", &env, 10))
+            .unwrap();
+        let outcome = adapter.wait(&handle).unwrap();
+
+        let message = match &outcome.status {
+            ExecutionStatus::Failed(message) => message.to_owned(),
+            other => panic!("expected a failed outcome, got {other:?}"),
+        };
+        assert!(message.contains("ProviderAuthError"), "{message}");
+        assert_eq!(outcome.harness_session_id, "ses_2");
+        assert_eq!(outcome.summary.as_deref(), Some("partial answer"));
+        assert_eq!(outcome.tokens, Some(42));
+        assert_eq!(outcome.cost, Some(0.125));
+        assert!(!workspace.path().join(STDOUT_FILE).exists());
+        assert!(!workspace.path().join(STDERR_FILE).exists());
+    }
+
+    #[test]
+    fn error_text_falls_back_through_the_real_shapes() {
+        let cases = [
+            (
+                serde_json::json!({"error":{"data":{"message":"data message"}}}),
+                "data message",
+            ),
+            (
+                serde_json::json!({"error":{"message":"run message"}}),
+                "run message",
+            ),
+            (serde_json::json!({"error":{"name":"RunError"}}), "RunError"),
+            (
+                serde_json::json!({"part":{"error":{"data":{"message":"part data"}}}}),
+                "part data",
+            ),
+            (
+                serde_json::json!({"part":{"error":{"message":"part message"}}}),
+                "part message",
+            ),
+            (
+                serde_json::json!({"part":{"error":{"name":"PartError"}}}),
+                "PartError",
+            ),
+        ];
+        for (value, expected) in cases {
+            assert_eq!(reported_error(&value).as_deref(), Some(expected));
+        }
+
+        let precedence =
+            serde_json::json!({"error":{"data":{"message":""},"message":"fallback","name":"last"}});
+        assert_eq!(reported_error(&precedence).as_deref(), Some("fallback"));
+        assert_eq!(
+            reported_error(&serde_json::json!({"error":{"name":"   "}})),
+            None
+        );
+    }
+
+    #[test]
     fn times_out_when_the_harness_never_emits_a_session_id() {
         let temp = TempDir::new();
         let mut adapter = adapter(&temp, "#!/bin/sh\nsleep 5\n");
-        let workspace = adapter.workspace(run_id());
+        let workspace = run_workspace(&temp);
         let env = env();
 
         let error = adapter
@@ -692,7 +805,7 @@ exit 0
             &temp,
             "#!/bin/sh\necho '{\"type\":\"step_start\",\"sessionID\":\"session-1\"}'\nsleep 5\n",
         );
-        let workspace = adapter.workspace(run_id());
+        let workspace = run_workspace(&temp);
         let env = env();
 
         let handle = adapter
@@ -717,7 +830,7 @@ echo '{"type":"step_finish","part":{"tokens":{"total":64},"cost":0.25}}'
 sleep 5
 "#,
         );
-        let workspace = adapter.workspace(run_id());
+        let workspace = run_workspace(&temp);
         let env = env();
 
         let handle = adapter
@@ -741,19 +854,136 @@ sleep 5
             &temp,
             "#!/bin/sh\necho '{\"type\":\"step_start\",\"sessionID\":\"session-1\"}'\nsleep 5\n",
         );
-        let workspace = adapter.workspace(run_id());
+        let workspace = run_workspace(&temp);
         let env = env();
 
         let handle = adapter
             .start(request(&workspace, "do it", &env, 10))
             .unwrap();
         adapter.cancel(&handle).unwrap();
+        assert!(workspace.path().join(STDOUT_FILE).exists());
+        assert!(workspace.path().join(STDERR_FILE).exists());
 
         let outcome = adapter.wait(&handle).unwrap();
         assert_eq!(outcome.status, ExecutionStatus::Cancelled);
         assert_eq!(outcome.harness_session_id, "session-1");
         assert!(!workspace.path().join(STDOUT_FILE).exists());
         assert!(!workspace.path().join(STDERR_FILE).exists());
+    }
+
+    #[test]
+    fn a_cancelled_run_keeps_the_usage_reported_before_it_stopped() {
+        let temp = TempDir::new();
+        let mut adapter = adapter(
+            &temp,
+            r#"#!/bin/sh
+echo '{"type":"step_start","sessionID":"session-1"}'
+echo '{"type":"text","part":{"text":"half done"}}'
+echo '{"type":"step_finish","part":{"tokens":{"total":55},"cost":0.75}}'
+touch reported.txt
+sleep 5
+"#,
+        );
+        let workspace = run_workspace(&temp);
+        let env = env();
+
+        let handle = adapter
+            .start(request(&workspace, "do it", &env, 10))
+            .unwrap();
+        let marker = workspace.path().join("reported.txt");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !marker.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "the harness never reported usage"
+            );
+            sleep(Duration::from_millis(10));
+        }
+
+        adapter.cancel(&handle).unwrap();
+        assert!(workspace.path().join(STDOUT_FILE).exists());
+        assert!(workspace.path().join(STDERR_FILE).exists());
+
+        let outcome = adapter.wait(&handle).unwrap();
+        assert_eq!(outcome.status, ExecutionStatus::Cancelled);
+        assert_eq!(outcome.harness_session_id, "session-1");
+        assert_eq!(outcome.summary.as_deref(), Some("half done"));
+        assert_eq!(outcome.tokens, Some(55));
+        assert_eq!(outcome.cost, Some(0.75));
+        assert!(!workspace.path().join(STDOUT_FILE).exists());
+        assert!(!workspace.path().join(STDERR_FILE).exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cancelling_an_exited_harness_keeps_its_real_status() {
+        let temp = TempDir::new();
+        let mut adapter = adapter(
+            &temp,
+            r#"#!/bin/sh
+echo '{"type":"step_start","sessionID":"session-1"}'
+echo '{"type":"text","part":{"text":"finished"}}'
+echo '{"type":"step_finish","part":{"tokens":{"total":9},"cost":0.5}}'
+echo $$ > harness.pid
+"#,
+        );
+        let workspace = run_workspace(&temp);
+        let env = env();
+
+        let handle = adapter
+            .start(request(&workspace, "do it", &env, 10))
+            .unwrap();
+        let pid_file = workspace.path().join("harness.pid");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !pid_file.exists() {
+            assert!(Instant::now() < deadline, "the harness never started");
+            sleep(Duration::from_millis(10));
+        }
+        let pid: i32 = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let stat_file = PathBuf::from(format!("/proc/{pid}/stat"));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let exited = fs::read_to_string(&stat_file)
+                .ok()
+                .and_then(|stat| stat.split_once(") ").map(|(_, rest)| rest.starts_with('Z')))
+                .unwrap_or(false);
+            if exited {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the harness process {pid} did not exit"
+            );
+            sleep(Duration::from_millis(10));
+        }
+
+        adapter.cancel(&handle).unwrap();
+        let outcome = adapter.wait(&handle).unwrap();
+
+        assert_eq!(outcome.status, ExecutionStatus::Succeeded);
+        assert_eq!(outcome.summary.as_deref(), Some("finished"));
+        assert_eq!(outcome.tokens, Some(9));
+        assert_eq!(outcome.cost, Some(0.5));
+        assert!(!workspace.path().join(STDOUT_FILE).exists());
+        assert!(!workspace.path().join(STDERR_FILE).exists());
+    }
+
+    #[test]
+    fn waiting_for_an_unknown_execution_is_a_transport_error() {
+        let temp = TempDir::new();
+        let mut adapter = adapter(&temp, "#!/bin/sh\nexit 0\n");
+        let handle = ExecutionHandle::new(run_id().clone(), "session-unknown").unwrap();
+
+        let error = adapter.wait(&handle).unwrap_err();
+
+        assert_eq!(
+            error,
+            ExecutionError::Transport("no such execution".to_owned())
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -764,7 +994,7 @@ sleep 5
             &temp,
             "#!/bin/sh\necho '{\"type\":\"step_start\",\"sessionID\":\"session-1\"}'\necho $$ > harness.pid\nsleep 5\n",
         );
-        let workspace = adapter.workspace(run_id());
+        let workspace = run_workspace(&temp);
         let env = env();
         let _handle = adapter
             .start(request(&workspace, "do it", &env, 10))
@@ -809,7 +1039,7 @@ echo '{"type":"text","part":{"text":"no session"}}'
 exit 0
 "#,
         );
-        let workspace = adapter.workspace(run_id());
+        let workspace = run_workspace(&temp);
         let env = env();
 
         let error = adapter
@@ -834,7 +1064,7 @@ echo '{"type":"text","part":{"text":"still parsed"}}'
 echo '{"type":"text","part":{"text":"   "}}'
 "#,
         );
-        let workspace = adapter.workspace(run_id());
+        let workspace = run_workspace(&temp);
         let env = env();
 
         let handle = adapter
@@ -858,7 +1088,7 @@ printf '%s\n' '{"type":"step_start","sessionID":"session-3"}'
 printf '%s\n' '{"type":"text","part":{"text":"line one\nline two\n\n"}}'
 "#,
         );
-        let workspace = adapter.workspace(run_id());
+        let workspace = run_workspace(&temp);
         let env = env();
 
         let handle = adapter
