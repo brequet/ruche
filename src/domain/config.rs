@@ -136,7 +136,12 @@ impl Identity {
         &self.ignored_authors
     }
 
-    /// Optional service account username.
+    /// Optional service account identifier, matched case-insensitively against
+    /// the author values a Source exposes.
+    ///
+    /// Jira Cloud does not expose the account login in issue or comment
+    /// authors; configure this with the account's `accountId` or `displayName`
+    /// instead, which are the values Ruche can observe.
     pub fn service_username(&self) -> Option<&str> {
         self.service_username.as_deref()
     }
