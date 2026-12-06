@@ -468,19 +468,24 @@ fn start_error(context: &str, error: &io::Error) -> ExecutionError {
 mod tests {
     use std::collections::BTreeMap;
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::MutexGuard;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use super::*;
+    use crate::adapters::test_support::serialize_processes;
     use crate::domain::DurationSpec;
 
+    /// A test directory that also serializes tests starting child processes.
     struct TempDir {
         path: PathBuf,
+        _processes: MutexGuard<'static, ()>,
     }
 
     static NEXT: AtomicU32 = AtomicU32::new(0);
 
     impl TempDir {
         fn new() -> Self {
+            let processes = serialize_processes();
             let unique = format!(
                 "ruche-opencode-{}-{}",
                 std::process::id(),
@@ -488,7 +493,10 @@ mod tests {
             );
             let path = std::env::temp_dir().join(unique);
             fs::create_dir_all(&path).unwrap();
-            Self { path }
+            Self {
+                path,
+                _processes: processes,
+            }
         }
     }
 

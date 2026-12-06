@@ -14,4 +14,6 @@ pub mod shell;
 pub mod sources;
 pub mod sqlite;
 mod subprocess;
+#[cfg(test)]
+mod test_support;
 mod workspace;
