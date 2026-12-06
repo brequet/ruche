@@ -128,12 +128,17 @@ impl ActiveCycle {
     /// token, so it cannot hold the join open either.
     fn install(&self) -> (u64, CancellationToken) {
         let token = CancellationToken::new();
-        if self.stopped.load(Ordering::SeqCst) {
-            token.cancel();
-        }
         let sequence = self.next_sequence.fetch_add(1, Ordering::SeqCst);
+        // The stop check and the installation share the slot lock. Shutdown
+        // sets `stopped` before taking that lock, so either it observes this
+        // token and cancels it, or this branch observes `stopped` and cancels
+        // it before installing: a cycle can never race into an uncancelled
+        // slot after shutdown.
         match self.current.lock() {
             Ok(mut current) => {
+                if self.stopped.load(Ordering::SeqCst) {
+                    token.cancel();
+                }
                 *current = Some(InstalledToken {
                     sequence,
                     token: token.clone(),
@@ -306,7 +311,7 @@ impl RunningDaemon {
                         .map_err(|error| daemon_error("the daemon HTTP listener failed", error));
 
                     // The poller observes the same stop signal; aborting is a
-                    // belt-and-braces guard should the bridge task have died.
+                    // belt-and-braces guard should the shutdown bridge have died.
                     poller.abort();
                     let _ = poller.await;
                     result
@@ -1098,7 +1103,7 @@ echo tick
 
         assert!(options.state_dir.join(LOCK_FILE).is_file());
         // The listener socket may take a moment to disappear after the serving
-        // task returns; poll instead of racing the kernel on the same tick.
+        // future returns; poll instead of racing the kernel on the same tick.
         let deadline = Instant::now() + Duration::from_secs(5);
         while std::net::TcpStream::connect((DEFAULT_HOST, port)).is_ok() {
             assert!(
@@ -1195,6 +1200,27 @@ echo tick
             started.elapsed() < Duration::from_secs(5),
             "the Daemon took too long to shut down"
         );
+    }
+
+    #[test]
+    fn shutdown_cancels_both_the_installed_and_any_later_cycle_token() {
+        let active = ActiveCycle::default();
+        let (sequence, installed) = active.install();
+        assert!(!installed.is_cancelled());
+
+        active.cancel();
+        assert!(
+            installed.is_cancelled(),
+            "shutdown must cancel the active cycle"
+        );
+        active.clear(sequence);
+
+        let (later_sequence, later) = active.install();
+        assert!(
+            later.is_cancelled(),
+            "a cycle installed after shutdown must not run"
+        );
+        active.clear(later_sequence);
     }
 
     #[test]

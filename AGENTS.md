@@ -66,9 +66,10 @@ sources:
 ```
 
 The token is never logged. `identity.persona` is required. In v1 the Daemon
-runs one Run at a time: `limits.max_concurrent_runs` defaults to `1` and a
-higher value is accepted but not yet used, while `limits.max_runs_per_resource`
-defaults to `10` and is enforced by the trigger policy.
+runs one Run at a time: `limits.max_concurrent_runs` must be `1` (a higher
+value is rejected when the configuration is parsed), while
+`limits.max_runs_per_resource` defaults to `10` and is enforced by the trigger
+policy.
 
 ## Invariants
 

@@ -1423,7 +1423,8 @@ mod tests {
         ]);
         let candidate = candidate("fp-1");
         let mut store = FakeStore::default();
-        let mut shell = FakeShell::with_outcomes([failed(7, "missing tool"), success("reported")]);
+        let mut shell =
+            FakeShell::with_outcomes([failed(7, "missing command"), success("reported")]);
         let clock = FakeClock::advancing(100, 3);
 
         let outcome = run_shell(
@@ -1443,7 +1444,7 @@ mod tests {
             &RunState::Failed {
                 ended_at: 103,
                 phase: FailurePhase::HookBefore,
-                error: "exited with code 7: missing tool".to_owned(),
+                error: "exited with code 7: missing command".to_owned(),
             }
         );
         assert_eq!(shell.scripts, vec!["./before.sh", "./after_failure.sh"]);
