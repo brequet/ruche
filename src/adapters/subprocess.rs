@@ -53,6 +53,17 @@ pub(crate) enum Completion {
     TimedOut,
 }
 
+/// Why [`Process::wait_until_cancelled`] stopped polling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WaitOutcome {
+    /// The process exited with this status.
+    Exited(ExitStatus),
+    /// The deadline passed and the process group was killed.
+    TimedOut,
+    /// The caller asked to stop and the process group was killed.
+    Cancelled,
+}
+
 impl Process {
     /// Spool the command's output into `workspace`, then start it at the head
     /// of its own process group.
@@ -112,6 +123,33 @@ impl Process {
             if Instant::now() >= deadline {
                 self.stop();
                 return Ok(Completion::TimedOut);
+            }
+            sleep(POLL_INTERVAL);
+        }
+    }
+
+    /// Poll until the process exits, the deadline passes, or `cancelled` returns
+    /// true; in the last two cases the whole process group is killed.
+    ///
+    /// The cancellation check runs between polls, so the caller's flag must be
+    /// cheap to read. An already-exited process keeps its real status: a
+    /// cancellation observed after it finished must not rewrite it.
+    pub(crate) fn wait_until_cancelled(
+        &mut self,
+        deadline: Instant,
+        cancelled: impl Fn() -> bool,
+    ) -> io::Result<WaitOutcome> {
+        loop {
+            if let Some(status) = self.try_wait()? {
+                return Ok(WaitOutcome::Exited(status));
+            }
+            if cancelled() {
+                self.stop();
+                return Ok(WaitOutcome::Cancelled);
+            }
+            if Instant::now() >= deadline {
+                self.stop();
+                return Ok(WaitOutcome::TimedOut);
             }
             sleep(POLL_INTERVAL);
         }

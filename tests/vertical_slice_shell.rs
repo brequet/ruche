@@ -18,8 +18,9 @@ use ruche::adapters::lockfile::RucheLock;
 use ruche::adapters::shell::ShellRunner;
 use ruche::adapters::sqlite::SqliteStore;
 use ruche::app::{
-    Clock, CycleOutcome, CycleRequest, ExecutionError, ExecutionHandle, ExecutionOutcome,
-    ExecutionPort, ExecutionRequest, StorePort, evaluate_and_run_playbook, recover_on_startup,
+    CancellationToken, Clock, CycleOutcome, CycleRequest, ExecutionError, ExecutionHandle,
+    ExecutionOutcome, ExecutionPort, ExecutionRequest, StorePort, evaluate_and_run_playbook,
+    recover_on_startup,
 };
 use ruche::domain::{
     Candidate, Config, Playbook, ResourceKey, RunId, RunState, RunnerKind, SkipReason,
@@ -172,12 +173,14 @@ fn request<'a>(
     config: &'a Config,
     run_id: &str,
 ) -> CycleRequest<'a> {
+    static CANCEL: std::sync::OnceLock<CancellationToken> = std::sync::OnceLock::new();
     CycleRequest {
         playbook,
         candidate,
         config,
         run_id: RunId::new(run_id).unwrap(),
         ruche_url: "http://127.0.0.1:7420",
+        cancel: CANCEL.get_or_init(CancellationToken::new),
     }
 }
 

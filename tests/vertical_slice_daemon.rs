@@ -25,8 +25,8 @@ use ruche::adapters::http_client::HttpClient;
 use ruche::adapters::lockfile::LOCK_FILE;
 use ruche::adapters::shell::ShellRunner;
 use ruche::app::{
-    Clock, CycleOutcome, CycleRequest, ExecutionError, ExecutionHandle, ExecutionOutcome,
-    ExecutionPort, ExecutionRequest, evaluate_and_run_playbook,
+    CancellationToken, Clock, CycleOutcome, CycleRequest, ExecutionError, ExecutionHandle,
+    ExecutionOutcome, ExecutionPort, ExecutionRequest, evaluate_and_run_playbook,
 };
 use ruche::domain::{
     Candidate, Config, ResourceKey, RunId, RunState, StateFingerprint, TriggerDecision,
@@ -178,6 +178,7 @@ fn the_daemon_http_api_and_cli_form_one_vertical_slice() {
     let clock = FakeClock::advancing(1_000, 50);
     let candidate = jira_candidate();
     let config = Config::parse(CONFIG).unwrap();
+    let cancel = CancellationToken::new();
 
     let outcome = evaluate_and_run_playbook(
         &mut store,
@@ -190,6 +191,7 @@ fn the_daemon_http_api_and_cli_form_one_vertical_slice() {
             config: &config,
             run_id: RunId::new("run-1").unwrap(),
             ruche_url: &base_url,
+            cancel: &cancel,
         },
     )
     .unwrap();

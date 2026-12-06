@@ -6,6 +6,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use thiserror::Error;
 
@@ -26,8 +28,8 @@ pub enum StoreError {
     /// The backend refused the operation.
     #[error("the store failed: {0}")]
     Backend(String),
-    /// A stored record could not be decoded into a domain value.
-    #[error("a stored record is corrupt: {0}")]
+    /// A stored row could not be decoded into a domain value.
+    #[error("a stored row is corrupt: {0}")]
     Corrupt(String),
 }
 
@@ -45,7 +47,7 @@ impl StoreError {
 
 /// Persistence of Runs, trigger audits and Correlations.
 ///
-/// The daemon is the only writer; the application layer owns the operations it
+/// The Daemon is the only writer; the application layer owns the operations it
 /// needs, and the adapter owns the storage format.
 ///
 /// Listings are fail-stop: one undecodable Run row fails the whole query with
@@ -251,6 +253,34 @@ pub trait ShellPort {
     fn run(&mut self, command: ShellCommand<'_>) -> Result<ShellOutcome, ShellError>;
 }
 
+/// A one-way flag that asks in-flight work to stop.
+///
+/// The Daemon installs one token per cycle and cancels it on shutdown. Clones
+/// share the same flag, so cancelling any clone stops every holder. This stays
+/// in the application layer with `std` only: the inner layers never depend on
+/// an async runtime.
+#[derive(Debug, Clone, Default)]
+pub struct CancellationToken {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl CancellationToken {
+    /// A token that is not cancelled yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Ask every holder to stop. Idempotent.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    /// Has anyone called [`Self::cancel`] on this token or a clone?
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
 /// One agent execution to start.
 #[derive(Debug, Clone, Copy)]
 pub struct ExecutionRequest<'a> {
@@ -264,6 +294,8 @@ pub struct ExecutionRequest<'a> {
     pub env: &'a BTreeMap<String, String>,
     /// Wall-clock budget for the execution.
     pub timeout: DurationSpec,
+    /// The cycle's cancellation flag; the Harness stops when it is cancelled.
+    pub cancel: &'a CancellationToken,
 }
 
 /// Reference to one execution a Harness has started.
@@ -350,6 +382,9 @@ pub enum ExecutionError {
     /// The execution exceeded its timeout before a handle existed.
     #[error("the harness execution exceeded its timeout")]
     TimedOut,
+    /// The execution was cancelled before it produced a handle.
+    #[error("the harness execution was cancelled")]
+    Cancelled,
     /// The Harness returned a blank session id.
     #[error("the harness returned an empty session id")]
     InvalidSessionId,
@@ -358,16 +393,23 @@ pub enum ExecutionError {
 /// Execution of agent prompts through a Harness.
 ///
 /// `start` registers one execution and returns its handle; `wait` blocks until
-/// it ends; `cancel` asks it to stop. The handle carries the Harness session id
-/// so the caller can store it on the Run before waiting.
+/// it ends, observing the [`CancellationToken`] carried by the start request;
+/// `cancel` asks it to stop. The handle carries the Harness session id so the
+/// caller can store it on the Run before waiting.
 pub trait ExecutionPort {
     /// Start one execution and return its handle.
+    ///
+    /// The request carries the cycle's [`CancellationToken`]; the adapter keeps
+    /// it and stops the execution when `wait` observes it cancelled. A token
+    /// already cancelled before a handle exists returns
+    /// [`ExecutionError::Cancelled`].
     fn start(&mut self, request: ExecutionRequest<'_>) -> Result<ExecutionHandle, ExecutionError>;
 
     /// Block until the execution ends.
     ///
     /// A failed, timed-out or cancelled execution is an `Ok` outcome with the
-    /// corresponding [`ExecutionStatus`]. Only a transport failure is an error.
+    /// corresponding [`ExecutionStatus`]. Only a transport failure, or a
+    /// cancellation before a handle existed, is an error.
     fn wait(&mut self, handle: &ExecutionHandle) -> Result<ExecutionOutcome, ExecutionError>;
 
     /// Ask the execution to stop; already finished executions are not an error.
@@ -399,6 +441,20 @@ mod tests {
             StoreError::corrupt("bad row"),
             StoreError::Corrupt("bad row".to_owned())
         );
+    }
+
+    #[test]
+    fn cancelling_a_token_is_shared_between_clones_and_permanent() {
+        let token = CancellationToken::new();
+        let clone = token.clone();
+        assert!(!token.is_cancelled());
+
+        clone.cancel();
+
+        assert!(token.is_cancelled());
+        assert!(clone.is_cancelled());
+        token.cancel();
+        assert!(token.is_cancelled());
     }
 
     #[test]

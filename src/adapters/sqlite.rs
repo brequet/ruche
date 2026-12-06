@@ -1,4 +1,4 @@
-//! SQLite store: the Daemon's durable record of Runs, audits and Correlations.
+//! SQLite store: the Daemon's durable state for Runs, audits and Correlations.
 //!
 //! One database per state directory. The schema is versioned with
 //! `PRAGMA user_version`, so a new migration appends to [`MIGRATIONS`] and old
@@ -28,6 +28,7 @@ const MIGRATIONS: &[&str] = &[
     MIGRATION_001_INIT,
     MIGRATION_002_RESOURCE_HISTORY,
     MIGRATION_003_AUDIT_BY_RESOURCE,
+    MIGRATION_004_INDEXES,
 ];
 
 /// The initial schema: Runs, Correlations and trigger audits.
@@ -78,11 +79,17 @@ const MIGRATION_002_RESOURCE_HISTORY: &str =
 const MIGRATION_003_AUDIT_BY_RESOURCE: &str =
     "CREATE INDEX audit_by_resource ON trigger_audit (playbook, resource_key, id);";
 
+/// Correlation lookups by target, and audit listings filtered by Playbook.
+const MIGRATION_004_INDEXES: &str = "
+CREATE INDEX correlations_by_to_key ON correlations (to_key);
+CREATE INDEX audit_by_playbook ON trigger_audit (playbook);
+";
+
 const RUN_COLUMNS: &str = "id, playbook, runner_kind, harness_session_id, state_kind, phase, \
                            resource_key, state_fingerprint, started_at, ended_at, summary, error, \
                            tokens, cost";
 
-/// The daemon's SQLite database.
+/// The Daemon's SQLite database.
 #[derive(Debug)]
 pub struct SqliteStore {
     connection: Connection,
@@ -136,8 +143,8 @@ impl SqliteStore {
         let path = ruche_dir.join(DATABASE_FILE);
         // `immutable=1` promises SQLite the file cannot change, so it skips
         // locking and never creates `-shm`/`-wal` sidecars or checkpoints. The
-        // preview tool must leave `.ruche/` byte-for-byte untouched.
-        let uri = format!("file:{}?immutable=1", path.to_string_lossy());
+        // `ruche preview` command must leave `.ruche/` byte-for-byte untouched.
+        let uri = immutable_uri(&path);
         let connection = Connection::open_with_flags(
             uri,
             OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -152,6 +159,27 @@ impl SqliteStore {
         connection.pragma_update(None, "query_only", true)?;
         Ok(Self { connection })
     }
+}
+
+/// The read-only SQLite URI of `path`, with `immutable=1`.
+///
+/// A SQLite URI is not a plain file path: `?`, `#` and `%` would otherwise be
+/// read as query, fragment or escape syntax, and Windows `\` separators must be
+/// escaped too. Every byte outside the URI unreserved set and `/` is therefore
+/// percent-encoded, which round-trips any path on Unix and Windows alike.
+fn immutable_uri(path: &Path) -> String {
+    let mut uri = String::from("file:");
+    for byte in path.to_string_lossy().bytes() {
+        let unreserved =
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/');
+        if unreserved {
+            uri.push(char::from(byte));
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    uri.push_str("?immutable=1");
+    uri
 }
 
 fn initialize(connection: &mut Connection) -> Result<(), SqliteStoreError> {
@@ -432,7 +460,7 @@ pub enum SqliteStoreError {
     /// The database schema is newer than this binary knows.
     #[error("database schema version {found} is newer than the newest known version {known}")]
     UnknownVersion {
-        /// Version recorded in `PRAGMA user_version`.
+        /// Version stored in `PRAGMA user_version`.
         found: i64,
         /// Number of migrations this binary knows.
         known: usize,
@@ -1278,6 +1306,8 @@ mod tests {
         for (name, migration) in [
             ("runs_by_resource_started", "002"),
             ("audit_by_resource", "003"),
+            ("correlations_by_to_key", "004"),
+            ("audit_by_playbook", "004"),
         ] {
             let index: i64 = store
                 .connection
@@ -1294,6 +1324,42 @@ mod tests {
             );
         }
         assert!(store.list_runs(None, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_version_three_database_gains_the_004_indexes() {
+        let temp = TempDir::new();
+        let ruche_dir = temp.path.join(".ruche");
+        fs::create_dir_all(&ruche_dir).unwrap();
+        let path = ruche_dir.join(DATABASE_FILE);
+        {
+            // The schema exactly as the previous binary left it.
+            let connection = Connection::open(&path).unwrap();
+            for migration in &MIGRATIONS[..3] {
+                connection.execute_batch(migration).unwrap();
+            }
+            connection.pragma_update(None, "user_version", 3).unwrap();
+        }
+
+        let store = SqliteStore::open(&ruche_dir).unwrap();
+        let user_version: i64 = store
+            .connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(user_version, 4, "migration 004 must bump user_version");
+
+        for name in ["correlations_by_to_key", "audit_by_playbook"] {
+            let index: i64 = store
+                .connection
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master \
+                     WHERE type = 'index' AND name = ?1",
+                    [name],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(index, 1, "migration 004 must add the `{name}` index");
+        }
     }
 
     #[test]
@@ -1438,6 +1504,48 @@ mod tests {
             assert!(!store.has_active_run().unwrap());
         }
         assert_eq!(snapshot(&directory.path), before);
+    }
+
+    #[test]
+    fn the_read_only_uri_encodes_every_uri_metacharacter() {
+        let uri = immutable_uri(Path::new("/tmp/odd ?#%\\ dir/ruche.sqlite3"));
+
+        assert_eq!(
+            uri,
+            "file:/tmp/odd%20%3F%23%25%5C%20dir/ruche.sqlite3?immutable=1"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_snapshot_handles_uri_metacharacters_in_the_path() {
+        let temp = TempDir::new();
+        let directory = temp.path.join("odd ? # % \\ state");
+        fs::create_dir_all(&directory).unwrap();
+        {
+            let mut store = SqliteStore::open(&directory).unwrap();
+            store
+                .save_run(&simple(
+                    "run-1",
+                    RunState::Succeeded {
+                        ended_at: 110,
+                        summary: Some("done".to_owned()),
+                    },
+                ))
+                .unwrap();
+        }
+
+        let before = snapshot(&directory);
+        {
+            let store = SqliteStore::open_read_only(&directory).unwrap();
+            assert_eq!(store.list_runs(None, None).unwrap().len(), 1);
+            assert!(!store.has_active_run().unwrap());
+        }
+        assert_eq!(
+            snapshot(&directory),
+            before,
+            "a read-only open must not create sidecars or touch the database"
+        );
     }
 
     #[test]

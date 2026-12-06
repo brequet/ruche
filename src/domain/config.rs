@@ -288,7 +288,10 @@ impl RepoEntry {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
+    /// Runs executed at once. v1 owns a single execution slot, so this must
+    /// be `1`; a larger value is rejected instead of silently ignored.
     #[serde(default = "default_max_concurrent_runs")]
+    #[schemars(schema_with = "max_concurrent_runs_schema")]
     max_concurrent_runs: u32,
     #[serde(default = "default_max_runs_per_resource")]
     max_runs_per_resource: u32,
@@ -363,7 +366,7 @@ fn validate(file: &ConfigFile) -> Result<(), ConfigParseError> {
         ensure_non_empty("repos.path", &repo.path)?;
         env::validate(&repo.path)?;
     }
-    if file.limits.max_concurrent_runs < 1 {
+    if file.limits.max_concurrent_runs != 1 {
         return Err(ConfigParseError::InvalidConcurrency);
     }
     if file.limits.max_runs_per_resource < 1 {
@@ -432,6 +435,31 @@ impl Default for Limits {
     }
 }
 
+/// The schema of the single execution slot: exactly `1`, with the v1 reason.
+fn max_concurrent_runs_schema(
+    _: &mut schemars::r#gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    use schemars::schema::{InstanceType, Metadata, NumberValidation, Schema, SchemaObject};
+
+    Schema::Object(SchemaObject {
+        metadata: Some(Box::new(Metadata {
+            description: Some(
+                "Runs executed at once. v1 executes one Run at a time, so this must be 1."
+                    .to_owned(),
+            ),
+            default: Some(serde_json::json!(1)),
+            ..Metadata::default()
+        })),
+        instance_type: Some(InstanceType::Integer.into()),
+        number: Some(Box::new(NumberValidation {
+            minimum: Some(1.0),
+            maximum: Some(1.0),
+            ..NumberValidation::default()
+        })),
+        ..SchemaObject::default()
+    })
+}
+
 /// Why a configuration document was rejected.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ConfigParseError {
@@ -444,8 +472,8 @@ pub enum ConfigParseError {
         /// The offending field path.
         field: &'static str,
     },
-    /// `max_concurrent_runs` was zero.
-    #[error("`limits.max_concurrent_runs` must be at least 1")]
+    /// `max_concurrent_runs` was not the single slot v1 supports.
+    #[error("v1 executes one Run at a time; `limits.max_concurrent_runs` must be 1")]
     InvalidConcurrency,
     /// `max_runs_per_resource` was zero.
     #[error("`limits.max_runs_per_resource` must be at least 1")]
@@ -493,7 +521,7 @@ repos:
     path: /srv/backend
     description: The backend service
 limits:
-  max_concurrent_runs: 2
+  max_concurrent_runs: 1
   max_runs_per_resource: 5
   default_shell: bash
   default_timeout_opencode: 1h
@@ -532,7 +560,7 @@ limits:
         assert_eq!(config.repos()[0].path(), "/srv/backend");
         assert_eq!(config.repos()[0].description(), "The backend service");
 
-        assert_eq!(config.limits().max_concurrent_runs(), 2);
+        assert_eq!(config.limits().max_concurrent_runs(), 1);
         assert_eq!(config.limits().max_runs_per_resource(), 5);
         assert_eq!(config.limits().default_shell(), "bash");
         assert_eq!(config.limits().default_timeout_opencode().as_secs(), 3_600);
@@ -763,6 +791,17 @@ sources:
     }
 
     #[test]
+    fn rejects_more_than_one_concurrent_run_in_v1() {
+        let yaml = "identity:\n  persona: bot\nlimits:\n  max_concurrent_runs: 2\n";
+        let error = Config::parse(yaml).unwrap_err();
+        assert_eq!(error, ConfigParseError::InvalidConcurrency);
+        assert!(
+            error.to_string().contains("one Run at a time"),
+            "the rejection must explain the v1 limit: {error}"
+        );
+    }
+
+    #[test]
     fn rejects_a_zero_poll_interval() {
         let yaml = r#"identity:
   persona: bot
@@ -833,5 +872,11 @@ sources:
         assert!(json.get("properties").is_some());
         assert!(json["properties"].get("identity").is_some());
         assert!(json["properties"].get("limits").is_some());
+
+        let concurrency = &json["definitions"]["Limits"]["properties"]["max_concurrent_runs"];
+        assert_eq!(concurrency["type"], "integer");
+        assert_eq!(concurrency["minimum"], serde_json::json!(1.0));
+        assert_eq!(concurrency["maximum"], serde_json::json!(1.0));
+        assert_eq!(concurrency["default"], 1);
     }
 }
