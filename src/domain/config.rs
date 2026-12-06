@@ -268,10 +268,10 @@ fn validate(file: &ConfigFile) -> Result<(), ConfigParseError> {
     ensure_non_empty("identity.persona", &file.identity.persona)?;
     env::validate(&file.identity.persona)?;
     if let Some(jira) = &file.sources.jira {
-        validate_source("sources.jira", jira)?;
+        validate_source("sources.jira", "sources.jira.poll_interval", jira)?;
     }
     if let Some(gitlab) = &file.sources.gitlab {
-        validate_source("sources.gitlab", gitlab)?;
+        validate_source("sources.gitlab", "sources.gitlab.poll_interval", gitlab)?;
     }
     for repo in &file.repos {
         ensure_non_empty("repos.name", &repo.name)?;
@@ -288,11 +288,18 @@ fn validate(file: &ConfigFile) -> Result<(), ConfigParseError> {
     Ok(())
 }
 
-fn validate_source(field: &'static str, source: &SourceConnection) -> Result<(), ConfigParseError> {
+fn validate_source(
+    field: &'static str,
+    poll_field: &'static str,
+    source: &SourceConnection,
+) -> Result<(), ConfigParseError> {
     ensure_non_empty(field, &source.url)?;
     ensure_non_empty(field, &source.token)?;
     env::validate(&source.url)?;
     env::validate(&source.token)?;
+    if source.poll_interval.as_secs() == 0 {
+        return Err(ConfigParseError::ZeroDuration { field: poll_field });
+    }
     Ok(())
 }
 
@@ -353,6 +360,12 @@ pub enum ConfigParseError {
     /// `max_runs_per_resource` was zero.
     #[error("`limits.max_runs_per_resource` must be at least 1")]
     InvalidResourceBudget,
+    /// A poll interval was zero.
+    #[error("`{field}` must be greater than `0s`")]
+    ZeroDuration {
+        /// The offending field path.
+        field: &'static str,
+    },
     /// An environment reference was malformed.
     #[error(transparent)]
     Env(#[from] EnvError),
@@ -560,6 +573,24 @@ sources:
         assert_eq!(
             Config::parse(budget).unwrap_err(),
             ConfigParseError::InvalidResourceBudget
+        );
+    }
+
+    #[test]
+    fn rejects_a_zero_poll_interval() {
+        let yaml = r#"identity:
+  persona: bot
+sources:
+  jira:
+    url: https://jira.example.com
+    token: $JIRA_TOKEN
+    poll_interval: 0s
+"#;
+        assert_eq!(
+            Config::parse(yaml).unwrap_err(),
+            ConfigParseError::ZeroDuration {
+                field: "sources.jira.poll_interval"
+            }
         );
     }
 

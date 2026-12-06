@@ -14,6 +14,6 @@ pub use orchestrator::{
 };
 pub use ports::{
     Clock, ExecutionError, ExecutionHandle, ExecutionOutcome, ExecutionPort, ExecutionRequest,
-    IdGenerator, ShellCommand, ShellError, ShellOutcome, ShellPort, SourceError, SourcePort,
-    StoreError, StorePort, Workspace,
+    ExecutionStatus, IdGenerator, ShellCommand, ShellError, ShellOutcome, ShellPort, SourceError,
+    SourcePort, StoreError, StorePort, Workspace, WorkspaceError, WorkspacePort,
 };

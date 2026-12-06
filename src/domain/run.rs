@@ -10,6 +10,7 @@ use std::fmt;
 use thiserror::Error;
 
 use super::ids::{ResourceKey, RunId, StateFingerprint};
+use super::playbook::RunnerKind;
 
 /// Where an active Run currently is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -207,6 +208,34 @@ impl RunState {
             Self::Cancelled { .. } => "cancelled",
         }
     }
+
+    /// The active phase or the phase the Run failed in, when it has one.
+    pub const fn phase_str(&self) -> Option<&'static str> {
+        match self {
+            Self::Active { phase } => Some(phase.as_str()),
+            Self::Failed { phase, .. } | Self::TimedOut { phase, .. } => Some(phase.as_str()),
+            _ => None,
+        }
+    }
+
+    /// The one-line outcome a successful runner reported, when present.
+    pub fn summary(&self) -> Option<&str> {
+        match self {
+            Self::Succeeded { summary, .. } | Self::CompletedWithHookError { summary, .. } => {
+                summary.as_deref()
+            }
+            _ => None,
+        }
+    }
+
+    /// The failure detail: the runner or hook error, when the Run has one.
+    pub fn error_detail(&self) -> Option<&str> {
+        match self {
+            Self::Failed { error, .. } => Some(error),
+            Self::CompletedWithHookError { hook_error, .. } => Some(hook_error),
+            _ => None,
+        }
+    }
 }
 
 /// Everything needed to assemble a Run.
@@ -216,9 +245,10 @@ pub struct RunSpec<'a> {
     pub id: RunId,
     /// Playbook name.
     pub playbook: &'a str,
-    /// Runner kind, such as `opencode` or `shell`.
-    pub runner_kind: &'a str,
-    /// Session id inside the Harness, once known.
+    /// Runner the Playbook declares.
+    pub runner_kind: RunnerKind,
+    /// Session id inside the Harness, once known. Only meaningful when
+    /// restoring a persisted Run; a fresh Run starts without one.
     pub harness_session_id: Option<&'a str>,
     /// Resource the Run works on.
     pub resource_key: ResourceKey,
@@ -226,9 +256,11 @@ pub struct RunSpec<'a> {
     pub state_fingerprint: StateFingerprint,
     /// When the Run started, in seconds since the epoch.
     pub started_at: u64,
-    /// Tokens the Harness measured, once known.
+    /// Tokens the Harness measured, once known. Only meaningful when restoring
+    /// a persisted Run.
     pub tokens: Option<u64>,
-    /// Cost the Harness measured, once known.
+    /// Cost the Harness measured, once known. Only meaningful when restoring a
+    /// persisted Run.
     pub cost: Option<f64>,
 }
 
@@ -237,7 +269,7 @@ pub struct RunSpec<'a> {
 pub struct Run {
     id: RunId,
     playbook: String,
-    runner_kind: String,
+    runner_kind: RunnerKind,
     harness_session_id: Option<String>,
     resource_key: ResourceKey,
     state_fingerprint: StateFingerprint,
@@ -249,29 +281,64 @@ pub struct Run {
 
 impl Run {
     /// Start a Run in one of its valid initial phases.
+    ///
+    /// A fresh Run has no Harness session and no recorded usage yet;
+    /// [`RunSpec::harness_session_id`], [`RunSpec::tokens`] and
+    /// [`RunSpec::cost`] are only read by [`Run::restore`].
     pub fn start(spec: RunSpec<'_>, phase: StartPhase) -> Self {
-        Self::restore(
-            spec,
-            RunState::Active {
-                phase: phase.as_active_phase(),
-            },
-        )
-    }
-
-    /// Rebuild a Run from persisted fields, including a terminal state.
-    pub fn restore(spec: RunSpec<'_>, state: RunState) -> Self {
         Self {
             id: spec.id,
             playbook: spec.playbook.to_owned(),
-            runner_kind: spec.runner_kind.to_owned(),
-            harness_session_id: spec.harness_session_id.map(str::to_owned),
+            runner_kind: spec.runner_kind,
+            harness_session_id: None,
+            resource_key: spec.resource_key,
+            state_fingerprint: spec.state_fingerprint,
+            started_at: spec.started_at,
+            tokens: None,
+            cost: None,
+            state: RunState::Active {
+                phase: phase.as_active_phase(),
+            },
+        }
+    }
+
+    /// Rebuild a Run from persisted fields, including a terminal state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RunError::EmptyHarnessSessionId`] when a stored session id is
+    /// blank, and [`RunError::InvalidCost`] unless a stored cost is finite and
+    /// non-negative. A stored Run with invalid fields is corrupt rather than
+    /// silently normalized.
+    pub fn restore(spec: RunSpec<'_>, state: RunState) -> Result<Self, RunError> {
+        let harness_session_id = match spec.harness_session_id {
+            Some(session_id) => {
+                let trimmed = session_id.trim();
+                if trimmed.is_empty() {
+                    return Err(RunError::EmptyHarnessSessionId);
+                }
+                Some(trimmed.to_owned())
+            }
+            None => None,
+        };
+        if let Some(cost) = spec.cost
+            && (!cost.is_finite() || cost < 0.0)
+        {
+            return Err(RunError::InvalidCost);
+        }
+
+        Ok(Self {
+            id: spec.id,
+            playbook: spec.playbook.to_owned(),
+            runner_kind: spec.runner_kind,
+            harness_session_id,
             resource_key: spec.resource_key,
             state_fingerprint: spec.state_fingerprint,
             started_at: spec.started_at,
             tokens: spec.tokens,
             cost: spec.cost,
             state,
-        }
+        })
     }
 
     /// Identity of this Run.
@@ -284,9 +351,9 @@ impl Run {
         &self.playbook
     }
 
-    /// The runner kind, such as `opencode` or `shell`.
-    pub fn runner_kind(&self) -> &str {
-        &self.runner_kind
+    /// The runner the Playbook declares.
+    pub const fn runner_kind(&self) -> RunnerKind {
+        self.runner_kind
     }
 
     /// The Harness session, once one exists.
@@ -546,7 +613,7 @@ mod tests {
         RunSpec {
             id: RunId::new("run-1").unwrap(),
             playbook: "implement-ticket",
-            runner_kind: "opencode",
+            runner_kind: RunnerKind::Opencode,
             harness_session_id: None,
             resource_key: resource,
             state_fingerprint: StateFingerprint::new(fingerprint).unwrap(),
@@ -860,5 +927,120 @@ mod tests {
         }
         assert_eq!(ActivePhase::parse("later"), None);
         assert_eq!(FailurePhase::parse("hook_after"), None);
+    }
+
+    #[test]
+    fn restore_trims_a_session_and_rejects_a_blank_one() {
+        let mut restored = spec(key(), "fp-1");
+        restored.harness_session_id = Some("  session-1 \n");
+        let run = Run::restore(
+            restored,
+            RunState::Succeeded {
+                ended_at: 200,
+                summary: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(run.harness_session_id(), Some("session-1"));
+
+        for blank in ["", "   ", "\n\t"] {
+            let mut restored = spec(key(), "fp-1");
+            restored.harness_session_id = Some(blank);
+            assert_eq!(
+                Run::restore(
+                    restored,
+                    RunState::Succeeded {
+                        ended_at: 200,
+                        summary: None,
+                    }
+                ),
+                Err(RunError::EmptyHarnessSessionId)
+            );
+        }
+    }
+
+    #[test]
+    fn restore_rejects_an_invalid_cost() {
+        for cost in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut restored = spec(key(), "fp-1");
+            restored.cost = Some(cost);
+            assert_eq!(
+                Run::restore(
+                    restored,
+                    RunState::Succeeded {
+                        ended_at: 200,
+                        summary: None,
+                    }
+                ),
+                Err(RunError::InvalidCost)
+            );
+        }
+
+        let mut restored = spec(key(), "fp-1");
+        restored.cost = Some(0.0);
+        assert!(
+            Run::restore(
+                restored,
+                RunState::Succeeded {
+                    ended_at: 200,
+                    summary: None,
+                }
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_restored_run_keeps_its_typed_runner() {
+        let mut restored = spec(key(), "fp-1");
+        restored.runner_kind = RunnerKind::Shell;
+        let run = Run::restore(
+            restored,
+            RunState::Succeeded {
+                ended_at: 200,
+                summary: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(run.runner_kind(), RunnerKind::Shell);
+
+        let started = Run::start(spec(key(), "fp-1"), StartPhase::Executing);
+        assert_eq!(started.runner_kind(), RunnerKind::Opencode);
+    }
+
+    #[test]
+    fn state_read_accessors_project_the_same_fields() {
+        let succeeded = RunState::Succeeded {
+            ended_at: 10,
+            summary: Some("done".to_owned()),
+        };
+        assert_eq!(succeeded.summary(), Some("done"));
+        assert_eq!(succeeded.error_detail(), None);
+        assert_eq!(succeeded.phase_str(), None);
+
+        let failed = RunState::Failed {
+            ended_at: 10,
+            phase: FailurePhase::Runner,
+            error: "boom".to_owned(),
+        };
+        assert_eq!(failed.summary(), None);
+        assert_eq!(failed.error_detail(), Some("boom"));
+        assert_eq!(failed.phase_str(), Some("runner"));
+
+        let hook = RunState::CompletedWithHookError {
+            ended_at: 10,
+            summary: Some("pushed".to_owned()),
+            hook_error: "notify failed".to_owned(),
+        };
+        assert_eq!(hook.summary(), Some("pushed"));
+        assert_eq!(hook.error_detail(), Some("notify failed"));
+        assert_eq!(hook.phase_str(), None);
+
+        let timed_out = RunState::TimedOut {
+            ended_at: 10,
+            phase: FailurePhase::HookBefore,
+        };
+        assert_eq!(timed_out.phase_str(), Some("hook_before"));
+        assert_eq!(timed_out.error_detail(), None);
     }
 }

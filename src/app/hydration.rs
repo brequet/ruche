@@ -75,38 +75,37 @@ impl<'a> Hydration<'a> {
         });
 
         for run in runs {
+            let state = run.state();
             let _ = write!(
                 output,
                 "- {} ({}): {}, started {}",
                 run.id(),
                 run.playbook(),
-                run.state().label(),
+                state.label(),
                 run.started_at()
             );
-            if let Some(ended_at) = run.state().ended_at() {
+            if let Some(ended_at) = state.ended_at() {
                 let _ = write!(output, ", ended {ended_at}");
             }
-            match run.state() {
-                RunState::Succeeded { summary, .. }
-                | RunState::CompletedWithHookError { summary, .. } => {
-                    if let Some(summary) = summary {
-                        let _ = write!(output, ", summary: {summary}");
+            if let Some(summary) = state.summary() {
+                let _ = write!(output, ", summary: {summary}");
+            }
+            match state {
+                RunState::Failed { .. } => {
+                    if let Some(error) = state.error_detail() {
+                        let _ = write!(output, ", error: {error}");
                     }
                 }
-                _ => {}
-            }
-            match run.state() {
-                RunState::Failed { error, .. } => {
-                    let _ = write!(output, ", error: {error}");
-                }
-                RunState::CompletedWithHookError { hook_error, .. } => {
-                    let _ = write!(output, ", hook_error: {hook_error}");
+                RunState::CompletedWithHookError { .. } => {
+                    if let Some(hook_error) = state.error_detail() {
+                        let _ = write!(output, ", hook_error: {hook_error}");
+                    }
                 }
                 _ => {}
             }
             output.push('\n');
 
-            if matches!(run.state(), RunState::Interrupted { .. }) {
+            if matches!(state, RunState::Interrupted { .. }) {
                 render_interrupted_warning(output, run.harness_session_id());
             }
         }
@@ -179,7 +178,9 @@ fn render_none(output: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{ActivePhase, Config, FailurePhase, RunId, RunSpec, StateFingerprint};
+    use crate::domain::{
+        ActivePhase, Config, FailurePhase, RunId, RunSpec, RunnerKind, StateFingerprint,
+    };
 
     const PLAYBOOK: &str = "implement-ticket";
 
@@ -201,7 +202,7 @@ mod tests {
             RunSpec {
                 id: RunId::new(id).unwrap(),
                 playbook: PLAYBOOK,
-                runner_kind: "opencode",
+                runner_kind: RunnerKind::Opencode,
                 harness_session_id,
                 resource_key: key(),
                 state_fingerprint: StateFingerprint::new("fp-1").unwrap(),
@@ -211,6 +212,7 @@ mod tests {
             },
             state,
         )
+        .unwrap()
     }
 
     fn repos() -> Vec<RepoEntry> {
@@ -375,21 +377,6 @@ mod tests {
                 "  WARNING: this run was interrupted; no harness session was recorded.\n"
             )
         );
-        assert!(!rendered.contains("resume harness session"));
-    }
-
-    #[test]
-    fn interrupted_run_with_a_blank_session_says_no_session_was_recorded() {
-        let runs = [restore_run(
-            "run-1",
-            100,
-            Some("   "),
-            RunState::Interrupted { ended_at: 110 },
-        )];
-
-        let rendered = Hydration::new(&key(), &runs, &[], &[]).render();
-
-        assert!(rendered.contains("no harness session was recorded"));
         assert!(!rendered.contains("resume harness session"));
     }
 

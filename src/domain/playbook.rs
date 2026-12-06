@@ -35,6 +35,15 @@ impl RunnerKind {
             Self::Shell => "shell",
         }
     }
+
+    /// Parse the keyword used in frontmatter.
+    pub fn parse(label: &str) -> Option<Self> {
+        match label.trim() {
+            "opencode" => Some(Self::Opencode),
+            "shell" => Some(Self::Shell),
+            _ => None,
+        }
+    }
 }
 
 /// The lifecycle state a GitLab merge request must be in.
@@ -65,7 +74,7 @@ pub enum GitlabMrCondition {
 
 /// One trigger declared in a Playbook's `on` list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "source")]
+#[serde(tag = "source", deny_unknown_fields)]
 pub enum TriggerSpec {
     /// A Jira search.
     #[serde(rename = "jira")]
@@ -289,6 +298,9 @@ impl Playbook {
             trigger.validate()?;
         }
         raw.hooks.validate()?;
+        if let Some(timeout) = raw.timeout {
+            ensure_positive("timeout", timeout)?;
+        }
         if let Some(template) = &raw.workspace_template {
             ensure_non_empty("workspace_template", template)?;
             ensure_no_template("workspace_template", template)?;
@@ -337,6 +349,9 @@ impl TriggerSpec {
                 ensure_non_empty("on.gitlab.mr.group", group)?;
                 ensure_no_template("on.gitlab.mr.group", group)?;
                 env::validate(group)?;
+                if let Some(lookback_window) = lookback_window {
+                    ensure_positive("on.gitlab.mr.lookback_window", *lookback_window)?;
+                }
                 if *state == GitlabMrState::Merged && lookback_window.is_none() {
                     return Err(PlaybookParseError::MissingLookbackWindow);
                 }
@@ -400,6 +415,13 @@ fn default_max_attempts() -> u32 {
 fn ensure_non_empty(field: &'static str, value: &str) -> Result<(), PlaybookParseError> {
     if value.trim().is_empty() {
         return Err(PlaybookParseError::EmptyField { field });
+    }
+    Ok(())
+}
+
+fn ensure_positive(field: &'static str, duration: DurationSpec) -> Result<(), PlaybookParseError> {
+    if duration.as_secs() == 0 {
+        return Err(PlaybookParseError::ZeroDuration { field });
     }
     Ok(())
 }
@@ -471,6 +493,12 @@ pub enum PlaybookParseError {
     /// `max_attempts` was zero.
     #[error("`max_attempts` must be at least 1")]
     InvalidMaxAttempts,
+    /// A duration that must make progress was zero.
+    #[error("`{field}` must be greater than `0s`")]
+    ZeroDuration {
+        /// The offending field path.
+        field: &'static str,
+    },
     /// A merged merge request trigger omitted its lookback window.
     #[error("`on.gitlab.mr` with `state: merged` requires a `lookback_window`")]
     MissingLookbackWindow,
@@ -1129,6 +1157,88 @@ echo x
             Playbook::parse(markdown),
             Err(PlaybookParseError::Yaml(_))
         ));
+    }
+
+    #[test]
+    fn rejects_a_zero_timeout_or_lookback_window_but_allows_zero_cooldown() {
+        let timeout = r#"---
+name: timed
+runner: shell
+on:
+  - source: cron
+    schedule: "0 * * * *"
+timeout: 0s
+---
+echo x
+"#;
+        assert_eq!(
+            Playbook::parse(timeout).unwrap_err(),
+            PlaybookParseError::ZeroDuration { field: "timeout" }
+        );
+
+        let lookback = r#"---
+name: maintain
+runner: shell
+on:
+  - source: gitlab.mr
+    group: my-org/backend
+    state: opened
+    lookback_window: 0s
+---
+echo maintain
+"#;
+        assert_eq!(
+            Playbook::parse(lookback).unwrap_err(),
+            PlaybookParseError::ZeroDuration {
+                field: "on.gitlab.mr.lookback_window"
+            }
+        );
+
+        let cooldown = r#"---
+name: timed
+runner: shell
+on:
+  - source: cron
+    schedule: "0 * * * *"
+cooldown: 0s
+---
+echo x
+"#;
+        assert_eq!(
+            Playbook::parse(cooldown)
+                .unwrap()
+                .cooldown()
+                .map(DurationSpec::as_secs),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_trigger_fields() {
+        let markdown = r#"---
+name: noop
+runner: shell
+on:
+  - source: cron
+    schedule: "0 * * * *"
+    jql: "project = SAM"
+---
+echo x
+"#;
+        assert!(matches!(
+            Playbook::parse(markdown),
+            Err(PlaybookParseError::Yaml(_))
+        ));
+    }
+
+    #[test]
+    fn runner_keywords_round_trip() {
+        assert_eq!(RunnerKind::parse("opencode"), Some(RunnerKind::Opencode));
+        assert_eq!(RunnerKind::parse(" shell "), Some(RunnerKind::Shell));
+        assert_eq!(RunnerKind::parse("docker"), None);
+        for runner in [RunnerKind::Opencode, RunnerKind::Shell] {
+            assert_eq!(RunnerKind::parse(runner.as_str()), Some(runner));
+        }
     }
 
     #[test]

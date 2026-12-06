@@ -12,7 +12,7 @@ use thiserror::Error;
 
 use crate::app::{StoreError, StorePort};
 use crate::domain::{
-    ActivePhase, Correlation, FailurePhase, ResourceKey, Run, RunId, RunSpec, RunState,
+    ActivePhase, Correlation, FailurePhase, ResourceKey, Run, RunId, RunSpec, RunState, RunnerKind,
     StateFingerprint, TriggerAudit, TriggerDecision,
 };
 
@@ -427,34 +427,15 @@ struct StoredRun {
 }
 
 fn encode_run(run: &Run) -> Result<StoredRun, StoreError> {
-    if let Some(cost) = run.cost()
-        && (!cost.is_finite() || cost < 0.0)
-    {
-        return Err(StoreError::backend(
-            "a run cost must be a non-negative finite number",
-        ));
-    }
     let state = run.state();
-    let (summary, error) = match state {
-        RunState::Succeeded { summary, .. } => (summary.clone(), None),
-        RunState::CompletedWithHookError {
-            summary,
-            hook_error,
-            ..
-        } => (summary.clone(), Some(hook_error.clone())),
-        RunState::Failed { error, .. } => (None, Some(error.clone())),
-        _ => (None, None),
-    };
-    let phase = match state {
-        RunState::Active { phase } => Some(phase.as_str()),
-        RunState::Failed { phase, .. } | RunState::TimedOut { phase, .. } => Some(phase.as_str()),
-        _ => None,
-    };
+    let summary = state.summary().map(str::to_owned);
+    let error = state.error_detail().map(str::to_owned);
+    let phase = state.phase_str();
 
     Ok(StoredRun {
         id: run.id().to_string(),
         playbook: run.playbook().to_owned(),
-        runner_kind: run.runner_kind().to_owned(),
+        runner_kind: run.runner_kind().as_str().to_owned(),
         harness_session_id: run.harness_session_id().map(str::to_owned),
         state_kind: state.label(),
         phase,
@@ -538,6 +519,8 @@ fn decode_run(stored: StoredRunRow) -> Result<Run, StoreError> {
     } = stored;
 
     let run_id = RunId::new(&id).map_err(|source| corrupt_run(&id, source))?;
+    let runner_kind = RunnerKind::parse(&runner_kind)
+        .ok_or_else(|| corrupt_run(&id, format!("unknown runner `{runner_kind}`")))?;
     let key: ResourceKey = resource_key
         .parse()
         .map_err(|source| corrupt_run(&id, source))?;
@@ -547,17 +530,12 @@ fn decode_run(stored: StoredRunRow) -> Result<Run, StoreError> {
     let tokens = tokens
         .map(|value| u64::try_from(value).map_err(|_| corrupt_run(&id, "tokens are negative")))
         .transpose()?;
-    if let Some(cost) = cost
-        && (!cost.is_finite() || cost < 0.0)
-    {
-        return Err(corrupt_run(&id, "cost is not a non-negative finite number"));
-    }
 
-    Ok(Run::restore(
+    Run::restore(
         RunSpec {
             id: run_id,
             playbook: &playbook,
-            runner_kind: &runner_kind,
+            runner_kind,
             harness_session_id: harness_session_id.as_deref(),
             resource_key: key,
             state_fingerprint: fingerprint,
@@ -567,7 +545,8 @@ fn decode_run(stored: StoredRunRow) -> Result<Run, StoreError> {
             cost,
         },
         state,
-    ))
+    )
+    .map_err(|error| corrupt_run(&id, error))
 }
 
 fn decode_state(
@@ -744,7 +723,7 @@ mod tests {
             RunSpec {
                 id: RunId::new(id).unwrap(),
                 playbook,
-                runner_kind: "shell",
+                runner_kind: RunnerKind::Shell,
                 harness_session_id: Some("session-1"),
                 resource_key: ResourceKey::jira(resource).unwrap(),
                 state_fingerprint: StateFingerprint::new(fingerprint).unwrap(),
@@ -754,6 +733,7 @@ mod tests {
             },
             state,
         )
+        .unwrap()
     }
 
     fn simple(id: &str, state: RunState) -> Run {
@@ -831,7 +811,7 @@ mod tests {
                 .expect("the run must exist");
             assert_eq!(loaded.state(), state, "state {state:?} did not round-trip");
             assert_eq!(loaded.playbook(), "deploy");
-            assert_eq!(loaded.runner_kind(), "shell");
+            assert_eq!(loaded.runner_kind(), RunnerKind::Shell);
             assert_eq!(loaded.harness_session_id(), Some("session-1"));
             assert_eq!(loaded.resource_key().to_string(), "jira:SAM-1");
             assert_eq!(loaded.state_fingerprint().to_string(), "fp-1");
@@ -904,33 +884,26 @@ mod tests {
     }
 
     #[test]
-    fn an_invalid_cost_cannot_be_persisted() {
+    fn a_corrupt_cost_or_session_is_rejected_by_restore() {
         let mut store = SqliteStore::in_memory().unwrap();
-        let run = Run::restore(
-            RunSpec {
-                id: RunId::new("run-bad-cost").unwrap(),
-                playbook: "deploy",
-                runner_kind: "shell",
-                harness_session_id: None,
-                resource_key: key(),
-                state_fingerprint: StateFingerprint::new("fp-1").unwrap(),
-                started_at: 100,
-                tokens: Some(10),
-                cost: Some(-1.0),
-            },
-            RunState::Succeeded {
-                ended_at: 110,
-                summary: None,
-            },
-        );
+        store.save_run(&active("run-1")).unwrap();
+        store
+            .connection
+            .execute("UPDATE runs SET cost = -1.0 WHERE id = 'run-1'", [])
+            .unwrap();
 
-        assert_eq!(
-            store.save_run(&run),
-            Err(StoreError::backend(
-                "a run cost must be a non-negative finite number"
-            ))
-        );
-        assert!(store.get_run(run.id()).unwrap().is_none());
+        let error = store.get_run(&RunId::new("run-1").unwrap()).unwrap_err();
+        assert!(matches!(error, StoreError::Corrupt(_)), "{error:?}");
+
+        store
+            .connection
+            .execute(
+                "UPDATE runs SET cost = NULL, harness_session_id = '   ' WHERE id = 'run-1'",
+                [],
+            )
+            .unwrap();
+        let error = store.get_run(&RunId::new("run-1").unwrap()).unwrap_err();
+        assert!(matches!(error, StoreError::Corrupt(_)), "{error:?}");
     }
 
     #[test]

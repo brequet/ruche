@@ -149,6 +149,40 @@ impl fmt::Display for Workspace {
     }
 }
 
+/// Why a Workspace could not be prepared.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum WorkspaceError {
+    /// The directory could not be created or seeded.
+    #[error("cannot prepare the workspace `{workspace}`: {reason}")]
+    Prepare {
+        /// The offending Workspace.
+        workspace: PathBuf,
+        /// Why preparation failed.
+        reason: String,
+    },
+}
+
+/// Preparation of the isolated directory a Run executes in.
+///
+/// One seam owns creation and optional template seeding, so the `shell` and
+/// `opencode` lifecycles prepare the Workspace exactly once, before any hook.
+pub trait WorkspacePort {
+    /// The Workspace this Run's steps will use.
+    fn workspace(&self, run: &RunId) -> Workspace;
+
+    /// Create the Workspace and seed it from `template`, once, before hooks.
+    ///
+    /// The copy is recursive over regular files and directories. Symbolic
+    /// links and other special entries are not copied, and a missing or
+    /// unreadable template fails rather than running in a half-prepared
+    /// Workspace.
+    fn prepare(
+        &mut self,
+        workspace: &Workspace,
+        template: Option<&str>,
+    ) -> Result<(), WorkspaceError>;
+}
+
 /// One deterministic command to execute.
 #[derive(Debug, Clone, Copy)]
 pub struct ShellCommand<'a> {
@@ -187,9 +221,6 @@ pub enum ShellOutcome {
 
 /// Deterministic execution of shell scripts and hooks.
 pub trait ShellPort {
-    /// The Workspace this Run's commands will use.
-    fn workspace(&self, run: &RunId) -> Workspace;
-
     /// Execute one command to completion, or until its timeout.
     fn run(&mut self, command: ShellCommand<'_>) -> Result<ShellOutcome, ShellError>;
 }
@@ -199,16 +230,8 @@ pub trait ShellPort {
 pub struct ExecutionRequest<'a> {
     /// The Run this execution belongs to.
     pub run: &'a RunId,
-    /// The Workspace the Harness works in.
+    /// The prepared Workspace the Harness works in.
     pub workspace: &'a Workspace,
-    /// Optional directory whose contents seed the Workspace before the Harness
-    /// starts.
-    ///
-    /// The copy is recursive over regular files and directories. Symbolic links
-    /// and other special entries are not copied, and a missing or unreadable
-    /// template fails the start rather than running in a half-prepared
-    /// Workspace.
-    pub workspace_template: Option<&'a str>,
     /// The fully rendered agent prompt.
     pub prompt: &'a str,
     /// Variables added to the inherited environment.
@@ -254,11 +277,29 @@ impl ExecutionHandle {
     }
 }
 
+/// How a finished agent execution ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecutionStatus {
+    /// The Harness completed its work.
+    Succeeded,
+    /// The Harness reported a failure.
+    Failed(String),
+    /// The execution exceeded its timeout and was stopped.
+    TimedOut,
+    /// The execution was cancelled before it finished.
+    Cancelled,
+}
+
 /// What a finished agent execution reported.
+///
+/// Usage is carried whatever the status: a failed, timed-out or cancelled
+/// execution has still consumed tokens and cost.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExecutionOutcome {
     /// The session id inside the Harness.
     pub harness_session_id: String,
+    /// How the execution ended.
+    pub status: ExecutionStatus,
     /// Optional one-line outcome reported by the Harness.
     pub summary: Option<String>,
     /// Tokens the Harness measured, when it reports them.
@@ -267,21 +308,22 @@ pub struct ExecutionOutcome {
     pub cost: Option<f64>,
 }
 
-/// Why an agent execution could not start, finish or be cancelled.
+/// Why an agent execution could not be started or observed.
+///
+/// A completed execution that failed or timed out is not an error: it is an
+/// [`ExecutionOutcome`] with the matching [`ExecutionStatus`], so its usage is
+/// preserved. This type is reserved for transport and start failures.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ExecutionError {
     /// The Harness refused to start the execution.
     #[error("the harness could not start: {0}")]
     Start(String),
-    /// The execution ended in failure or could not be observed.
-    #[error("the harness execution failed: {0}")]
-    Failed(String),
-    /// The execution exceeded its timeout and was stopped.
+    /// The Harness process could not be observed after it started.
+    #[error("the harness execution could not be observed: {0}")]
+    Transport(String),
+    /// The execution exceeded its timeout before a handle existed.
     #[error("the harness execution exceeded its timeout")]
     TimedOut,
-    /// The execution was cancelled before it finished.
-    #[error("the harness execution was cancelled")]
-    Cancelled,
     /// The Harness returned a blank session id.
     #[error("the harness returned an empty session id")]
     InvalidSessionId,
@@ -293,13 +335,13 @@ pub enum ExecutionError {
 /// it ends; `cancel` asks it to stop. The handle carries the Harness session id
 /// so the caller can store it on the Run before waiting.
 pub trait ExecutionPort {
-    /// The Workspace this Run's Harness will use.
-    fn workspace(&self, run: &RunId) -> Workspace;
-
     /// Start one execution and return its handle.
     fn start(&mut self, request: ExecutionRequest<'_>) -> Result<ExecutionHandle, ExecutionError>;
 
     /// Block until the execution ends.
+    ///
+    /// A failed, timed-out or cancelled execution is an `Ok` outcome with the
+    /// corresponding [`ExecutionStatus`]. Only a transport failure is an error.
     fn wait(&mut self, handle: &ExecutionHandle) -> Result<ExecutionOutcome, ExecutionError>;
 
     /// Ask the execution to stop; already finished executions are not an error.

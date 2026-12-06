@@ -18,7 +18,9 @@ use process_wrap::std::JobObject;
 use process_wrap::std::ProcessGroup;
 use process_wrap::std::{ChildWrapper, CommandWrap};
 
-use crate::app::{ShellCommand, ShellError, ShellOutcome, ShellPort, Workspace};
+use crate::app::{
+    ShellCommand, ShellError, ShellOutcome, ShellPort, Workspace, WorkspaceError, WorkspacePort,
+};
 use crate::domain::RunId;
 
 /// Directory of per-Run Workspaces inside `.ruche/`.
@@ -58,11 +60,26 @@ impl ShellRunner {
     }
 }
 
-impl ShellPort for ShellRunner {
+impl WorkspacePort for ShellRunner {
     fn workspace(&self, run: &RunId) -> Workspace {
         Workspace::under(&self.runs_root, run)
     }
 
+    fn prepare(
+        &mut self,
+        workspace: &Workspace,
+        template: Option<&str>,
+    ) -> Result<(), WorkspaceError> {
+        super::workspace::prepare(workspace.path(), template).map_err(|error| {
+            WorkspaceError::Prepare {
+                workspace: workspace.path().to_path_buf(),
+                reason: error.to_string(),
+            }
+        })
+    }
+}
+
+impl ShellPort for ShellRunner {
     fn run(&mut self, command: ShellCommand<'_>) -> Result<ShellOutcome, ShellError> {
         let workspace = command.workspace.path();
         fs::create_dir_all(workspace)

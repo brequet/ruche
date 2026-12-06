@@ -22,8 +22,8 @@ use ruche::app::{
     recover_on_startup,
 };
 use ruche::domain::{
-    Candidate, Config, Playbook, ResourceKey, RunId, RunState, SkipReason, StateFingerprint,
-    TriggerDecision, TriggerPolicy,
+    Candidate, Config, Playbook, ResourceKey, RunId, RunState, RunnerKind, SkipReason,
+    StateFingerprint, TriggerDecision, TriggerPolicy,
 };
 
 const CONFIG: &str = r#"identity:
@@ -207,7 +207,7 @@ fn a_shell_playbook_succeeds_once_and_skips_until_the_fingerprint_changes() {
         .expect("the run must be persisted");
     assert_eq!(stored.state(), run.state());
     assert_eq!(stored.playbook(), "deploy-ticket");
-    assert_eq!(stored.runner_kind(), "shell");
+    assert_eq!(stored.runner_kind(), RunnerKind::Shell);
     assert_eq!(
         store
             .list_runs_for_resource("deploy-ticket", &candidate.resource_key)

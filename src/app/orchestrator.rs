@@ -3,7 +3,8 @@
 //!
 //! The orchestrator owns the lifecycle sequence and the Run state machine for
 //! every Runner. It reaches the outside world only through [`StorePort`],
-//! [`ShellPort`] and [`ExecutionPort`], so every path is testable in memory.
+//! [`WorkspacePort`], [`ShellPort`] and [`ExecutionPort`], so every path is
+//! testable in memory.
 
 use std::collections::BTreeMap;
 
@@ -11,8 +12,8 @@ use thiserror::Error;
 
 use super::hydration::Hydration;
 use super::ports::{
-    Clock, ExecutionError, ExecutionPort, ExecutionRequest, ShellCommand, ShellOutcome, ShellPort,
-    StoreError, StorePort, Workspace,
+    Clock, ExecutionError, ExecutionPort, ExecutionRequest, ExecutionStatus, ShellCommand,
+    ShellOutcome, ShellPort, StoreError, StorePort, Workspace, WorkspaceError, WorkspacePort,
 };
 use crate::domain::{
     Candidate, CandidateVars, Config, DurationSpec, FailurePhase, Playbook, Run, RunError, RunId,
@@ -99,7 +100,7 @@ pub fn evaluate_and_run_playbook<S, H, E, C>(
 ) -> Result<CycleOutcome, OrchestratorError>
 where
     S: StorePort,
-    H: ShellPort,
+    H: ShellPort + WorkspacePort,
     E: ExecutionPort,
     C: Clock,
 {
@@ -124,7 +125,7 @@ pub fn evaluate_and_run_shell_playbook<S, H, C>(
 ) -> Result<CycleOutcome, OrchestratorError>
 where
     S: StorePort,
-    H: ShellPort,
+    H: ShellPort + WorkspacePort,
     C: Clock,
 {
     if request.playbook.runner() != RunnerKind::Shell {
@@ -195,7 +196,7 @@ where
         RunSpec {
             id: request.run_id.clone(),
             playbook: request.playbook.name(),
-            runner_kind: request.playbook.runner().as_str(),
+            runner_kind: request.playbook.runner(),
             harness_session_id: None,
             resource_key: request.candidate.resource_key.clone(),
             state_fingerprint: request.candidate.state_fingerprint.clone(),
@@ -232,7 +233,7 @@ fn run_shell_cycle<S, H, C>(
 ) -> Result<CycleOutcome, OrchestratorError>
 where
     S: StorePort,
-    H: ShellPort,
+    H: ShellPort + WorkspacePort,
     C: Clock,
 {
     let (mut run, env, _history) = match prepare(store, clock, request)? {
@@ -256,6 +257,10 @@ where
         env: &env,
         timeout,
     };
+
+    if let Err(error) = shell.prepare(&workspace, request.playbook.workspace_template()) {
+        return end_unprepared(store, shell, clock, &mut run, request, &target, error);
+    }
 
     if let Some(script) = request.playbook.hooks().before() {
         match shell.run(target.command(script)) {
@@ -357,7 +362,7 @@ fn run_opencode_cycle<S, H, E, C>(
 ) -> Result<CycleOutcome, OrchestratorError>
 where
     S: StorePort,
-    H: ShellPort,
+    H: ShellPort + WorkspacePort,
     E: ExecutionPort,
     C: Clock,
 {
@@ -366,15 +371,14 @@ where
         Preparation::Started { run, env, history } => (*run, env, history),
     };
 
-    let workspace = execution.workspace(&request.run_id);
+    let workspace = shell.workspace(&request.run_id);
     let interpreter = request
         .playbook
         .shell_interpreter()
         .unwrap_or(request.config.limits().default_shell());
-    let hook_timeout = request
-        .playbook
-        .timeout()
-        .unwrap_or(request.config.limits().default_timeout_shell());
+    // Hooks are deterministic shell steps, not agent work: they keep the shell
+    // budget even when the Playbook stretches the Harness timeout to an hour.
+    let hook_timeout = request.config.limits().default_timeout_shell();
     let target = Target {
         run_id: &request.run_id,
         workspace: &workspace,
@@ -382,6 +386,10 @@ where
         env: &env,
         timeout: hook_timeout,
     };
+
+    if let Err(error) = shell.prepare(&workspace, request.playbook.workspace_template()) {
+        return end_unprepared(store, shell, clock, &mut run, request, &target, error);
+    }
 
     if let Some(script) = request.playbook.hooks().before() {
         match shell.run(target.command(script)) {
@@ -457,12 +465,22 @@ where
     let handle = match execution.start(ExecutionRequest {
         run: &request.run_id,
         workspace: &workspace,
-        workspace_template: request.playbook.workspace_template(),
         prompt: &prompt,
         env: &env,
         timeout,
     }) {
         Ok(handle) => handle,
+        Err(ExecutionError::TimedOut) => {
+            return end_timed_out(
+                store,
+                shell,
+                clock,
+                &mut run,
+                request,
+                &target,
+                FailurePhase::Runner,
+            );
+        }
         Err(error) => {
             return end_failed(
                 store,
@@ -485,30 +503,49 @@ where
 
     match execution.wait(&handle) {
         Ok(outcome) => {
-            run.record_usage(outcome.tokens, outcome.cost)?;
-            complete_success(
-                store,
-                shell,
-                clock,
-                &mut run,
-                request,
-                &target,
-                outcome.summary,
-            )
-        }
-        Err(ExecutionError::TimedOut) => end_timed_out(
-            store,
-            shell,
-            clock,
-            &mut run,
-            request,
-            &target,
-            FailurePhase::Runner,
-        ),
-        Err(ExecutionError::Cancelled) => {
-            run.cancel(clock.now_secs())?;
-            store.save_run(&run)?;
-            Ok(CycleOutcome::Finished(Box::new(run)))
+            record_usage_lossy(&mut run, outcome.tokens, outcome.cost);
+            if !outcome.harness_session_id.trim().is_empty()
+                && run.harness_session_id() != Some(outcome.harness_session_id.as_str())
+            {
+                run.record_harness_session_id(&outcome.harness_session_id)?;
+            }
+            match outcome.status {
+                ExecutionStatus::Succeeded => complete_success(
+                    store,
+                    shell,
+                    clock,
+                    &mut run,
+                    request,
+                    &target,
+                    outcome.summary,
+                ),
+                ExecutionStatus::Failed(error) => end_failed(
+                    store,
+                    shell,
+                    clock,
+                    &mut run,
+                    request,
+                    &target,
+                    Failure {
+                        phase: FailurePhase::Runner,
+                        error,
+                    },
+                ),
+                ExecutionStatus::TimedOut => end_timed_out(
+                    store,
+                    shell,
+                    clock,
+                    &mut run,
+                    request,
+                    &target,
+                    FailurePhase::Runner,
+                ),
+                ExecutionStatus::Cancelled => {
+                    run.cancel(clock.now_secs())?;
+                    store.save_run(&run)?;
+                    Ok(CycleOutcome::Finished(Box::new(run)))
+                }
+            }
         }
         Err(error) => end_failed(
             store,
@@ -682,6 +719,53 @@ where
     store.save_run(run)?;
     run_after_failure(shell, request.playbook, target);
     Ok(CycleOutcome::Finished(Box::new(run.clone())))
+}
+
+/// Fail a Run whose Workspace could not be prepared.
+///
+/// The failure phase follows the Run's active phase, so the transition is
+/// always legal and the Run can never stay `Active` in the store.
+fn end_unprepared<S, H, C>(
+    store: &mut S,
+    shell: &mut H,
+    clock: &C,
+    run: &mut Run,
+    request: &CycleRequest<'_>,
+    target: &Target<'_>,
+    error: WorkspaceError,
+) -> Result<CycleOutcome, OrchestratorError>
+where
+    S: StorePort,
+    H: ShellPort,
+    C: Clock,
+{
+    let phase = if request.playbook.hooks().before().is_some() {
+        FailurePhase::HookBefore
+    } else {
+        FailurePhase::Runner
+    };
+    end_failed(
+        store,
+        shell,
+        clock,
+        run,
+        request,
+        target,
+        Failure {
+            phase,
+            error: error.to_string(),
+        },
+    )
+}
+
+/// Record Harness usage without letting an invalid cost strand an active Run.
+///
+/// Tokens are still preserved when the cost is rejected; the Run then proceeds
+/// to its terminal state and is persisted.
+fn record_usage_lossy(run: &mut Run, tokens: Option<u64>, cost: Option<f64>) {
+    if run.record_usage(tokens, cost).is_err() {
+        let _ = run.record_usage(tokens, None);
+    }
 }
 
 /// Best-effort `after_failure` hook: its own failure never masks the Run's.
@@ -899,6 +983,7 @@ mod tests {
         scripts: Vec<String>,
         envs: Vec<BTreeMap<String, String>>,
         workspaces: Vec<String>,
+        templates: Vec<Option<String>>,
         timeouts: Vec<u64>,
         spawn_error: Option<ShellError>,
     }
@@ -919,11 +1004,22 @@ mod tests {
         }
     }
 
-    impl ShellPort for FakeShell {
+    impl WorkspacePort for FakeShell {
         fn workspace(&self, run: &RunId) -> Workspace {
             Workspace::under(Path::new("/tmp/ruche/runs"), run)
         }
 
+        fn prepare(
+            &mut self,
+            _workspace: &Workspace,
+            template: Option<&str>,
+        ) -> Result<(), WorkspaceError> {
+            self.templates.push(template.map(str::to_owned));
+            Ok(())
+        }
+    }
+
+    impl ShellPort for FakeShell {
         fn run(&mut self, command: ShellCommand<'_>) -> Result<ShellOutcome, ShellError> {
             self.scripts.push(command.script.to_owned());
             self.envs.push(command.env.clone());
@@ -945,7 +1041,6 @@ mod tests {
         prompts: Vec<String>,
         envs: Vec<BTreeMap<String, String>>,
         workspaces: Vec<String>,
-        templates: Vec<Option<String>>,
         timeouts: Vec<u64>,
     }
 
@@ -968,10 +1063,6 @@ mod tests {
     }
 
     impl ExecutionPort for FakeExecution {
-        fn workspace(&self, run: &RunId) -> Workspace {
-            Workspace::under(Path::new("/tmp/ruche/runs"), run)
-        }
-
         fn start(
             &mut self,
             request: ExecutionRequest<'_>,
@@ -979,8 +1070,6 @@ mod tests {
             self.prompts.push(request.prompt.to_owned());
             self.envs.push(request.env.clone());
             self.workspaces.push(request.workspace.to_string());
-            self.templates
-                .push(request.workspace_template.map(str::to_owned));
             self.timeouts.push(request.timeout.as_secs());
             if let Some(error) = self.start_error.take() {
                 return Err(error);
@@ -1087,7 +1176,18 @@ mod tests {
     fn harness_outcome(summary: Option<&str>) -> ExecutionOutcome {
         ExecutionOutcome {
             harness_session_id: "session-1".to_owned(),
+            status: ExecutionStatus::Succeeded,
             summary: summary.map(str::to_owned),
+            tokens: Some(1_500),
+            cost: Some(0.25),
+        }
+    }
+
+    fn harness_outcome_with(status: ExecutionStatus) -> ExecutionOutcome {
+        ExecutionOutcome {
+            harness_session_id: "session-1".to_owned(),
+            status,
+            summary: None,
             tokens: Some(1_500),
             cost: Some(0.25),
         }
@@ -1593,7 +1693,7 @@ mod tests {
             RunSpec {
                 id: RunId::new("busy").unwrap(),
                 playbook: "deploy",
-                runner_kind: "shell",
+                runner_kind: RunnerKind::Shell,
                 harness_session_id: None,
                 resource_key: candidate.resource_key.clone(),
                 state_fingerprint: StateFingerprint::new("other").unwrap(),
@@ -1628,7 +1728,7 @@ mod tests {
             RunSpec {
                 id: RunId::new("crashed").unwrap(),
                 playbook: "deploy",
-                runner_kind: "shell",
+                runner_kind: RunnerKind::Shell,
                 harness_session_id: None,
                 resource_key: candidate.resource_key.clone(),
                 state_fingerprint: StateFingerprint::new("fp-1").unwrap(),
@@ -1790,7 +1890,7 @@ mod tests {
         );
 
         assert_eq!(
-            execution.templates,
+            shell.templates,
             vec![Some("$RUCHE_WORKSPACE/implement".to_owned())]
         );
         assert_eq!(execution.timeouts, vec![3_600]);
@@ -1824,13 +1924,14 @@ mod tests {
     }
 
     #[test]
-    fn an_opencode_execution_failure_fails_in_the_runner_phase() {
+    fn an_opencode_execution_failure_fails_in_the_runner_phase_and_keeps_usage() {
         let playbook = opencode_playbook(&[("after_failure", "./after_failure.sh")]);
         let candidate = candidate("fp-1");
         let mut store = FakeStore::default();
         let mut shell = FakeShell::with_outcomes([success("reported")]);
-        let mut execution =
-            FakeExecution::with_outcomes([Err(ExecutionError::Failed("boom".to_owned()))]);
+        let mut execution = FakeExecution::with_outcomes([Ok(harness_outcome_with(
+            ExecutionStatus::Failed("boom".to_owned()),
+        ))]);
         let clock = FakeClock::advancing(100, 5);
 
         let outcome = evaluate_and_run_playbook(
@@ -1850,20 +1951,57 @@ mod tests {
             &RunState::Failed {
                 ended_at: 105,
                 phase: FailurePhase::Runner,
-                error: "the harness execution failed: boom".to_owned(),
+                error: "boom".to_owned(),
             }
         );
         assert_eq!(run.harness_session_id(), Some("session-1"));
+        assert_eq!(run.tokens(), Some(1_500));
+        assert_eq!(run.cost(), Some(0.25));
         assert_eq!(shell.scripts, vec!["./after_failure.sh"]);
+
+        let stored = store.runs.first().expect("the run must be persisted");
+        assert_eq!(stored.state(), run.state());
+        assert_eq!(stored.tokens(), Some(1_500));
+        assert_eq!(stored.cost(), Some(0.25));
     }
 
     #[test]
-    fn an_opencode_execution_timeout_times_out_in_the_runner_phase() {
+    fn a_transport_failure_fails_the_run_with_the_handle_session() {
+        let playbook = opencode_playbook(&[]);
+        let candidate = candidate("fp-1");
+        let mut store = FakeStore::default();
+        let mut shell = FakeShell::default();
+        let mut execution =
+            FakeExecution::with_outcomes([Err(ExecutionError::Transport("pipe broke".to_owned()))]);
+        let clock = FakeClock::advancing(100, 5);
+
+        let outcome = evaluate_and_run_playbook(
+            &mut store,
+            &mut shell,
+            &mut execution,
+            &clock,
+            &request(&playbook, &candidate, "run-1"),
+        )
+        .unwrap();
+
+        let CycleOutcome::Finished(run) = outcome else {
+            panic!("expected a finished run, got {outcome:?}");
+        };
+        assert!(matches!(
+            run.state(),
+            RunState::Failed { error, .. } if error.contains("pipe broke")
+        ));
+        assert_eq!(run.harness_session_id(), Some("session-1"));
+    }
+
+    #[test]
+    fn an_opencode_execution_timeout_times_out_in_the_runner_phase_and_keeps_usage() {
         let playbook = opencode_playbook(&[("after_failure", "./after_failure.sh")]);
         let candidate = candidate("fp-1");
         let mut store = FakeStore::default();
         let mut shell = FakeShell::with_outcomes([success("reported")]);
-        let mut execution = FakeExecution::with_outcomes([Err(ExecutionError::TimedOut)]);
+        let mut execution =
+            FakeExecution::with_outcomes([Ok(harness_outcome_with(ExecutionStatus::TimedOut))]);
         let clock = FakeClock::advancing(100, 6);
 
         let outcome = evaluate_and_run_playbook(
@@ -1885,7 +2023,13 @@ mod tests {
                 phase: FailurePhase::Runner,
             }
         );
+        assert_eq!(run.tokens(), Some(1_500));
+        assert_eq!(run.cost(), Some(0.25));
         assert_eq!(shell.scripts, vec!["./after_failure.sh"]);
+
+        let stored = store.runs.first().expect("the run must be persisted");
+        assert_eq!(stored.tokens(), Some(1_500));
+        assert_eq!(stored.cost(), Some(0.25));
     }
 
     #[test]
@@ -2085,7 +2229,8 @@ mod tests {
         let candidate = candidate("fp-1");
         let mut store = FakeStore::default();
         let mut shell = FakeShell::default();
-        let mut execution = FakeExecution::with_outcomes([Err(ExecutionError::Cancelled)]);
+        let mut execution =
+            FakeExecution::with_outcomes([Ok(harness_outcome_with(ExecutionStatus::Cancelled))]);
         let clock = FakeClock::advancing(100, 5);
 
         let outcome = evaluate_and_run_playbook(
@@ -2102,11 +2247,14 @@ mod tests {
         };
         assert_eq!(run.state(), &RunState::Cancelled { ended_at: 105 });
         assert_eq!(run.harness_session_id(), Some("session-1"));
+        assert_eq!(run.tokens(), Some(1_500));
+        assert_eq!(run.cost(), Some(0.25));
         assert!(shell.scripts.is_empty());
         assert_eq!(
             store.runs.first().map(Run::state),
             Some(&RunState::Cancelled { ended_at: 105 })
         );
+        assert_eq!(store.runs.first().and_then(Run::tokens), Some(1_500));
     }
 
     #[test]

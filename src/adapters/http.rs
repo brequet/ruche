@@ -279,8 +279,8 @@ mod tests {
     use super::*;
     use crate::adapters::sqlite::SqliteStore;
     use crate::domain::{
-        ActivePhase, FailurePhase, Run, RunSpec, RunState, StateFingerprint, TriggerAudit,
-        TriggerDecision,
+        ActivePhase, FailurePhase, Run, RunSpec, RunState, RunnerKind, StateFingerprint,
+        TriggerAudit, TriggerDecision,
     };
 
     type TestStore = Arc<Mutex<SqliteStore>>;
@@ -294,7 +294,7 @@ mod tests {
             RunSpec {
                 id: RunId::new(id).unwrap(),
                 playbook,
-                runner_kind: "shell",
+                runner_kind: RunnerKind::Shell,
                 harness_session_id: Some("session-1"),
                 resource_key: ResourceKey::jira(resource).unwrap(),
                 state_fingerprint: StateFingerprint::new("fp-1").unwrap(),
@@ -304,6 +304,7 @@ mod tests {
             },
             state,
         )
+        .unwrap()
     }
 
     fn succeeded(ended_at: u64) -> RunState {

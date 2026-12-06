@@ -121,10 +121,11 @@ pub enum SkipReason {
 /// 2. the current StateFingerprint did not already succeed or get cancelled;
 /// 3. its failed Attempts are below `max_attempts`;
 /// 4. the resource still has Run budget;
-/// 5. the Cooldown after the latest terminal Run has elapsed.
+/// 5. the Cooldown after the latest terminal Run that is not `Interrupted`
+///    has elapsed.
 ///
 /// A new StateFingerprint starts a fresh Attempt count. An `Interrupted` Run
-/// consumes neither an Attempt nor Run budget.
+/// consumes neither an Attempt nor Run budget, and never anchors a Cooldown.
 pub fn decide(
     candidate: &Candidate,
     policy: TriggerPolicy,
@@ -185,7 +186,7 @@ pub fn decide(
         });
     }
 
-    if let Some(run) = latest_terminal(&scoped)
+    if let Some(run) = latest_cooldown_anchor(&scoped)
         && let Some(ended_at) = run.state().ended_at()
         && now.saturating_sub(ended_at) < policy.cooldown_secs
     {
@@ -206,12 +207,23 @@ fn latest_terminal<'a>(runs: &[&'a Run]) -> Option<&'a Run> {
         .find(|run| run.state().is_terminal())
 }
 
+/// The latest terminal Run that may anchor a Cooldown.
+///
+/// An `Interrupted` Run records when a crashed daemon was recovered, not when
+/// the resource last did work: it must never start a Cooldown.
+fn latest_cooldown_anchor<'a>(runs: &[&'a Run]) -> Option<&'a Run> {
+    runs.iter().rev().copied().find(|run| {
+        run.state().is_terminal() && !matches!(run.state(), RunState::Interrupted { .. })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
     use crate::domain::ids::{ResourceKey, RunId, StateFingerprint};
+    use crate::domain::playbook::RunnerKind;
     use crate::domain::run::{ActivePhase, FailurePhase, Run, RunSpec, RunState, StartPhase};
 
     fn key() -> ResourceKey {
@@ -238,7 +250,7 @@ mod tests {
             RunSpec {
                 id: RunId::new(format!("run-{sequence}")).unwrap(),
                 playbook: "implement-ticket",
-                runner_kind: "opencode",
+                runner_kind: RunnerKind::Opencode,
                 harness_session_id: None,
                 resource_key: resource,
                 state_fingerprint: StateFingerprint::new(fingerprint).unwrap(),
@@ -248,6 +260,7 @@ mod tests {
             },
             state,
         )
+        .unwrap()
     }
 
     fn failed(sequence: usize, fingerprint: &str) -> Run {
@@ -289,7 +302,7 @@ mod tests {
             RunSpec {
                 id: RunId::new(format!("run-{sequence}")).unwrap(),
                 playbook: "implement-ticket",
-                runner_kind: "opencode",
+                runner_kind: RunnerKind::Opencode,
                 harness_session_id: None,
                 resource_key: key(),
                 state_fingerprint: StateFingerprint::new(fingerprint).unwrap(),
@@ -299,6 +312,7 @@ mod tests {
             },
             state,
         )
+        .unwrap()
     }
 
     #[test]
@@ -463,7 +477,7 @@ mod tests {
     }
 
     #[test]
-    fn cooldown_uses_the_latest_terminal_run() {
+    fn cooldown_ignores_an_interrupted_run() {
         let older = terminal_at(
             1,
             "fp-a",
@@ -474,6 +488,32 @@ mod tests {
             },
         );
         let newer = terminal_at(2, "fp-b", 100, RunState::Interrupted { ended_at: 150 });
+        let decision = decide(
+            &candidate("fp-c"),
+            policy(3, 10, 100),
+            200,
+            false,
+            &[older, newer],
+        );
+        assert_eq!(
+            decision,
+            TriggerDecision::Fire { attempt: 1 },
+            "a crash recovery must not start a Cooldown"
+        );
+    }
+
+    #[test]
+    fn an_interrupted_run_does_not_mask_an_older_cooldown() {
+        let older = terminal_at(
+            1,
+            "fp-a",
+            100,
+            RunState::Succeeded {
+                ended_at: 150,
+                summary: None,
+            },
+        );
+        let newer = terminal_at(2, "fp-b", 180, RunState::Interrupted { ended_at: 190 });
         let decision = decide(
             &candidate("fp-c"),
             policy(3, 10, 100),
@@ -494,7 +534,7 @@ mod tests {
             RunSpec {
                 id: RunId::new("run-other").unwrap(),
                 playbook: "implement-ticket",
-                runner_kind: "opencode",
+                runner_kind: RunnerKind::Opencode,
                 harness_session_id: None,
                 resource_key: other,
                 state_fingerprint: StateFingerprint::new("fp-a").unwrap(),
@@ -506,7 +546,8 @@ mod tests {
                 ended_at: 200,
                 summary: None,
             },
-        )];
+        )
+        .unwrap()];
         let decision = decide(&candidate("fp-a"), policy(3, 10, 0), 1_000, false, &history);
         assert_eq!(decision, TriggerDecision::Fire { attempt: 1 });
     }
@@ -517,7 +558,7 @@ mod tests {
             RunSpec {
                 id: RunId::new("run-x").unwrap(),
                 playbook: "implement-ticket",
-                runner_kind: "opencode",
+                runner_kind: RunnerKind::Opencode,
                 harness_session_id: None,
                 resource_key: key(),
                 state_fingerprint: StateFingerprint::new("fp-a").unwrap(),

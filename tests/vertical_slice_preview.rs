@@ -25,7 +25,7 @@ use serde_json::json;
 use ruche::adapters::sources::configured_registry;
 use ruche::adapters::sqlite::SqliteStore;
 use ruche::app::{Clock, StorePort};
-use ruche::domain::{Config, Playbook, Run, RunId, RunSpec, RunState};
+use ruche::domain::{Config, Playbook, Run, RunId, RunSpec, RunState, RunnerKind};
 
 struct TempDir {
     path: PathBuf,
@@ -250,23 +250,26 @@ Reasons: {{event.reasons}}
     {
         let mut store = SqliteStore::open(&state_dir).unwrap();
         store
-            .save_run(&Run::restore(
-                RunSpec {
-                    id: RunId::new("run-seeded").unwrap(),
-                    playbook: "implement-ticket",
-                    runner_kind: "opencode",
-                    harness_session_id: None,
-                    resource_key: seeded.resource_key.clone(),
-                    state_fingerprint: seeded.state_fingerprint.clone(),
-                    started_at: 100,
-                    tokens: None,
-                    cost: None,
-                },
-                RunState::Succeeded {
-                    ended_at: 200,
-                    summary: Some("seeded".to_owned()),
-                },
-            ))
+            .save_run(
+                &Run::restore(
+                    RunSpec {
+                        id: RunId::new("run-seeded").unwrap(),
+                        playbook: "implement-ticket",
+                        runner_kind: RunnerKind::Opencode,
+                        harness_session_id: None,
+                        resource_key: seeded.resource_key.clone(),
+                        state_fingerprint: seeded.state_fingerprint.clone(),
+                        started_at: 100,
+                        tokens: None,
+                        cost: None,
+                    },
+                    RunState::Succeeded {
+                        ended_at: 200,
+                        summary: Some("seeded".to_owned()),
+                    },
+                )
+                .unwrap(),
+            )
             .unwrap();
     }
 

@@ -676,7 +676,8 @@ mod tests {
     use crate::adapters::lockfile::{LOCK_FILE, LockError};
     use crate::app::StorePort;
     use crate::domain::{
-        ActivePhase, ResourceKey, Run, RunId, RunSpec, RunState, StateFingerprint, TriggerDecision,
+        ActivePhase, ResourceKey, Run, RunId, RunSpec, RunState, RunnerKind, StateFingerprint,
+        TriggerDecision,
     };
 
     const CONFIG: &str = r#"identity:
@@ -753,7 +754,7 @@ echo deployed
             RunSpec {
                 id: RunId::new(id).unwrap(),
                 playbook: "deploy",
-                runner_kind: "shell",
+                runner_kind: RunnerKind::Shell,
                 harness_session_id: None,
                 resource_key: ResourceKey::jira("SAM-1").unwrap(),
                 state_fingerprint: StateFingerprint::new("fp-1").unwrap(),
@@ -765,6 +766,7 @@ echo deployed
                 phase: ActivePhase::Executing,
             },
         )
+        .unwrap()
     }
 
     #[test]

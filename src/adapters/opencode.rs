@@ -23,7 +23,8 @@ use process_wrap::std::{ChildWrapper, CommandWrap};
 use serde_json::Value;
 
 use crate::app::{
-    ExecutionError, ExecutionHandle, ExecutionOutcome, ExecutionPort, ExecutionRequest, Workspace,
+    ExecutionError, ExecutionHandle, ExecutionOutcome, ExecutionPort, ExecutionRequest,
+    ExecutionStatus, Workspace, WorkspaceError, WorkspacePort,
 };
 use crate::domain::RunId;
 
@@ -121,23 +122,30 @@ impl OpenCodeAdapter {
     }
 }
 
-impl ExecutionPort for OpenCodeAdapter {
+impl WorkspacePort for OpenCodeAdapter {
     fn workspace(&self, run: &RunId) -> Workspace {
         Workspace::under(&self.runs_root, run)
     }
 
+    fn prepare(
+        &mut self,
+        workspace: &Workspace,
+        template: Option<&str>,
+    ) -> Result<(), WorkspaceError> {
+        super::workspace::prepare(workspace.path(), template).map_err(|error| {
+            WorkspaceError::Prepare {
+                workspace: workspace.path().to_path_buf(),
+                reason: error.to_string(),
+            }
+        })
+    }
+}
+
+impl ExecutionPort for OpenCodeAdapter {
     fn start(&mut self, request: ExecutionRequest<'_>) -> Result<ExecutionHandle, ExecutionError> {
         let workspace = request.workspace.path();
         fs::create_dir_all(workspace)
             .map_err(|error| start_error("cannot create the workspace", &error))?;
-
-        if let Some(template) = request.workspace_template {
-            copy_contents(Path::new(template), workspace).map_err(|error| {
-                ExecutionError::Start(format!(
-                    "cannot seed the workspace from {template}: {error}"
-                ))
-            })?;
-        }
 
         let stdout_path = workspace.join(STDOUT_FILE);
         let stderr_path = workspace.join(STDERR_FILE);
@@ -220,7 +228,13 @@ impl ExecutionPort for OpenCodeAdapter {
 
     fn wait(&mut self, handle: &ExecutionHandle) -> Result<ExecutionOutcome, ExecutionError> {
         let Some(mut running) = self.running.remove(handle.run()) else {
-            return Err(ExecutionError::Cancelled);
+            return Ok(ExecutionOutcome {
+                harness_session_id: handle.harness_session_id().to_owned(),
+                status: ExecutionStatus::Cancelled,
+                summary: None,
+                tokens: None,
+                cost: None,
+            });
         };
 
         let status = loop {
@@ -230,15 +244,25 @@ impl ExecutionPort for OpenCodeAdapter {
                 Err(error) => {
                     stop(&mut running.child);
                     remove_spools(&running.stdout, &running.stderr);
-                    return Err(ExecutionError::Failed(format!(
+                    return Err(ExecutionError::Transport(format!(
                         "cannot wait for the harness: {error}"
                     )));
                 }
             }
             if Instant::now() >= running.deadline {
                 stop(&mut running.child);
+                let stdout = read_text(&running.stdout);
                 remove_spools(&running.stdout, &running.stderr);
-                return Err(ExecutionError::TimedOut);
+                let report = parse_report(&stdout);
+                return Ok(ExecutionOutcome {
+                    harness_session_id: report
+                        .session_id
+                        .unwrap_or_else(|| handle.harness_session_id().to_owned()),
+                    status: ExecutionStatus::TimedOut,
+                    summary: report.summary,
+                    tokens: report.tokens,
+                    cost: report.cost,
+                });
             }
             sleep(POLL_INTERVAL);
         };
@@ -248,22 +272,25 @@ impl ExecutionPort for OpenCodeAdapter {
         remove_spools(&running.stdout, &running.stderr);
 
         let report = parse_report(&stdout);
-        if status.success() {
-            Ok(ExecutionOutcome {
-                harness_session_id: report
-                    .session_id
-                    .unwrap_or_else(|| handle.harness_session_id().to_owned()),
-                summary: report.summary,
-                tokens: report.tokens,
-                cost: report.cost,
-            })
+        let harness_session_id = report
+            .session_id
+            .unwrap_or_else(|| handle.harness_session_id().to_owned());
+        let status = if status.success() {
+            ExecutionStatus::Succeeded
         } else {
-            Err(ExecutionError::Failed(failure_message(
+            ExecutionStatus::Failed(failure_message(
                 status.code(),
                 &stderr,
                 report.error.as_deref(),
-            )))
-        }
+            ))
+        };
+        Ok(ExecutionOutcome {
+            harness_session_id,
+            status,
+            summary: report.summary,
+            tokens: report.tokens,
+            cost: report.cost,
+        })
     }
 
     fn cancel(&mut self, handle: &ExecutionHandle) -> Result<(), ExecutionError> {
@@ -327,27 +354,6 @@ fn spawn(
 /// Stop the Harness and every process in its group, then reap them.
 fn stop(child: &mut Box<dyn ChildWrapper>) {
     let _ = child.kill();
-}
-
-/// Copy the contents of `source` into the existing directory `target`.
-///
-/// Only regular files and directories are copied; symbolic links and special
-/// entries are skipped so a template cannot smuggle a path outside the
-/// Workspace.
-fn copy_contents(source: &Path, target: &Path) -> io::Result<()> {
-    for entry in fs::read_dir(source)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        let destination = target.join(entry.file_name());
-
-        if file_type.is_file() {
-            fs::copy(entry.path(), destination)?;
-        } else if file_type.is_dir() {
-            fs::create_dir_all(&destination)?;
-            copy_contents(&entry.path(), &destination)?;
-        }
-    }
-    Ok(())
 }
 
 /// Append bytes written since `offset` to `buffer`.
@@ -504,7 +510,7 @@ fn exit_without_session(status: ExitStatus, stdout: &str, stderr: &str) -> Execu
         };
         ExecutionError::Start(message)
     } else {
-        ExecutionError::Failed(failure_message(
+        ExecutionError::Start(failure_message(
             status.code(),
             stderr,
             report.error.as_deref(),
@@ -613,13 +619,11 @@ mod tests {
         workspace: &'a Workspace,
         prompt: &'a str,
         env: &'a BTreeMap<String, String>,
-        template: Option<&'a str>,
         timeout_secs: u64,
     ) -> ExecutionRequest<'a> {
         ExecutionRequest {
             run: run_id(),
             workspace,
-            workspace_template: template,
             prompt,
             env,
             timeout: DurationSpec::from_secs(timeout_secs),
@@ -644,22 +648,10 @@ echo '{"type":"step_finish","part":{"tokens":{"total":100},"cost":0.5}}'
 "#,
         );
         let workspace = adapter.workspace(run_id());
-
-        let template = temp.path.join("template");
-        fs::create_dir_all(template.join("nested")).unwrap();
-        fs::write(template.join("hello.txt"), "hello").unwrap();
-        fs::write(template.join("nested").join("inner.txt"), "inner").unwrap();
-
         let env = env();
         let prompt = "implement SAM-123";
         let handle = adapter
-            .start(request(
-                &workspace,
-                prompt,
-                &env,
-                Some(template.to_str().unwrap()),
-                10,
-            ))
+            .start(request(&workspace, prompt, &env, 10))
             .unwrap();
 
         assert_eq!(handle.run(), run_id());
@@ -667,21 +659,10 @@ echo '{"type":"step_finish","part":{"tokens":{"total":100},"cost":0.5}}'
 
         let outcome = adapter.wait(&handle).unwrap();
         assert_eq!(outcome.harness_session_id, "session-1");
+        assert_eq!(outcome.status, ExecutionStatus::Succeeded);
         assert_eq!(outcome.summary.as_deref(), Some("final answer"));
         assert_eq!(outcome.tokens, Some(121));
         assert_eq!(outcome.cost, Some(0.75));
-
-        // Template contents land directly in the workspace, not under a copy of
-        // the template directory itself.
-        assert_eq!(
-            fs::read_to_string(workspace.path().join("hello.txt")).unwrap(),
-            "hello"
-        );
-        assert_eq!(
-            fs::read_to_string(workspace.path().join("nested").join("inner.txt")).unwrap(),
-            "inner"
-        );
-        assert!(!workspace.path().join("template").exists());
 
         assert_eq!(
             fs::read_to_string(workspace.path().join("env.txt"))
@@ -721,12 +702,13 @@ exit 3
         let env = env();
 
         let handle = adapter
-            .start(request(&workspace, "do it", &env, None, 10))
+            .start(request(&workspace, "do it", &env, 10))
             .unwrap();
-        let error = adapter.wait(&handle).unwrap_err();
-
-        let message = error.to_string();
-        assert!(matches!(error, ExecutionError::Failed(_)), "{message}");
+        let outcome = adapter.wait(&handle).unwrap();
+        let message = match &outcome.status {
+            ExecutionStatus::Failed(message) => message.to_owned(),
+            other => panic!("expected a failed outcome, got {other:?}"),
+        };
         assert!(message.contains('3'), "{message}");
         assert!(message.contains("boom"), "{message}");
         assert!(message.contains("model exploded"), "{message}");
@@ -742,7 +724,7 @@ exit 3
         let env = env();
 
         let error = adapter
-            .start(request(&workspace, "do it", &env, None, 1))
+            .start(request(&workspace, "do it", &env, 1))
             .unwrap_err();
 
         assert_eq!(error, ExecutionError::TimedOut);
@@ -761,11 +743,11 @@ exit 3
         let env = env();
 
         let handle = adapter
-            .start(request(&workspace, "do it", &env, None, 1))
+            .start(request(&workspace, "do it", &env, 1))
             .unwrap();
-        let error = adapter.wait(&handle).unwrap_err();
+        let outcome = adapter.wait(&handle).unwrap();
 
-        assert_eq!(error, ExecutionError::TimedOut);
+        assert_eq!(outcome.status, ExecutionStatus::TimedOut);
         assert!(!workspace.path().join(STDOUT_FILE).exists());
         assert!(!workspace.path().join(STDERR_FILE).exists());
     }
@@ -781,11 +763,13 @@ exit 3
         let env = env();
 
         let handle = adapter
-            .start(request(&workspace, "do it", &env, None, 10))
+            .start(request(&workspace, "do it", &env, 10))
             .unwrap();
         adapter.cancel(&handle).unwrap();
 
-        assert_eq!(adapter.wait(&handle), Err(ExecutionError::Cancelled));
+        let outcome = adapter.wait(&handle).unwrap();
+        assert_eq!(outcome.status, ExecutionStatus::Cancelled);
+        assert_eq!(outcome.harness_session_id, "session-1");
         assert!(!workspace.path().join(STDOUT_FILE).exists());
         assert!(!workspace.path().join(STDERR_FILE).exists());
     }
@@ -804,7 +788,7 @@ exit 0
         let env = env();
 
         let error = adapter
-            .start(request(&workspace, "do it", &env, None, 10))
+            .start(request(&workspace, "do it", &env, 10))
             .unwrap_err();
 
         assert!(matches!(error, ExecutionError::Start(_)), "{error:?}");
@@ -829,7 +813,7 @@ echo '{"type":"text","part":{"text":"   "}}'
         let env = env();
 
         let handle = adapter
-            .start(request(&workspace, "do it", &env, None, 10))
+            .start(request(&workspace, "do it", &env, 10))
             .unwrap();
         let outcome = adapter.wait(&handle).unwrap();
 
@@ -853,69 +837,10 @@ printf '%s\n' '{"type":"text","part":{"text":"line one\nline two\n\n"}}'
         let env = env();
 
         let handle = adapter
-            .start(request(&workspace, "do it", &env, None, 10))
+            .start(request(&workspace, "do it", &env, 10))
             .unwrap();
         let outcome = adapter.wait(&handle).unwrap();
 
         assert_eq!(outcome.summary.as_deref(), Some("line two"));
-    }
-
-    #[test]
-    fn a_missing_template_fails_the_start() {
-        let temp = TempDir::new();
-        let mut adapter = adapter(&temp, "#!/bin/sh\nexit 0\n");
-        let workspace = adapter.workspace(run_id());
-        let env = env();
-        let missing = temp.path.join("does-not-exist");
-
-        let error = adapter
-            .start(request(
-                &workspace,
-                "do it",
-                &env,
-                Some(missing.to_str().unwrap()),
-                10,
-            ))
-            .unwrap_err();
-
-        assert!(matches!(error, ExecutionError::Start(_)), "{error:?}");
-        assert!(!workspace.path().join(STDOUT_FILE).exists());
-        assert!(!workspace.path().join(STDERR_FILE).exists());
-    }
-
-    #[test]
-    fn copies_template_contents_directly_into_the_target() {
-        let temp = TempDir::new();
-        let source = temp.path.join("source");
-        let target = temp.path.join("target");
-        fs::create_dir_all(source.join("a").join("b")).unwrap();
-        fs::create_dir_all(&target).unwrap();
-        fs::write(source.join("root.txt"), "root").unwrap();
-        fs::write(source.join("a").join("b").join("deep.txt"), "deep").unwrap();
-
-        copy_contents(&source, &target).unwrap();
-
-        assert_eq!(fs::read_to_string(target.join("root.txt")).unwrap(), "root");
-        assert_eq!(
-            fs::read_to_string(target.join("a").join("b").join("deep.txt")).unwrap(),
-            "deep"
-        );
-        assert!(!target.join("source").exists());
-    }
-
-    #[test]
-    fn skips_symbolic_links_in_a_template() {
-        let temp = TempDir::new();
-        let source = temp.path.join("source");
-        let target = temp.path.join("target");
-        fs::create_dir_all(&source).unwrap();
-        fs::create_dir_all(&target).unwrap();
-        fs::write(source.join("real.txt"), "real").unwrap();
-        std::os::unix::fs::symlink(source.join("real.txt"), source.join("link.txt")).unwrap();
-
-        copy_contents(&source, &target).unwrap();
-
-        assert!(target.join("real.txt").is_file());
-        assert!(!target.join("link.txt").exists());
     }
 }

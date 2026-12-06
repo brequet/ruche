@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::domain::{Correlation, Run, RunState, TriggerAudit, TriggerDecision};
+use crate::domain::{Correlation, Run, TriggerAudit, TriggerDecision};
 
 /// Loopback address the Daemon binds to.
 pub const DEFAULT_HOST: &str = "127.0.0.1";
@@ -107,37 +107,20 @@ pub struct RunDto {
 impl From<&Run> for RunDto {
     fn from(run: &Run) -> Self {
         let state = run.state();
-        let (summary, error) = match state {
-            RunState::Succeeded { summary, .. } => (summary.clone(), None),
-            RunState::CompletedWithHookError {
-                summary,
-                hook_error,
-                ..
-            } => (summary.clone(), Some(hook_error.clone())),
-            RunState::Failed { error, .. } => (None, Some(error.clone())),
-            _ => (None, None),
-        };
-        let phase = match state {
-            RunState::Active { phase } => Some(phase.as_str().to_owned()),
-            RunState::Failed { phase, .. } | RunState::TimedOut { phase, .. } => {
-                Some(phase.as_str().to_owned())
-            }
-            _ => None,
-        };
 
         Self {
             id: run.id().to_string(),
             playbook: run.playbook().to_owned(),
-            runner_kind: run.runner_kind().to_owned(),
+            runner_kind: run.runner_kind().as_str().to_owned(),
             harness_session_id: run.harness_session_id().map(str::to_owned),
             resource_key: run.resource_key().to_string(),
             state_fingerprint: run.state_fingerprint().to_string(),
             state: state.label().to_owned(),
-            phase,
+            phase: state.phase_str().map(str::to_owned),
             started_at: run.started_at(),
             ended_at: state.ended_at(),
-            summary,
-            error,
+            summary: state.summary().map(str::to_owned),
+            error: state.error_detail().map(str::to_owned),
             tokens: run.tokens(),
             cost: run.cost(),
         }
