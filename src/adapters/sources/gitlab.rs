@@ -5,12 +5,13 @@
 //! StateFingerprint hashes the semantic state that matters for triggering, so a
 //! new head commit, a condition that starts matching or a new human note on an
 //! unresolved thread rotates it, while an `updatedAt` bump or a title edit does
-//! not.
+//! not. A persona-prefixed or self-authored reply settles a thread instead of
+//! keeping it pending.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::DateTime;
+use chrono::{DateTime, SecondsFormat, Utc};
 use reqwest::blocking::Client;
 use reqwest::header::{AUTHORIZATION, USER_AGENT};
 use serde::{Deserialize, Serialize};
@@ -33,14 +34,19 @@ const MAX_PAGES: usize = 100;
 /// How long one GraphQL request may take.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Upper bound, in characters, of the body excerpt carried by a failed request.
+const MAX_ERROR_SNIPPET: usize = 500;
+
 /// User agent sent with every GraphQL request.
 const RUCHE_USER_AGENT: &str = concat!("ruche/", env!("CARGO_PKG_VERSION"));
 
-/// The read-only query. GitLab merge request states are lowercase enum values;
-/// pipeline and detailed merge statuses are uppercase.
-const GRAPHQL_QUERY: &str = r#"query($group: ID!, $state: MergeRequestState!, $after: String) {
+/// The read-only query used when unresolved discussions decide the trigger.
+/// GitLab merge request states are lowercase enum values; pipeline and
+/// detailed merge statuses are uppercase. Subgroups are always included, and
+/// `mergedAfter` is left null by non-merged polls.
+const GRAPHQL_QUERY: &str = r#"query($group: ID!, $state: MergeRequestState!, $after: String, $mergedAfter: Time) {
   group(fullPath: $group) {
-    mergeRequests(state: $state, after: $after, first: 100, sort: UPDATED_DESC) {
+    mergeRequests(state: $state, after: $after, first: 100, sort: UPDATED_DESC, includeSubgroups: true, mergedAfter: $mergedAfter) {
       pageInfo { hasNextPage endCursor }
       nodes {
         iid title webUrl state sourceBranch targetBranch diffHeadSha
@@ -56,6 +62,23 @@ const GRAPHQL_QUERY: &str = r#"query($group: ID!, $state: MergeRequestState!, $a
             }
           }
         }
+      }
+    }
+  }
+}"#;
+
+/// The same read-only query without `discussions`, for triggers that can never
+/// inspect a thread: merged polls and CI or conflict-only conditions.
+const GRAPHQL_QUERY_WITHOUT_DISCUSSIONS: &str = r#"query($group: ID!, $state: MergeRequestState!, $after: String, $mergedAfter: Time) {
+  group(fullPath: $group) {
+    mergeRequests(state: $state, after: $after, first: 100, sort: UPDATED_DESC, includeSubgroups: true, mergedAfter: $mergedAfter) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        iid title webUrl state sourceBranch targetBranch diffHeadSha
+        mergeStatus detailedMergeStatus mergedAt
+        author { username }
+        project { fullPath }
+        headPipeline { status }
       }
     }
   }
@@ -144,18 +167,17 @@ where
         // Read the clock once so every merge request of one poll uses the same
         // lookback cutoff.
         let now = self.clock.now_secs();
-        let nodes = self.fetch_all(group, *state)?;
+        let cutoff = match (*state, lookback_window) {
+            (GitlabMrState::Merged, Some(window)) => Some(merged_cutoff(now, *window)),
+            _ => None,
+        };
+        let nodes = self.fetch_all(group, *state, conditions, cutoff)?;
 
         let mut candidates = Vec::with_capacity(nodes.len());
         for node in nodes {
-            if let Some(candidate) = self.candidate(
-                node,
-                *state,
-                *match_persona,
-                conditions,
-                *lookback_window,
-                now,
-            )? {
+            if let Some(candidate) =
+                self.candidate(node, *state, *match_persona, conditions, cutoff)?
+            {
                 candidates.push(candidate);
             }
         }
@@ -172,9 +194,12 @@ where
         &self,
         group: &str,
         state: GitlabMrState,
+        conditions: &[GitlabMrCondition],
+        cutoff: Option<u64>,
     ) -> Result<Vec<MergeRequestNode>, SourceError> {
         let mut nodes = Vec::new();
         let mut after: Option<String> = None;
+        let merged_after = cutoff.map(rfc3339_seconds);
         let mut pages = 0usize;
         loop {
             if pages == MAX_PAGES {
@@ -182,10 +207,21 @@ where
                     "the GitLab merge request query exceeded {MAX_PAGES} pages"
                 )));
             }
-            let page = self.fetch_page(group, state, after.as_deref())?;
+            let page = self.fetch_page(
+                group,
+                state,
+                conditions,
+                after.as_deref(),
+                merged_after.as_deref(),
+            )?;
             pages += 1;
+            // GitLab sorts by `UPDATED_DESC`, so a page that already contains a
+            // merge request older than the cutoff is as far back as the poll
+            // needs to go.
+            let reached_cutoff = cutoff
+                .is_some_and(|cutoff| page.nodes.iter().any(|node| merged_before(node, cutoff)));
             nodes.extend(page.nodes);
-            if !page.page_info.has_next_page {
+            if reached_cutoff || !page.page_info.has_next_page {
                 return Ok(nodes);
             }
             after = Some(
@@ -207,14 +243,17 @@ where
         &self,
         group: &str,
         state: GitlabMrState,
+        conditions: &[GitlabMrCondition],
         after: Option<&str>,
+        merged_after: Option<&str>,
     ) -> Result<MergeRequestsPage, SourceError> {
         let body = GraphqlRequest {
-            query: GRAPHQL_QUERY,
+            query: graphql_query(state, conditions),
             variables: Variables {
                 group,
                 state: state_name(state),
                 after,
+                merged_after,
             },
         };
         let response = self
@@ -230,9 +269,13 @@ where
 
         let status = response.status();
         if !status.is_success() {
-            return Err(SourceError::Backend(format!(
-                "the GitLab GraphQL request returned HTTP {status}"
-            )));
+            let body = response.text().unwrap_or_default();
+            let mut message = format!("the GitLab GraphQL request returned HTTP {status}");
+            if let Some(snippet) = error_snippet(&body, &self.token) {
+                message.push_str(": ");
+                message.push_str(&snippet);
+            }
+            return Err(SourceError::Backend(message));
         }
         let bytes = response.bytes().map_err(|error| {
             SourceError::Backend(format!(
@@ -254,8 +297,7 @@ where
         state: GitlabMrState,
         match_persona: Option<bool>,
         conditions: &[GitlabMrCondition],
-        lookback: Option<DurationSpec>,
-        now: u64,
+        cutoff: Option<u64>,
     ) -> Result<Option<Candidate>, SourceError> {
         let full_path = node
             .project
@@ -270,26 +312,30 @@ where
         let iid = node.iid.parse()?;
 
         if let Some(author) = &node.author
-            && is_ignored(&self.identity, &author.username)
+            && self.identity.is_ignored_author(&author.username)
         {
             return Ok(None);
         }
 
-        if match_persona == Some(true) {
-            let Some(author) = node
+        if match_persona == Some(true)
+            && !self.identity.title_has_persona(&node.title)
+            && !node
                 .author
                 .as_ref()
-                .map(|author| author.username.as_str())
-                .filter(|username| !username.is_empty())
-            else {
-                return Ok(None);
-            };
-            if !matches_persona(&self.identity, author) {
-                return Ok(None);
-            }
+                .is_some_and(|author| self.identity.is_self_author(&author.username))
+        {
+            // A personal-token setup authors its merge requests as the persona
+            // itself, while a shared setup tags them in the title.
+            return Ok(None);
         }
 
         if state == GitlabMrState::Merged {
+            let Some(cutoff) = cutoff else {
+                return Err(SourceError::Invalid(
+                    "a `gitlab.mr` trigger with `state: merged` requires a lookback window"
+                        .to_owned(),
+                ));
+            };
             let Some(merged_at) = node
                 .merged_at
                 .as_deref()
@@ -297,14 +343,7 @@ where
             else {
                 return Ok(None);
             };
-            let Some(window) = lookback else {
-                return Err(SourceError::Invalid(
-                    "a `gitlab.mr` trigger with `state: merged` requires a lookback window"
-                        .to_owned(),
-                ));
-            };
-            let cutoff = i128::from(now) - i128::from(window.as_secs());
-            if i128::from(merged_at.timestamp()) < cutoff {
+            if i128::from(merged_at.timestamp()) < i128::from(cutoff) {
                 return Ok(None);
             }
         }
@@ -386,6 +425,8 @@ struct Variables<'a> {
     state: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     after: Option<&'a str>,
+    #[serde(rename = "mergedAfter", skip_serializing_if = "Option::is_none")]
+    merged_after: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -559,17 +600,20 @@ struct NoteNode {
     author: Option<Author>,
 }
 
-/// One unresolved, resolvable thread that still has at least one human note.
+/// One unresolved, resolvable thread whose latest relevant note is human.
 struct PendingThread<'a> {
     id: &'a str,
-    human_notes: Vec<&'a NoteNode>,
+    notes: Vec<&'a NoteNode>,
 }
 
-/// The threads that matter: resolvable, still unresolved, with a human note.
+/// The threads that still need a human answer.
 ///
-/// Threads are sorted by id; human notes are sorted chronologically. General
-/// discussions, resolved threads, system notes, ignored authors and
-/// persona-prefixed replies never count.
+/// A thread counts only when it is resolvable and unresolved, and its latest
+/// relevant note, ordered by `(createdAt, id)`, is human: not persona-prefixed
+/// and not authored by the persona or the service account. A later agent reply
+/// settles the thread, which stops the agent from answering itself forever.
+/// Threads are sorted by id; notes are sorted chronologically. General
+/// discussions, resolved threads, system notes and ignored authors never count.
 fn pending_threads<'a>(node: &'a MergeRequestNode, identity: &Identity) -> Vec<PendingThread<'a>> {
     let Some(discussions) = &node.discussions else {
         return Vec::new();
@@ -582,36 +626,46 @@ fn pending_threads<'a>(node: &'a MergeRequestNode, identity: &Identity) -> Vec<P
         let Some(notes) = &discussion.notes else {
             continue;
         };
-        let mut human_notes: Vec<&NoteNode> = notes
+        let mut relevant: Vec<&NoteNode> = notes
             .nodes
             .iter()
-            .filter(|note| is_human_note(note, identity))
+            .filter(|note| is_relevant_note(note, identity))
             .collect();
-        if human_notes.is_empty() {
+        relevant.sort_by(|left, right| note_order(left).cmp(&note_order(right)));
+        if !relevant
+            .last()
+            .is_some_and(|note| is_human_note(note, identity))
+        {
             continue;
         }
-        human_notes.sort_by(|left, right| note_order(left).cmp(&note_order(right)));
         threads.push(PendingThread {
             id: &discussion.id,
-            human_notes,
+            notes: relevant,
         });
     }
     threads.sort_by(|left, right| left.id.cmp(right.id));
     threads
 }
 
-/// Whether a note was written by a human this Source may act on.
-fn is_human_note(note: &NoteNode, identity: &Identity) -> bool {
+/// Whether a non-system note has an author this Source may act on.
+fn is_relevant_note(note: &NoteNode, identity: &Identity) -> bool {
     if note.system {
         return false;
     }
     let Some(author) = note.author.as_ref().map(|author| author.username.trim()) else {
         return false;
     };
-    if author.is_empty() || is_ignored(identity, author) {
-        return false;
-    }
-    !starts_with_persona(&note.body, identity.persona())
+    !author.is_empty() && !identity.is_ignored_author(author)
+}
+
+/// Whether a note is a human answer that leaves the thread pending.
+fn is_human_note(note: &NoteNode, identity: &Identity) -> bool {
+    is_relevant_note(note, identity)
+        && !identity.is_persona_prefixed(&note.body)
+        && !note
+            .author
+            .as_ref()
+            .is_some_and(|author| identity.is_self_author(&author.username))
 }
 
 /// Sort key for notes: `(createdAt, id)`, with unparseable dates last.
@@ -626,33 +680,6 @@ fn note_order(note: &NoteNode) -> (i64, u32, &str) {
     }
 }
 
-/// Whether a body begins, after leading whitespace, with `[persona]`.
-fn starts_with_persona(body: &str, persona: &str) -> bool {
-    if persona.is_empty() {
-        return false;
-    }
-    let body = body.trim_start().as_bytes();
-    let persona = persona.as_bytes();
-    body.len() >= persona.len() + 2
-        && body[0] == b'['
-        && body[1..=persona.len()].eq_ignore_ascii_case(persona)
-        && body[persona.len() + 1] == b']'
-}
-
-fn is_ignored(identity: &Identity, username: &str) -> bool {
-    identity
-        .ignored_authors()
-        .iter()
-        .any(|ignored| username.eq_ignore_ascii_case(ignored))
-}
-
-fn matches_persona(identity: &Identity, username: &str) -> bool {
-    username.eq_ignore_ascii_case(identity.persona())
-        || identity
-            .service_username()
-            .is_some_and(|service| username.eq_ignore_ascii_case(service))
-}
-
 fn is_ci_failed(node: &MergeRequestNode) -> bool {
     node.head_pipeline
         .as_ref()
@@ -661,13 +688,12 @@ fn is_ci_failed(node: &MergeRequestNode) -> bool {
 }
 
 fn is_merge_conflict(node: &MergeRequestNode) -> bool {
-    node.detailed_merge_status
+    node.detailed_merge_status.as_deref().is_some_and(|status| {
+        status.eq_ignore_ascii_case("CONFLICT") || status.eq_ignore_ascii_case("NEED_REBASE")
+    }) || node
+        .merge_status
         .as_deref()
-        .is_some_and(|status| status.eq_ignore_ascii_case("CONFLICT"))
-        || node
-            .merge_status
-            .as_deref()
-            .is_some_and(|status| status.eq_ignore_ascii_case("cannot_be_merged"))
+        .is_some_and(|status| status.eq_ignore_ascii_case("cannot_be_merged"))
 }
 
 const fn state_name(state: GitlabMrState) -> &'static str {
@@ -685,6 +711,55 @@ const fn condition_name(condition: GitlabMrCondition) -> &'static str {
     }
 }
 
+/// The query a poll needs: discussions only when an opened merge request's
+/// unresolved threads decide the trigger.
+fn graphql_query(state: GitlabMrState, conditions: &[GitlabMrCondition]) -> &'static str {
+    let pending_threads = conditions.contains(&GitlabMrCondition::PendingThreads);
+    if state == GitlabMrState::Opened && pending_threads {
+        GRAPHQL_QUERY
+    } else {
+        GRAPHQL_QUERY_WITHOUT_DISCUSSIONS
+    }
+}
+
+/// The earliest `mergedAt`, in Unix seconds, a merged poll accepts.
+fn merged_cutoff(now: u64, window: DurationSpec) -> u64 {
+    now.saturating_sub(window.as_secs())
+}
+
+/// Render a Unix timestamp as RFC 3339 with seconds precision.
+fn rfc3339_seconds(seconds: u64) -> String {
+    let seconds = i64::try_from(seconds).unwrap_or(i64::MAX);
+    DateTime::<Utc>::from_timestamp(seconds, 0)
+        .map(|value| value.to_rfc3339_opts(SecondsFormat::Secs, true))
+        .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_owned())
+}
+
+/// Whether a node's parsed `mergedAt` falls strictly before `cutoff`.
+fn merged_before(node: &MergeRequestNode, cutoff: u64) -> bool {
+    node.merged_at
+        .as_deref()
+        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+        .is_some_and(|merged_at| i128::from(merged_at.timestamp()) < i128::from(cutoff))
+}
+
+/// A bounded, single-line, token-free excerpt of a failed response body.
+fn error_snippet(body: &str, token: &str) -> Option<String> {
+    let mut snippet = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !token.is_empty() {
+        snippet = snippet.replace(token, "[redacted]");
+    }
+    if snippet.is_empty() {
+        return None;
+    }
+    if snippet.chars().count() > MAX_ERROR_SNIPPET {
+        let keep = MAX_ERROR_SNIPPET - 3;
+        snippet = snippet.chars().take(keep).collect();
+        snippet.push_str("...");
+    }
+    Some(snippet)
+}
+
 /// Hash the semantic state that matters for triggering.
 ///
 /// Deliberately absent: `updatedAt`, title, description, discussion and note
@@ -698,22 +773,20 @@ fn fingerprint(
     conditions: &[&str],
     threads: &[PendingThread<'_>],
 ) -> StateFingerprint {
-    let mut encoded = String::new();
-    push_field(&mut encoded, "version", FINGERPRINT_VERSION);
-    push_field(&mut encoded, "project", full_path);
-    push_field(&mut encoded, "iid", &iid.to_string());
-    push_field(&mut encoded, "state", state);
-    push_field(&mut encoded, "head_sha", head_sha);
+    let mut builder = StateFingerprint::builder(FINGERPRINT_VERSION);
+    builder.field("project", full_path);
+    builder.field_display("iid", iid);
+    builder.field("state", state);
+    builder.field("head_sha", head_sha);
     for condition in conditions {
-        push_field(&mut encoded, "condition", condition);
+        builder.field("condition", condition);
     }
     for thread in threads {
-        push_field(&mut encoded, "thread", thread.id);
-        if let Some(note) = thread.human_notes.last() {
-            push_field(&mut encoded, "thread_note", &note.id);
-            push_field(&mut encoded, "thread_body", &note.body);
-            push_field(
-                &mut encoded,
+        builder.field("thread", thread.id);
+        if let Some(note) = thread.notes.last() {
+            builder.field("thread_note", &note.id);
+            builder.field("thread_body", &note.body);
+            builder.field(
                 "thread_author",
                 note.author
                     .as_ref()
@@ -722,16 +795,7 @@ fn fingerprint(
             );
         }
     }
-    StateFingerprint::from_sha256(encoded)
-}
-
-fn push_field(buffer: &mut String, name: &str, value: &str) {
-    buffer.push_str(name);
-    buffer.push(':');
-    buffer.push_str(&value.len().to_string());
-    buffer.push(':');
-    buffer.push_str(value);
-    buffer.push('\n');
+    builder.finish()
 }
 
 /// Deterministic Markdown handed to the runner.
@@ -753,8 +817,8 @@ fn hydrate(node: &MergeRequestNode, state: GitlabMrState, threads: &[PendingThre
     );
     for thread in threads {
         hydrated.push_str(&format!("\n### {}\n", thread.id));
-        let start = thread.human_notes.len().saturating_sub(5);
-        for note in &thread.human_notes[start..] {
+        let start = thread.notes.len().saturating_sub(5);
+        for note in &thread.notes[start..] {
             hydrated.push_str(&format!(
                 "- {author} ({created_at}): {body}\n",
                 author = note
@@ -1149,6 +1213,42 @@ mod tests {
     }
 
     #[test]
+    fn merged_pagination_stops_once_a_page_reaches_the_cutoff() {
+        let cutoff = i64::try_from(NOW).expect("test clock fits") - 3_600;
+        let format = |seconds: i64| {
+            DateTime::<Utc>::from_timestamp(seconds, 0)
+                .expect("valid timestamp")
+                .to_rfc3339_opts(SecondsFormat::Secs, true)
+        };
+        let mut fresh = base_mr(80, "alice");
+        fresh["mergedAt"] = json!(format(cutoff + 60));
+        let mut old = base_mr(81, "alice");
+        old["mergedAt"] = json!(format(cutoff - 1));
+        let page_one = Reply::json(response(vec![fresh, old], true, Some("cursor-2")));
+
+        let (candidates, requests) = poll_ok(
+            vec![page_one],
+            &identity("ruche-bot", &[], None),
+            NOW,
+            &trigger(
+                GitlabMrState::Merged,
+                None,
+                &[],
+                Some(DurationSpec::from_secs(3_600)),
+            ),
+        );
+
+        assert_eq!(requests.len(), 1, "no second page may be requested");
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(key_of(&candidates[0]), "gitlab:mr:group/project!80");
+        let expected = format(cutoff);
+        assert_eq!(
+            requests[0].body["variables"]["mergedAfter"].as_str(),
+            Some(expected.as_str())
+        );
+    }
+
+    #[test]
     fn opened_ignores_the_lookback_window() {
         let ancient = 1_600_000_000_i64;
         let mut mr = base_mr(12, "alice");
@@ -1296,6 +1396,30 @@ mod tests {
     }
 
     #[test]
+    fn match_persona_accepts_a_persona_titled_merge_request_from_someone_else() {
+        let mut titled = base_mr(43, "alice");
+        titled["title"] = json!("[SAM-E] Fix login");
+        let authored = base_mr(44, "SAM-E");
+        let unrelated = base_mr(45, "bob");
+        let identity = identity("SAM-E", &[], None);
+
+        let (candidates, _) = poll_ok(
+            vec![Reply::json(response(
+                vec![titled, authored, unrelated],
+                false,
+                None,
+            ))],
+            &identity,
+            NOW,
+            &trigger(GitlabMrState::Opened, Some(true), &[], None),
+        );
+
+        assert_eq!(candidates.len(), 2);
+        candidate(&candidates, "gitlab:mr:group/project!43");
+        candidate(&candidates, "gitlab:mr:group/project!44");
+    }
+
+    #[test]
     fn a_persona_prefixed_reply_does_not_make_a_thread_pending_or_rotate_the_fingerprint() {
         let plain = base_mr(50, "alice");
         let mut replied = base_mr(50, "alice");
@@ -1342,6 +1466,157 @@ mod tests {
             replied_candidates[0].state_fingerprint
         );
         assert!(!replied_candidates[0].hydrated.contains("looking into it"));
+    }
+
+    #[test]
+    fn an_agent_reply_settles_a_thread_but_a_new_head_sha_still_rotates_the_fingerprint() {
+        let identity = identity("SAM-E", &[], None);
+        let mut baseline = base_mr(51, "alice");
+        baseline["discussions"]["nodes"] = json!([thread(
+            "thread-a",
+            true,
+            false,
+            vec![note("n1", "bob", "please fix", "2026-01-01T10:00:00Z")]
+        )]);
+        let mut replied = baseline.clone();
+        replied["diffHeadSha"] = json!("head0002");
+        replied["discussions"]["nodes"][0]["notes"]["nodes"]
+            .as_array_mut()
+            .expect("note list")
+            .push(note("n2", "SAM-E", "[SAM-E] Fixed", "2026-01-01T11:00:00Z"));
+
+        let conditions = [GitlabMrCondition::PendingThreads];
+        let (pending, _) = poll_ok(
+            vec![Reply::json(response(vec![baseline.clone()], false, None))],
+            &identity,
+            NOW,
+            &trigger(GitlabMrState::Opened, None, &conditions, None),
+        );
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].reasons, ["pending_threads"]);
+
+        let (settled, _) = poll_ok(
+            vec![Reply::json(response(vec![replied.clone()], false, None))],
+            &identity,
+            NOW,
+            &trigger(GitlabMrState::Opened, None, &conditions, None),
+        );
+        assert!(settled.is_empty());
+
+        let mut replied_old_sha = replied.clone();
+        replied_old_sha["diffHeadSha"] = json!("head0001");
+        let (old_sha, _) = poll_ok(
+            vec![Reply::json(response(vec![replied_old_sha], false, None))],
+            &identity,
+            NOW,
+            &trigger(GitlabMrState::Opened, None, &[], None),
+        );
+        let (new_sha, _) = poll_ok(
+            vec![Reply::json(response(vec![replied], false, None))],
+            &identity,
+            NOW,
+            &trigger(GitlabMrState::Opened, None, &[], None),
+        );
+        assert_ne!(old_sha[0].state_fingerprint, new_sha[0].state_fingerprint);
+    }
+
+    #[test]
+    fn a_plain_human_reply_keeps_a_thread_pending() {
+        let mut mr = base_mr(52, "alice");
+        mr["discussions"]["nodes"] = json!([thread(
+            "thread-a",
+            true,
+            false,
+            vec![
+                note("n1", "bob", "please fix", "2026-01-01T10:00:00Z"),
+                note("n2", "carol", "still broken", "2026-01-01T11:00:00Z"),
+            ]
+        )]);
+
+        let (candidates, _) = poll_ok(
+            vec![Reply::json(response(vec![mr], false, None))],
+            &identity("SAM-E", &[], None),
+            NOW,
+            &trigger(
+                GitlabMrState::Opened,
+                None,
+                &[GitlabMrCondition::PendingThreads],
+                None,
+            ),
+        );
+
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].reasons, ["pending_threads"]);
+    }
+
+    #[test]
+    fn a_self_authored_reply_settles_a_thread_without_a_persona_prefix() {
+        let mut mr = base_mr(53, "alice");
+        mr["discussions"]["nodes"] = json!([thread(
+            "thread-a",
+            true,
+            false,
+            vec![
+                note("n1", "bob", "please fix", "2026-01-01T10:00:00Z"),
+                note("n2", "SAM-E", "Fixed", "2026-01-01T11:00:00Z"),
+            ]
+        )]);
+
+        let (candidates, _) = poll_ok(
+            vec![Reply::json(response(vec![mr], false, None))],
+            &identity("SAM-E", &[], None),
+            NOW,
+            &trigger(
+                GitlabMrState::Opened,
+                None,
+                &[GitlabMrCondition::PendingThreads],
+                None,
+            ),
+        );
+
+        assert!(candidates.is_empty());
+    }
+
+    #[test]
+    fn the_latest_note_is_chosen_by_created_at_regardless_of_list_order() {
+        let identity = identity("SAM-E", &[], None);
+        let conditions = [GitlabMrCondition::PendingThreads];
+
+        let mut settled = base_mr(54, "alice");
+        settled["discussions"]["nodes"] = json!([thread(
+            "thread-a",
+            true,
+            false,
+            vec![
+                note("n2", "SAM-E", "[SAM-E] Fixed", "2026-01-01T11:00:00Z"),
+                note("n1", "bob", "please fix", "2026-01-01T10:00:00Z"),
+            ]
+        )]);
+        let (settled_candidates, _) = poll_ok(
+            vec![Reply::json(response(vec![settled], false, None))],
+            &identity,
+            NOW,
+            &trigger(GitlabMrState::Opened, None, &conditions, None),
+        );
+        assert!(settled_candidates.is_empty());
+
+        let mut pending = base_mr(55, "alice");
+        pending["discussions"]["nodes"] = json!([thread(
+            "thread-a",
+            true,
+            false,
+            vec![
+                note("n2", "SAM-E", "[SAM-E] Fixed", "2026-01-01T09:00:00Z"),
+                note("n1", "bob", "still broken", "2026-01-01T10:00:00Z"),
+            ]
+        )]);
+        let (pending_candidates, _) = poll_ok(
+            vec![Reply::json(response(vec![pending], false, None))],
+            &identity,
+            NOW,
+            &trigger(GitlabMrState::Opened, None, &conditions, None),
+        );
+        assert_eq!(pending_candidates.len(), 1);
     }
 
     fn golden_mr() -> Value {
@@ -1394,7 +1669,7 @@ mod tests {
 
         assert_eq!(
             fingerprint.as_str(),
-            "458118b35b61e2bfb4e55585cec7d71c3454d6f5f6526ceaebb58cd76d2dcbb6"
+            "b3c884671345cbee155f95180c1ce81ff05371fd4e46c3dd41d49e2dcb805444"
         );
     }
 
@@ -1411,16 +1686,23 @@ mod tests {
     #[test]
     fn a_new_human_note_or_a_resolved_thread_rotates_the_fingerprint() {
         let conditions = [GitlabMrCondition::PendingThreads];
-        let first = golden_fingerprint(golden_mr(), &conditions);
-
-        let mut new_note = golden_mr();
-        new_note["discussions"]["nodes"][0]["notes"]["nodes"]
+        // The persona-prefixed reply n3 settles thread-a; a later human note
+        // makes both threads pending again, so resolving one still rotates.
+        let mut base = golden_mr();
+        base["discussions"]["nodes"][0]["notes"]["nodes"]
             .as_array_mut()
             .expect("note list")
             .push(note("n5", "carol", "still broken", "2026-01-01T14:00:00Z"));
+        let first = golden_fingerprint(base.clone(), &conditions);
+
+        let mut new_note = base.clone();
+        new_note["discussions"]["nodes"][1]["notes"]["nodes"]
+            .as_array_mut()
+            .expect("note list")
+            .push(note("m2", "carol", "also broken", "2026-01-01T15:00:00Z"));
         assert_ne!(first, golden_fingerprint(new_note, &conditions));
 
-        let mut resolved = golden_mr();
+        let mut resolved = base;
         resolved["discussions"]["nodes"][1]["resolved"] = json!(true);
         assert_ne!(first, golden_fingerprint(resolved, &conditions));
     }
@@ -1436,6 +1718,27 @@ mod tests {
         conflicting["detailedMergeStatus"] = json!("CONFLICT");
 
         assert_ne!(first, golden_fingerprint(conflicting, &conditions));
+    }
+
+    #[test]
+    fn need_rebase_counts_as_a_merge_conflict() {
+        let mut mr = base_mr(46, "alice");
+        mr["detailedMergeStatus"] = json!("NEED_REBASE");
+
+        let (candidates, _) = poll_ok(
+            vec![Reply::json(response(vec![mr], false, None))],
+            &identity("ruche-bot", &[], None),
+            NOW,
+            &trigger(
+                GitlabMrState::Opened,
+                None,
+                &[GitlabMrCondition::MergeConflict],
+                None,
+            ),
+        );
+
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].reasons, ["merge_conflict"]);
     }
 
     #[test]
@@ -1479,9 +1782,79 @@ mod tests {
         assert_eq!(requests[0].body["variables"]["group"], "group/project");
         assert_eq!(requests[0].body["variables"]["state"], "opened");
         assert!(requests[0].body["variables"].get("after").is_none());
+        assert!(requests[0].body["variables"].get("mergedAfter").is_none());
         assert_eq!(requests[1].body["variables"]["after"], "cursor-2");
         assert_eq!(requests[1].body["variables"]["group"], "group/project");
         assert_eq!(requests[1].body["variables"]["state"], "opened");
+    }
+
+    #[test]
+    fn the_query_requests_subgroups_and_discussions_only_when_threads_matter() {
+        let identity = identity("ruche-bot", &[], None);
+
+        let (_, pending) = poll_ok(
+            vec![Reply::json(response(
+                vec![base_mr(90, "alice")],
+                false,
+                None,
+            ))],
+            &identity,
+            NOW,
+            &trigger(
+                GitlabMrState::Opened,
+                None,
+                &[GitlabMrCondition::PendingThreads],
+                None,
+            ),
+        );
+        let query = pending[0].body["query"].as_str().expect("query string");
+        assert!(query.contains("includeSubgroups: true"));
+        assert!(query.contains("discussions(first: 100)"));
+
+        let mut without_discussions = base_mr(91, "alice");
+        without_discussions["headPipeline"]["status"] = json!("FAILED");
+        without_discussions
+            .as_object_mut()
+            .expect("merge request object")
+            .remove("discussions");
+        let (ci_candidates, ci_requests) = poll_ok(
+            vec![Reply::json(response(
+                vec![without_discussions],
+                false,
+                None,
+            ))],
+            &identity,
+            NOW,
+            &trigger(
+                GitlabMrState::Opened,
+                None,
+                &[
+                    GitlabMrCondition::CiFailed,
+                    GitlabMrCondition::MergeConflict,
+                ],
+                None,
+            ),
+        );
+        assert_eq!(ci_candidates.len(), 1);
+        let query = ci_requests[0].body["query"].as_str().expect("query string");
+        assert!(query.contains("includeSubgroups: true"));
+        assert!(!query.contains("discussions"));
+
+        let (_, merged) = poll_ok(
+            vec![Reply::json(response(Vec::new(), false, None))],
+            &identity,
+            NOW,
+            &trigger(
+                GitlabMrState::Merged,
+                None,
+                &[GitlabMrCondition::PendingThreads],
+                Some(DurationSpec::from_secs(3_600)),
+            ),
+        );
+        let query = merged[0].body["query"].as_str().expect("query string");
+        assert!(query.contains("includeSubgroups: true"));
+        assert!(!query.contains("discussions"));
+        assert_eq!(merged[0].body["variables"]["state"], "merged");
     }
 
     #[test]
@@ -1577,7 +1950,42 @@ mod tests {
         match result {
             Err(SourceError::Backend(message)) => {
                 assert!(message.contains("503"));
+                assert!(message.contains("unavailable"));
                 assert!(!message.contains(TEST_TOKEN));
+            }
+            other => panic!("expected a Backend error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_non_success_status_carries_a_bounded_collapsed_redacted_snippet() {
+        let body = format!(
+            "  {{\n  \"error\": \"invalid token {TEST_TOKEN}\",\n  \"padding\": \"{}\"\n}}",
+            "x".repeat(2_000)
+        );
+        let (result, _) = poll_replies(
+            vec![Reply::raw(401, body)],
+            &identity("ruche-bot", &[], None),
+            NOW,
+            &trigger(GitlabMrState::Opened, None, &[], None),
+        );
+
+        match result {
+            Err(SourceError::Backend(message)) => {
+                assert!(message.contains("401"));
+                assert!(!message.contains(TEST_TOKEN));
+                assert!(message.contains("[redacted]"));
+                let snippet = message
+                    .strip_prefix("the GitLab GraphQL request returned HTTP 401 Unauthorized: ")
+                    .expect("the backend message carries a snippet");
+                assert!(
+                    snippet.chars().count() <= 500,
+                    "the snippet must stay bounded, got {} chars",
+                    snippet.chars().count()
+                );
+                assert!(snippet.contains("invalid token [redacted]"));
+                assert!(!snippet.contains('\n'));
+                assert!(!snippet.contains("  "));
             }
             other => panic!("expected a Backend error, got {other:?}"),
         }
