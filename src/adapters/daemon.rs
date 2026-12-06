@@ -1262,8 +1262,8 @@ echo tick
         }
 
         let shutdown = std::thread::spawn(move || daemon.shutdown());
-        // The listener has stopped by now, but the blocking cycle still owns
-        // the state directory until the thread joins.
+        // The listener is stopping, but the blocking cycle still owns the
+        // state directory until the thread joins.
         std::thread::sleep(Duration::from_millis(100));
         assert!(
             matches!(RucheLock::acquire(&state_dir), Err(LockError::Held { .. })),

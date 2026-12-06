@@ -166,7 +166,8 @@ impl SqliteStore {
 /// A SQLite URI is not a plain file path: `?`, `#` and `%` would otherwise be
 /// read as query, fragment or escape syntax, and Windows `\` separators must be
 /// escaped too. Every byte outside the URI unreserved set and `/` is therefore
-/// percent-encoded, which round-trips any path on Unix and Windows alike.
+/// percent-encoded, so no path byte can change the URI's structure. A second
+/// leading slash is encoded too, so a `//` path never becomes an authority.
 fn immutable_uri(path: &Path) -> String {
     let mut uri = String::from("file:");
     for (index, byte) in path.to_string_lossy().bytes().enumerate() {

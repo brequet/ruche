@@ -87,8 +87,9 @@ policy.
 - Playbook config: `$ENV_VAR` only. Hooks and shell runners: environment
   variables only, never `{{...}}`. Agent prompts: validated `{{...}}` only.
 - Parse, don't validate: an invalid Playbook must not exist in memory.
-- A Daemon shutdown records an in-flight Run as `Interrupted`, not `Cancelled`:
-  a stop is retryable, while `Cancelled` is reserved for a human decision.
+- A Run whose Harness is stopped by Daemon shutdown is recorded as
+  `Interrupted`, not `Cancelled`: a stop is retryable, while `Cancelled` is
+  reserved for a human decision.
 
 ## Vocabulary
 

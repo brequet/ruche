@@ -289,7 +289,7 @@ impl RepoEntry {
 #[serde(deny_unknown_fields)]
 pub struct Limits {
     /// Runs executed at once. v1 owns a single execution slot, so this must
-    /// be `1`; a larger value is rejected instead of silently ignored.
+    /// be `1`; any other value is rejected instead of silently ignored.
     #[serde(default = "default_max_concurrent_runs")]
     #[schemars(schema_with = "max_concurrent_runs_schema")]
     max_concurrent_runs: u32,

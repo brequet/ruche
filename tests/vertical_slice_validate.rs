@@ -128,6 +128,24 @@ fn a_nested_broken_playbook_is_checked() {
 }
 
 #[test]
+fn a_file_alias_and_its_directory_are_not_duplicates() {
+    let temp = TempDir::new();
+    let playbooks = temp.path.join("playbooks");
+    temp.write("playbooks/deploy.md", &playbook("deploy"));
+    let alias = PathBuf::from(format!("{}/./deploy.md", playbooks.display()));
+
+    let output = validate(&[&alias, &playbooks]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(
+        output.status.success(),
+        "the same file selected twice must not be a duplicate:\n{stderr}\n{stdout}"
+    );
+    assert_eq!(stdout.matches("ok    ").count(), 1, "{stdout}");
+}
+
+#[test]
 fn two_playbooks_with_the_same_name_fail_clearly() {
     let temp = TempDir::new();
     let first = temp.write("a.md", &playbook("deploy"));

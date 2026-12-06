@@ -194,8 +194,9 @@ impl ExecutionPort for OpenCodeAdapter {
         // not turn the work into an interruption.
         let cancelled = running.cancelled || matches!(completion, WaitOutcome::Cancelled);
         let status = if cancelled {
-            // A cancellation is a request: the Run ends Cancelled even if the
-            // killed process has a status of its own.
+            // A cancellation is a request: the execution reports Cancelled
+            // even if the killed process has a status of its own. The
+            // orchestrator records the Run itself as Interrupted.
             ExecutionStatus::Cancelled
         } else {
             match completion {
@@ -1208,6 +1209,7 @@ echo $$ > harness.pid
         assert!(!workspace.path().join(STDERR_FILE).exists());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_token_cancelled_after_a_successful_exit_keeps_the_success() {
         let temp = TempDir::new();

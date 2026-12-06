@@ -6,7 +6,7 @@
 //! and symlinks ignored. The Daemon and `preview` resolve `$ENV_VAR`
 //! references; `validate` stays offline and only parses.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -78,9 +78,10 @@ pub(crate) fn load_playbook_selection(paths: &[PathBuf]) -> Result<Vec<Playbook>
         }
     }
     // Selecting a file and its containing directory names the same Playbook
-    // twice; that is one selection, not a duplicate declaration.
-    files.sort();
-    files.dedup();
+    // twice; that is one selection, not a duplicate declaration. The first
+    // spelling is kept for the report, in selection order.
+    let mut seen = BTreeSet::new();
+    files.retain(|path| seen.insert(path_identity(path)));
     deduplicate(load_playbook_files(&files)?)
 }
 
@@ -285,8 +286,18 @@ fn discover(paths: &[PathBuf]) -> Result<Vec<SelectedFile>, LoadError> {
         collect_checkable(path, &mut files)?;
     }
     files.sort_by(|left, right| left.path.cmp(&right.path));
-    files.dedup_by(|left, right| left.path == right.path);
+    let mut seen = BTreeSet::new();
+    files.retain(|file| seen.insert(path_identity(&file.path)));
     Ok(files)
+}
+
+/// The identity of a selected path for deduplication.
+///
+/// Canonicalizing resolves `./`, relative-versus-absolute and symlink aliases,
+/// so selecting one file twice cannot look like two declarations. The original
+/// path stays in the report and in error messages.
+fn path_identity(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Walk `directory` recursively, collecting its checkable files.
@@ -638,12 +649,25 @@ mod tests {
     #[test]
     fn a_file_selected_with_its_directory_is_not_a_duplicate() {
         let directory = TempDir::new();
-        let file = directory.write("a.md", &playbook("a"));
+        directory.write("a.md", &playbook("a"));
+        let alias = PathBuf::from(format!("{}/./a.md", directory.path.display()));
 
-        let playbooks = load_playbook_selection(&[file, directory.path.clone()]).unwrap();
+        let playbooks = load_playbook_selection(&[alias, directory.path.clone()]).unwrap();
 
         let names: Vec<&str> = playbooks.iter().map(Playbook::name).collect();
         assert_eq!(names, ["a"]);
+    }
+
+    #[test]
+    fn check_dedups_an_alias_of_a_selected_file() {
+        let directory = TempDir::new();
+        directory.write("a.md", &playbook("a"));
+        let alias = PathBuf::from(format!("{}/./a.md", directory.path.display()));
+
+        let outcomes = check(&[alias, directory.path.clone()]).unwrap();
+
+        assert_eq!(outcomes.len(), 1);
+        assert!(outcomes[0].result.is_ok());
     }
 
     #[test]
