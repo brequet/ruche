@@ -1,7 +1,7 @@
-//! Audit records: every Candidate evaluation, kept for observability.
+//! Audit entries: every Candidate evaluation, kept for observability.
 //!
 //! The engine records one [`TriggerAudit`] per Candidate it evaluates, whether
-//! it fired or not. The record is what a GUI or a debugging human reads to
+//! it fired or not. The entry is what a GUI or a debugging human reads to
 //! understand why a Run did or did not start.
 
 use super::decision::TriggerDecision;

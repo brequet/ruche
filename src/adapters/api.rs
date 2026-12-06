@@ -1,8 +1,8 @@
 //! Shared HTTP API contract between the Daemon (`axum`) and CLI clients.
 //!
 //! Routes, environment variable names, default bind parameters and JSON
-//! request/response DTOs live here so the server and the client share one
-//! definition.
+//! request/response DTOs live here so the HTTP listener and the CLI client
+//! share one definition.
 
 use serde::{Deserialize, Serialize};
 
