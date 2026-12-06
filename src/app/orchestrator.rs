@@ -2694,7 +2694,7 @@ mod tests {
     }
 
     #[test]
-    fn event_key_prefers_the_source_payload_and_falls_back_to_the_resource_key() {
+    fn payload_key_prefers_the_source_payload_and_falls_back_to_the_resource_key() {
         let playbook = opencode_playbook(&[]);
         let with_key = candidate("fp-1");
 
@@ -2727,7 +2727,7 @@ mod tests {
     }
 
     #[test]
-    fn event_key_variable_matches_the_prompt_key() {
+    fn candidate_key_variable_matches_the_prompt_key() {
         let with_key = candidate("fp-1");
         let run = started_run(with_key.resource_key.clone(), StartPhase::Executing);
         let env = environment(&run, 1, &with_key, "http://127.0.0.1:7420");
@@ -2745,7 +2745,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cron_candidate_uses_its_resource_key_as_event_key() {
+    fn a_cron_candidate_uses_its_resource_key_as_the_candidate_key() {
         let mut payload = BTreeMap::new();
         payload.insert("title".to_owned(), "Nightly maintenance".to_owned());
         let candidate = Candidate::new(
