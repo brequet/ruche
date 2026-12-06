@@ -291,8 +291,8 @@ Reasons: {{event.reasons}}
         "candidate: jira:SAM-2",
         "decision: FIRE (attempt 1)",
         "prompt: ",
-        "# Implement jira:SAM-1",
-        "# Implement jira:SAM-2",
+        "# Implement SAM-1",
+        "# Implement SAM-2",
     ] {
         assert!(
             stdout.contains(expected),

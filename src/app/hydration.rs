@@ -1,9 +1,10 @@
 //! Deterministic, orchestration-owned Hydration of agent context.
 //!
 //! Before a Harness starts, the orchestrator prefetches what an agent needs:
-//! the resource being worked on, its past Runs, the Correlations linked to it
-//! and the configured repositories. This module turns those domain values into
-//! stable Markdown, injected into the agent prompt as `{{context.hydrated}}`.
+//! the resource being worked on, the context its Source already fetched, its
+//! past Runs, the Correlations linked to it and the configured repositories.
+//! This module turns those domain values into stable Markdown, injected into
+//! the agent prompt as `{{context.hydrated}}`.
 //!
 //! Ordering is explicit: Runs by start time then id, Correlations by their
 //! endpoints, repositories in configured order. The same inputs therefore
@@ -19,26 +20,30 @@
 
 use std::fmt::Write as _;
 
-use crate::domain::{Correlation, RepoEntry, ResourceKey, Run, RunState};
+use crate::domain::{Candidate, Correlation, RepoEntry, Run, RunState};
 
-/// Deterministic context for one resource, assembled before a Harness starts.
+/// Deterministic context for one Candidate, assembled before a Harness starts.
 pub struct Hydration<'a> {
-    resource_key: &'a ResourceKey,
+    candidate: &'a Candidate,
     runs: &'a [Run],
     correlations: &'a [Correlation],
     repos: &'a [RepoEntry],
 }
 
 impl<'a> Hydration<'a> {
-    /// Assemble the Hydration for one resource.
+    /// Assemble the Hydration for one Candidate.
+    ///
+    /// `runs` are every past Run of the Candidate's ResourceKey, whichever
+    /// Playbook produced them: the agent benefits from work another Playbook
+    /// already did on the same resource.
     pub fn new(
-        resource_key: &'a ResourceKey,
+        candidate: &'a Candidate,
         runs: &'a [Run],
         correlations: &'a [Correlation],
         repos: &'a [RepoEntry],
     ) -> Self {
         Self {
-            resource_key,
+            candidate,
             runs,
             correlations,
             repos,
@@ -49,6 +54,7 @@ impl<'a> Hydration<'a> {
     pub fn render(&self) -> String {
         let mut output = String::new();
         self.render_resource(&mut output);
+        self.render_source_context(&mut output);
         self.render_runs(&mut output);
         self.render_correlations(&mut output);
         self.render_repositories(&mut output);
@@ -57,7 +63,21 @@ impl<'a> Hydration<'a> {
 
     fn render_resource(&self, output: &mut String) {
         section(output, "Resource");
-        let _ = writeln!(output, "- {}", self.resource_key);
+        let _ = writeln!(output, "- {}", self.candidate.resource_key);
+    }
+
+    /// The context the Source already fetched for this Candidate.
+    ///
+    /// An empty hydration renders no section at all: a Source that has nothing
+    /// to add does not leave an empty heading in the prompt.
+    fn render_source_context(&self, output: &mut String) {
+        let hydrated = self.candidate.hydrated.trim();
+        if hydrated.is_empty() {
+            return;
+        }
+        section(output, "Source context");
+        output.push_str(hydrated);
+        output.push('\n');
     }
 
     fn render_runs(&self, output: &mut String) {
@@ -177,15 +197,31 @@ fn render_none(output: &mut String) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
     use crate::domain::{
-        ActivePhase, Config, FailurePhase, RunId, RunSpec, RunnerKind, StateFingerprint,
+        ActivePhase, Config, FailurePhase, ResourceKey, RunId, RunSpec, RunnerKind,
+        StateFingerprint,
     };
 
     const PLAYBOOK: &str = "implement-ticket";
 
     fn key() -> ResourceKey {
         ResourceKey::jira("SAM-123").unwrap()
+    }
+
+    fn candidate(hydrated: &str) -> Candidate {
+        let mut payload = BTreeMap::new();
+        payload.insert("key".to_owned(), "SAM-123".to_owned());
+        payload.insert("title".to_owned(), "Fix login [SAM-123]".to_owned());
+        Candidate::new(
+            key(),
+            StateFingerprint::new("fp-1").unwrap(),
+            vec!["assigned".to_owned()],
+            payload,
+            hydrated.to_owned(),
+        )
     }
 
     fn run(id: &str, started_at: u64, state: RunState) -> Run {
@@ -226,7 +262,7 @@ mod tests {
 
     #[test]
     fn empty_inputs_render_every_section_as_none() {
-        let rendered = Hydration::new(&key(), &[], &[], &[]).render();
+        let rendered = Hydration::new(&candidate(""), &[], &[], &[]).render();
 
         let expected = "\
 ## Resource
@@ -246,6 +282,48 @@ mod tests {
 - none
 ";
         assert_eq!(rendered, expected);
+    }
+
+    #[test]
+    fn source_context_sits_between_the_resource_and_past_runs() {
+        let hydrated = "  - linked MR: group/project!42\n- open subtask: SAM-124  \n";
+        let rendered = Hydration::new(&candidate(hydrated), &[], &[], &[]).render();
+
+        let expected = "\
+## Resource
+
+- jira:SAM-123
+
+## Source context
+
+- linked MR: group/project!42
+- open subtask: SAM-124
+
+## Past runs
+
+- none
+
+## Correlations
+
+- none
+
+## Repositories
+
+- none
+";
+        assert_eq!(rendered, expected);
+    }
+
+    #[test]
+    fn an_empty_source_context_renders_no_section() {
+        for hydrated in ["", "   ", "\n\t\n"] {
+            let rendered = Hydration::new(&candidate(hydrated), &[], &[], &[]).render();
+
+            assert!(
+                !rendered.contains("## Source context"),
+                "unexpected section for {hydrated:?}: {rendered}"
+            );
+        }
     }
 
     #[test]
@@ -289,7 +367,7 @@ mod tests {
             Correlation::new(key(), ResourceKey::gitlab_mr("group/project", 7).unwrap()),
         ];
 
-        let rendered = Hydration::new(&key(), &runs, &correlations, &repos()).render();
+        let rendered = Hydration::new(&candidate(""), &runs, &correlations, &repos()).render();
 
         let expected = "\
 ## Resource
@@ -349,9 +427,15 @@ mod tests {
         let scrambled_runs = [late, early, middle];
         let scrambled_correlations = [second, third, first];
 
-        let sorted = Hydration::new(&key(), &sorted_runs, &sorted_correlations, &[]).render();
-        let scrambled =
-            Hydration::new(&key(), &scrambled_runs, &scrambled_correlations, &[]).render();
+        let sorted =
+            Hydration::new(&candidate(""), &sorted_runs, &sorted_correlations, &[]).render();
+        let scrambled = Hydration::new(
+            &candidate(""),
+            &scrambled_runs,
+            &scrambled_correlations,
+            &[],
+        )
+        .render();
 
         assert_eq!(sorted, scrambled);
         assert!(sorted.contains(
@@ -370,7 +454,7 @@ mod tests {
     fn interrupted_run_without_a_session_says_so() {
         let runs = [run("run-1", 100, RunState::Interrupted { ended_at: 110 })];
 
-        let rendered = Hydration::new(&key(), &runs, &[], &[]).render();
+        let rendered = Hydration::new(&candidate(""), &runs, &[], &[]).render();
 
         assert!(
             rendered.contains(
@@ -432,7 +516,7 @@ mod tests {
             run("run-cancelled", 70, RunState::Cancelled { ended_at: 71 }),
         ];
 
-        let rendered = Hydration::new(&key(), &runs, &[], &[]).render();
+        let rendered = Hydration::new(&candidate(""), &runs, &[], &[]).render();
 
         for line in [
             "- run-active (implement-ticket): active, started 10\n",
@@ -455,7 +539,7 @@ mod tests {
         .unwrap();
         let repos = configured.repos();
 
-        let rendered = Hydration::new(&key(), &[], &[], repos).render();
+        let rendered = Hydration::new(&candidate(""), &[], &[], repos).render();
 
         let expected = "\
 - zeta: /srv/zeta — Last alphabetically
@@ -487,12 +571,12 @@ mod tests {
             ResourceKey::gitlab_mr("group/project", 42).unwrap(),
         )];
         let repos = repos();
-        let resource_key = key();
-        let hydration = Hydration::new(&resource_key, &runs, &correlations, &repos);
+        let candidate = candidate("linked MR: group/project!42");
+        let hydration = Hydration::new(&candidate, &runs, &correlations, &repos);
 
         let first = hydration.render();
         let second = hydration.render();
-        let third = Hydration::new(&resource_key, &runs, &correlations, &repos).render();
+        let third = Hydration::new(&candidate, &runs, &correlations, &repos).render();
 
         assert_eq!(first, second);
         assert_eq!(first, third);

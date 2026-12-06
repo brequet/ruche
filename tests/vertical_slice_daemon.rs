@@ -24,7 +24,10 @@ use ruche::adapters::daemon::{RunningDaemon, ServeOptions};
 use ruche::adapters::http_client::HttpClient;
 use ruche::adapters::lockfile::LOCK_FILE;
 use ruche::adapters::shell::ShellRunner;
-use ruche::app::{Clock, CycleOutcome, CycleRequest, evaluate_and_run_shell_playbook};
+use ruche::app::{
+    Clock, CycleOutcome, CycleRequest, ExecutionError, ExecutionHandle, ExecutionOutcome,
+    ExecutionPort, ExecutionRequest, evaluate_and_run_playbook,
+};
 use ruche::domain::{
     Candidate, Config, ResourceKey, RunId, RunState, StateFingerprint, TriggerDecision,
     TriggerPolicy,
@@ -33,6 +36,23 @@ use ruche::domain::{
 const CONFIG: &str = r#"identity:
   persona: ruche-bot
 "#;
+
+/// A Harness the `runner: shell` cycle must never reach.
+struct NoHarness;
+
+impl ExecutionPort for NoHarness {
+    fn start(&mut self, _request: ExecutionRequest<'_>) -> Result<ExecutionHandle, ExecutionError> {
+        unreachable!("a shell Playbook must never start a Harness");
+    }
+
+    fn wait(&mut self, _handle: &ExecutionHandle) -> Result<ExecutionOutcome, ExecutionError> {
+        unreachable!("a shell Playbook must never wait on a Harness");
+    }
+
+    fn cancel(&mut self, _handle: &ExecutionHandle) -> Result<(), ExecutionError> {
+        unreachable!("a shell Playbook must never cancel a Harness");
+    }
+}
 
 struct TempDir {
     path: PathBuf,
@@ -160,9 +180,10 @@ fn the_daemon_http_api_and_cli_form_one_vertical_slice() {
     let candidate = jira_candidate();
     let config = Config::parse(CONFIG).unwrap();
 
-    let outcome = evaluate_and_run_shell_playbook(
+    let outcome = evaluate_and_run_playbook(
         &mut store,
         &mut shell,
+        &mut NoHarness,
         &clock,
         &CycleRequest {
             playbook: &playbook,
