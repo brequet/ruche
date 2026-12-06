@@ -15,7 +15,9 @@ use chrono::{DateTime, TimeDelta, Utc};
 use cron::Schedule;
 
 use crate::app::{Clock, SourceError, SourcePort};
-use crate::domain::{Candidate, DurationSpec, Playbook, ResourceKey, TriggerSpec};
+use crate::domain::{
+    Candidate, DurationSpec, Playbook, ResourceKey, StateFingerprint, TriggerSpec,
+};
 
 /// How often the Daemon checks the cron Source.
 ///
@@ -29,6 +31,15 @@ pub const CRON_POLL_INTERVAL: DurationSpec = DurationSpec::from_secs(1);
 /// inside the bucket, while staying far shorter than the gap between two
 /// occurrences so a late start does not replay a past schedule.
 const BUCKET_GRACE_SECS: u64 = 5;
+
+/// Version tag of the cron StateFingerprint encoding.
+///
+/// The encoding is versioned: changing this tag, or the fields hashed with it,
+/// intentionally rotates every cron fingerprint once at upgrade. Each existing
+/// schedule then starts one extra Run, subject to its Playbook's policy. The
+/// current shared-builder encoding already differs from the legacy
+/// `cron:<playbook>:<bucket>` bytes, so that one-time rotation has happened.
+const FINGERPRINT_VERSION: &str = "cron-state-v1";
 
 /// A stateless Source for `TriggerSpec::Cron`.
 #[derive(Debug)]
@@ -75,7 +86,7 @@ where
 
         let key = ResourceKey::cron(playbook.name())
             .map_err(|error| SourceError::Invalid(error.to_string()))?;
-        let fingerprint = crate::domain::StateFingerprint::builder("cron-state-v1")
+        let fingerprint = StateFingerprint::builder(FINGERPRINT_VERSION)
             .field("playbook", playbook.name())
             .field_display("bucket", bucket.timestamp())
             .finish();

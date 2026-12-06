@@ -753,6 +753,9 @@ fn join_blocks(parts: impl Iterator<Item = String>) -> String {
 /// Trim whitespace and trailing slashes from a Jira base URL, and drop an
 /// accidental `/rest/api`, `/rest/api/2` or `/rest/api/3` suffix so a pasted
 /// API endpoint still resolves to the instance root.
+///
+/// A URL that embeds credentials is rejected without echoing it: `Debug`
+/// renders the base URL, so accepting one would leak the embedded secret.
 fn normalize_base_url(base_url: String) -> Result<String, SourceError> {
     let mut normalized = base_url.trim().trim_end_matches('/');
     for suffix in API_URL_SUFFIXES {
@@ -764,6 +767,17 @@ fn normalize_base_url(base_url: String) -> Result<String, SourceError> {
     if normalized.is_empty() {
         return Err(SourceError::Invalid(
             "the Jira base URL is empty; set the instance root, such as https://example.atlassian.net"
+                .to_owned(),
+        ));
+    }
+    let parsed = reqwest::Url::parse(normalized).map_err(|error| {
+        SourceError::Invalid(format!(
+            "the Jira base URL is not a valid absolute URL: {error}"
+        ))
+    })?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(SourceError::Invalid(
+            "the Jira base URL must not embed credentials; set `email` and `token` instead"
                 .to_owned(),
         ));
     }
@@ -1350,6 +1364,44 @@ mod tests {
     }
 
     #[test]
+    fn a_cloud_service_account_comment_is_ignored_by_display_name_or_account_id() {
+        // Jira Cloud authors expose `accountId` and `displayName`, never the
+        // login `name`; configure whichever of the two is observable.
+        for service in ["Ruche Service", "acc-service"] {
+            let identity = identity_with_service("ruche-bot", &["ignored-bot"], Some(service));
+            let base = issue("SAM-1");
+            let with_service = issue_with("SAM-1", |issue| {
+                issue["fields"]["comment"]["comments"] = json!([{
+                    "id": "95",
+                    "body": "Cloud service triage",
+                    "author": {
+                        "accountId": "acc-service",
+                        "displayName": "Ruche Service"
+                    },
+                    "created": "2026-01-02T02:00:00.000+0000"
+                }]);
+            });
+            let mock = MockJira::with_pages(vec![
+                enhanced_page(vec![base], None, Some(true)),
+                enhanced_page(vec![with_service], None, Some(true)),
+            ]);
+            let source = source_for_identity(&mock, identity);
+
+            let first = first_fingerprint(poll_ok(&source, "project = SAM"));
+            let candidates = poll_ok(&source, "project = SAM");
+
+            assert_eq!(
+                first, candidates[0].state_fingerprint,
+                "service `{service}` must not rotate the fingerprint"
+            );
+            assert!(
+                !candidates[0].hydrated.contains("Cloud service triage"),
+                "service `{service}` must not be hydrated"
+            );
+        }
+    }
+
+    #[test]
     fn semantic_changes_rotate_the_fingerprint_but_updated_does_not() {
         let base = issue("SAM-1");
         let touched = issue_with("SAM-1", |issue| {
@@ -1673,6 +1725,29 @@ mod tests {
                 matches!(error, SourceError::Invalid(message) if message.contains("base URL is empty")),
                 "input `{input}`"
             );
+        }
+    }
+
+    #[test]
+    fn rejects_a_base_url_with_embedded_credentials() {
+        for input in [
+            "https://bot:api-secret@example.atlassian.net",
+            "https://bot:api-secret@example.atlassian.net/rest/api/3/",
+            "https://bot@example.atlassian.net",
+        ] {
+            let error = normalize_base_url(input.to_owned()).unwrap_err();
+            let SourceError::Invalid(message) = error else {
+                panic!("input `{input}` must be invalid, got {error:?}");
+            };
+            assert!(
+                message.contains("credentials"),
+                "input `{input}`: {message}"
+            );
+            assert!(
+                !message.contains("api-secret"),
+                "input `{input}`: {message}"
+            );
+            assert!(!message.contains("bot@"), "input `{input}`: {message}");
         }
     }
 
