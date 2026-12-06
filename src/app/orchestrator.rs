@@ -280,14 +280,26 @@ where
     let attempt = match &decision {
         TriggerDecision::Fire { attempt } => *attempt,
         TriggerDecision::Skip(reason) => {
-            store.record_audit(&TriggerAudit::new(
-                request.playbook.name(),
-                request.candidate.resource_key.clone(),
-                request.candidate.state_fingerprint.clone(),
-                now,
-                decision.clone(),
-                None,
-            ))?;
+            // A poll that observes the same fingerprint and reaches the same
+            // skip again is fully described by the previous audit row. Never
+            // collapse across a Fire: the skip that follows a fired Run is a
+            // new fact.
+            let already_audited = store
+                .latest_audit(request.playbook.name(), &request.candidate.resource_key)?
+                .is_some_and(|latest| {
+                    latest.state_fingerprint == request.candidate.state_fingerprint
+                        && latest.decision == decision
+                });
+            if !already_audited {
+                store.record_audit(&TriggerAudit::new(
+                    request.playbook.name(),
+                    request.candidate.resource_key.clone(),
+                    request.candidate.state_fingerprint.clone(),
+                    now,
+                    decision.clone(),
+                    None,
+                ))?;
+            }
             return Ok(Preparation::Skipped(reason.clone()));
         }
     };
@@ -1630,6 +1642,231 @@ mod tests {
         );
         assert_eq!(audit.run_id, None);
         assert_eq!(audit.evaluated_at, 200);
+    }
+
+    #[test]
+    fn repeated_identical_polls_of_a_cron_candidate_leave_one_skip_audit() {
+        let playbook = playbook(&[]);
+        let candidate = Candidate::new(
+            ResourceKey::cron("deploy").unwrap(),
+            StateFingerprint::new("cron-bucket-1").unwrap(),
+            vec!["cron schedule due".to_owned()],
+            BTreeMap::new(),
+            String::new(),
+        );
+        let mut store = FakeStore::default();
+        let mut shell = FakeShell::with_outcomes([success("done")]);
+
+        run_shell(
+            &mut store,
+            &mut shell,
+            &FakeClock::starting_at(100),
+            &request(&playbook, &candidate, "run-1"),
+        )
+        .unwrap();
+        assert_eq!(store.audits.len(), 1);
+
+        // Five polls inside the same cron bucket observe exactly the same state.
+        for _ in 0..5 {
+            let outcome = run_shell(
+                &mut store,
+                &mut shell,
+                &FakeClock::starting_at(200),
+                &request(&playbook, &candidate, "run-2"),
+            )
+            .unwrap();
+            assert_eq!(outcome, CycleOutcome::Skipped(SkipReason::AlreadySucceeded));
+        }
+
+        assert_eq!(
+            store.audits.len(),
+            2,
+            "identical polls must not spam trigger_audit: {:?}",
+            store.audits
+        );
+        assert_eq!(
+            store.audits[1].decision,
+            TriggerDecision::Skip(SkipReason::AlreadySucceeded)
+        );
+        assert_eq!(
+            store.audits[1].evaluated_at, 200,
+            "the first skip of the streak is the one recorded"
+        );
+    }
+
+    #[test]
+    fn a_changed_fingerprint_records_a_new_skip_audit() {
+        let playbook = playbook(&[]);
+        let first = candidate("fp-1");
+        let second = candidate("fp-2");
+        let mut store = FakeStore::default();
+        let mut shell = FakeShell::default();
+        store
+            .save_run(
+                &Run::restore(
+                    RunSpec {
+                        id: RunId::new("run-spent").unwrap(),
+                        playbook: "deploy",
+                        runner_kind: RunnerKind::Shell,
+                        harness_session_id: None,
+                        resource_key: first.resource_key.clone(),
+                        state_fingerprint: StateFingerprint::new("fp-0").unwrap(),
+                        started_at: 10,
+                        tokens: None,
+                        cost: None,
+                    },
+                    RunState::Succeeded {
+                        ended_at: 20,
+                        summary: None,
+                    },
+                )
+                .unwrap(),
+            )
+            .unwrap();
+
+        // One Run is the whole budget, so every fingerprint below is skipped
+        // for the same reason; only the observation changes.
+        let policy = TriggerPolicy::new(3, 1, 0).unwrap();
+        let mut first_request = request(&playbook, &first, "run-1");
+        first_request.policy = policy;
+        let mut second_request = request(&playbook, &second, "run-2");
+        second_request.policy = policy;
+
+        let outcome = run_shell(
+            &mut store,
+            &mut shell,
+            &FakeClock::starting_at(100),
+            &first_request,
+        )
+        .unwrap();
+        assert_eq!(
+            outcome,
+            CycleOutcome::Skipped(SkipReason::ResourceBudgetExhausted {
+                total_runs: 1,
+                max_runs_per_resource: 1
+            })
+        );
+        assert_eq!(store.audits.len(), 1);
+
+        let skipped = run_shell(
+            &mut store,
+            &mut shell,
+            &FakeClock::starting_at(200),
+            &second_request,
+        )
+        .unwrap();
+        assert!(matches!(skipped, CycleOutcome::Skipped(_)));
+        assert_eq!(
+            store.audits.len(),
+            2,
+            "a changed fingerprint is a new observation"
+        );
+        assert_ne!(
+            store.audits[0].state_fingerprint,
+            store.audits[1].state_fingerprint
+        );
+        assert_eq!(store.audits[1].decision, store.audits[0].decision);
+    }
+
+    #[test]
+    fn a_changed_skip_reason_records_a_new_audit() {
+        let playbook = playbook(&[]);
+        let candidate = candidate("fp-1");
+        let mut store = FakeStore::default();
+
+        // An active Run on the same fingerprint holds the slot: SlotBusy.
+        let active = Run::start(
+            RunSpec {
+                id: RunId::new("busy").unwrap(),
+                playbook: "deploy",
+                runner_kind: RunnerKind::Shell,
+                harness_session_id: None,
+                resource_key: candidate.resource_key.clone(),
+                state_fingerprint: candidate.state_fingerprint.clone(),
+                started_at: 50,
+                tokens: None,
+                cost: None,
+            },
+            StartPhase::Executing,
+        );
+        store.save_run(&active).unwrap();
+        let mut shell = FakeShell::default();
+
+        let outcome = run_shell(
+            &mut store,
+            &mut shell,
+            &FakeClock::starting_at(100),
+            &request(&playbook, &candidate, "run-1"),
+        )
+        .unwrap();
+        assert_eq!(outcome, CycleOutcome::Skipped(SkipReason::SlotBusy));
+
+        // The Run succeeds, so the next poll of the same Candidate observes
+        // that same fingerprint as already done.
+        let mut finished = active;
+        finished.succeed(105, None).unwrap();
+        store.save_run(&finished).unwrap();
+
+        let outcome = run_shell(
+            &mut store,
+            &mut shell,
+            &FakeClock::starting_at(200),
+            &request(&playbook, &candidate, "run-2"),
+        )
+        .unwrap();
+        assert_eq!(outcome, CycleOutcome::Skipped(SkipReason::AlreadySucceeded));
+
+        assert_eq!(
+            store.audits.len(),
+            2,
+            "a changed reason is a new observation"
+        );
+        assert_eq!(
+            store.audits[0].decision,
+            TriggerDecision::Skip(SkipReason::SlotBusy)
+        );
+        assert_eq!(
+            store.audits[1].decision,
+            TriggerDecision::Skip(SkipReason::AlreadySucceeded)
+        );
+    }
+
+    #[test]
+    fn a_skip_after_a_fire_records_both_decisions() {
+        let playbook = playbook(&[]);
+        let candidate = candidate("fp-1");
+        let mut store = FakeStore::default();
+        let mut shell = FakeShell::with_outcomes([success("done")]);
+
+        run_shell(
+            &mut store,
+            &mut shell,
+            &FakeClock::starting_at(100),
+            &request(&playbook, &candidate, "run-1"),
+        )
+        .unwrap();
+        assert_eq!(
+            store.audits[0].decision,
+            TriggerDecision::Fire { attempt: 1 }
+        );
+
+        run_shell(
+            &mut store,
+            &mut shell,
+            &FakeClock::starting_at(200),
+            &request(&playbook, &candidate, "run-2"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            store.audits.len(),
+            2,
+            "a skip must never collapse into the Fire before it"
+        );
+        assert_eq!(
+            store.audits[1].decision,
+            TriggerDecision::Skip(SkipReason::AlreadySucceeded)
+        );
     }
 
     #[test]
