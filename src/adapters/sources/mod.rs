@@ -39,6 +39,7 @@ where
         registry.register(
             Box::new(jira::JiraSource::new(
                 jira.url(),
+                jira.email(),
                 jira.token(),
                 config.identity().clone(),
             )?),
@@ -312,6 +313,7 @@ mod tests {
 sources:
   jira:
     url: http://127.0.0.1:1
+    email: bot@example.test
     token: jira-token
     poll_interval: 60s
   gitlab:
