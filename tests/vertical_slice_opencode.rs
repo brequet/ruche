@@ -82,7 +82,7 @@ on:
   - source: jira
     jql: "project = SAM"
 max_attempts: 2
-timeout: 1s
+timeout: 2s
 ---
 # Implement {{event.key}}
 "#;
@@ -107,6 +107,13 @@ printf '%s\n' '{"type":"step_start","timestamp":1,"sessionID":"ses_mock_failed",
 printf '%s\n' '{"type":"step_finish","timestamp":2,"sessionID":"ses_mock_failed","part":{"type":"step-finish","reason":"error","tokens":{"total":900,"input":700,"output":200,"reasoning":0,"cache":{"read":0,"write":0}},"cost":0.0021}}'
 echo 'model exploded' >&2
 exit 7
+"#;
+
+/// Never names a session and exits successfully: `start()` must fail.
+const NO_SESSION_MOCK: &str = r#"#!/bin/sh
+set -eu
+printf '%s\n' '{"type":"text","timestamp":1,"part":{"type":"text","text":"I forgot my session"}}'
+exit 0
 "#;
 
 /// Reports usage, then hangs until the Run timeout kills it.
@@ -466,6 +473,58 @@ fn a_failed_harness_run_still_persists_the_usage_it_reported() {
     assert!(matches!(stored.state(), RunState::Failed { .. }));
     assert_eq!(stored.tokens(), Some(900));
     assert_eq!(stored.cost(), Some(0.0021));
+}
+
+#[test]
+fn a_harness_start_failure_leaves_a_terminal_failed_run() {
+    let fixture = Fixture::new(FAILING_PLAYBOOK);
+    let mut execution = fixture.execution(NO_SESSION_MOCK);
+
+    let outcome = cycle(&fixture, &mut execution, "run-1");
+    let CycleOutcome::Finished(run) = outcome else {
+        panic!("expected the failed cycle to finish, got {outcome:?}");
+    };
+
+    let RunState::Failed {
+        phase,
+        error,
+        ended_at,
+    } = run.state()
+    else {
+        panic!("expected a failed Run, got {:?}", run.state());
+    };
+    assert_eq!(*phase, FailurePhase::Runner);
+    assert_eq!(*ended_at, 1_050);
+    assert!(
+        error.contains("without a session id"),
+        "the start error must be recorded on the Run: {error}"
+    );
+    assert_eq!(run.tokens(), None);
+    assert_eq!(run.cost(), None);
+
+    // Read back through the same real SqliteStore the Daemon owns.
+    let store = fixture.daemon.store();
+    let stored = store
+        .get_run(&RunId::new("run-1").unwrap())
+        .unwrap()
+        .expect("the failed start must still be persisted");
+    assert!(
+        matches!(
+            stored.state(),
+            RunState::Failed {
+                phase: FailurePhase::Runner,
+                ..
+            }
+        ),
+        "a Harness start failure must end the Run, got {:?}",
+        stored.state()
+    );
+    assert!(
+        !stored.state().is_active(),
+        "a Harness start failure must not leave the Run Active"
+    );
+    assert_eq!(stored.tokens(), None);
+    assert_eq!(stored.cost(), None);
 }
 
 #[test]

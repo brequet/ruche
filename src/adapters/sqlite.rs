@@ -24,7 +24,7 @@ pub const DATABASE_FILE: &str = "ruche.sqlite3";
 pub const BUSY_TIMEOUT_MS: i64 = 5_000;
 
 /// Numbered migrations, applied in order by `PRAGMA user_version`.
-const MIGRATIONS: &[&str] = &[MIGRATION_001_INIT];
+const MIGRATIONS: &[&str] = &[MIGRATION_001_INIT, MIGRATION_002_RESOURCE_HISTORY];
 
 /// The initial schema: Runs, Correlations and trigger audits.
 const MIGRATION_001_INIT: &str = "
@@ -65,6 +65,10 @@ CREATE TABLE trigger_audit (
     run_id TEXT
 );
 ";
+
+/// Cross-Playbook Hydration reads every Run of one ResourceKey in start order.
+const MIGRATION_002_RESOURCE_HISTORY: &str =
+    "CREATE INDEX runs_by_resource_started ON runs (resource_key, started_at);";
 
 const RUN_COLUMNS: &str = "id, playbook, runner_kind, harness_session_id, state_kind, phase, \
                            resource_key, state_fingerprint, started_at, ended_at, summary, error, \
@@ -1128,6 +1132,42 @@ mod tests {
         assert!(foreign_keys);
         assert_eq!(busy_timeout, BUSY_TIMEOUT_MS);
         assert_eq!(user_version, MIGRATIONS.len() as i64);
+    }
+
+    #[test]
+    fn an_existing_database_gains_the_resource_history_index() {
+        let temp = TempDir::new();
+        let ruche_dir = temp.path.join(".ruche");
+        fs::create_dir_all(&ruche_dir).unwrap();
+        let path = ruche_dir.join(DATABASE_FILE);
+        {
+            // Start from the schema and version a previous binary left behind.
+            let connection = Connection::open(&path).unwrap();
+            connection.execute_batch(MIGRATION_001_INIT).unwrap();
+            connection.pragma_update(None, "user_version", 1).unwrap();
+        }
+
+        let store = SqliteStore::open(&ruche_dir).unwrap();
+        let user_version: i64 = store
+            .connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(user_version, MIGRATIONS.len() as i64);
+
+        let index: i64 = store
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master \
+                 WHERE type = 'index' AND name = 'runs_by_resource_started'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            index, 1,
+            "migration 002 must add the cross-Playbook history index"
+        );
+        assert!(store.list_runs(None, None).unwrap().is_empty());
     }
 
     #[test]
