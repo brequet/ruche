@@ -52,6 +52,11 @@ impl StoreError {
 ///
 /// The daemon is the only writer; the application layer owns the operations it
 /// needs, and the adapter owns the storage format.
+///
+/// Listings are fail-stop: one undecodable Run row fails the whole query with
+/// [`StoreError::Corrupt`] instead of being silently omitted, because a missing
+/// successful Run could let a Playbook fire again. [`StorePort::get_run`] is
+/// equally strict for the row it addresses.
 pub trait StorePort {
     /// Mark every Run left `Active` by a previous process as `Interrupted`.
     ///
