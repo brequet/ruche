@@ -774,7 +774,10 @@ fn error_snippet(body: &str, token: &str) -> Option<String> {
 /// Deliberately absent: `updatedAt`, the title text, description, discussion
 /// and note ordering. In `match_persona` mode a title-tagged match mixes a
 /// canonical `matched_by_title` field, so losing the tag is an observable
-/// state change instead of being hidden by the excluded title. Fields are
+/// state change instead of being hidden by the excluded title. That field is
+/// absent for author-only and non-persona polls, so their encodings are
+/// unchanged; adding it rotates existing title-tagged candidates once at
+/// upgrade, which may start one extra Run subject to policy. Fields are
 /// length-prefixed in a fixed order so two structurally different observations
 /// can never produce the same byte sequence.
 fn fingerprint(

@@ -515,8 +515,12 @@ where
 /// Which triggers are due at a given instant, per Source.
 ///
 /// The Daemon keeps one last-poll instant per Source namespace, not per
-/// Playbook: `config.yaml` bounds how often the Jira or GitLab API may be
-/// called, and two Playbooks watching Jira must not double that pressure.
+/// Playbook, and `config.yaml` bounds how often that namespace may be polled.
+/// A sweep plans every Playbook against the same snapshot before stamping, so
+/// all Playbooks watching Jira (or sharing cron) are served in the same sweep;
+/// the first Playbook must not claim the Source and starve the rest. Each due
+/// trigger is still polled once per sweep, and the next sweep only polls that
+/// namespace again after its interval elapsed.
 ///
 /// Time comes from the injected [`Clock`] as Unix seconds, so the unit is pure
 /// and testable without sleeps. The first poll of a Source is due immediately;
