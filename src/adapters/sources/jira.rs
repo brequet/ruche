@@ -568,22 +568,20 @@ fn fingerprint(
     description: &str,
     latest: Option<&Comment>,
 ) -> StateFingerprint {
-    let mut state = String::new();
-    push_state_field(&mut state, "version", FINGERPRINT_VERSION);
-    push_state_field(&mut state, "key", key);
-    push_state_field(&mut state, "status", status);
+    let mut state = StateFingerprint::builder(FINGERPRINT_VERSION);
+    state.field("key", key);
+    state.field("status", status);
     for label in labels {
-        push_state_field(&mut state, "label", label);
+        state.field("label", label);
     }
     if let Some(identity) = assignee.and_then(author_identity) {
-        push_state_field(&mut state, "assignee", identity);
+        state.field("assignee", identity);
     }
-    push_state_field(&mut state, "summary", summary);
-    push_state_field(&mut state, "description", description);
+    state.field("summary", summary);
+    state.field("description", description);
     if let Some(comment) = latest {
-        push_state_field(&mut state, "comment.id", &comment.id);
-        push_state_field(
-            &mut state,
+        state.field("comment.id", &comment.id);
+        state.field(
             "comment.author",
             comment
                 .author
@@ -591,19 +589,9 @@ fn fingerprint(
                 .and_then(author_identity)
                 .unwrap_or(""),
         );
-        push_state_field(&mut state, "comment.body", &flatten(comment.body.as_ref()));
+        state.field("comment.body", &flatten(comment.body.as_ref()));
     }
-    StateFingerprint::from_sha256(state)
-}
-
-/// Append one length-prefixed field so values cannot collide on separators.
-fn push_state_field(state: &mut String, name: &str, value: &str) {
-    state.push_str(name);
-    state.push(':');
-    state.push_str(&value.len().to_string());
-    state.push(':');
-    state.push_str(value);
-    state.push('\n');
+    state.finish()
 }
 
 /// Render the deterministic Markdown context for one issue.
@@ -1707,6 +1695,27 @@ mod tests {
         assert_eq!(
             candidates[0].payload.get("url").map(String::as_str),
             Some(expected_url.as_str())
+        );
+    }
+
+    #[test]
+    fn the_golden_jira_fingerprint_is_pinned() {
+        let issue = issue_with("SAM-1", |issue| {
+            issue["fields"]["comment"]["comments"] = json!([{
+                "id": "1",
+                "body": "A relevant comment",
+                "author": { "accountId": "acc-alice", "displayName": "Alice" },
+                "created": "2026-01-01T00:00:00.000+0000"
+            }]);
+        });
+        let mock = MockJira::with_pages(vec![enhanced_page(vec![issue], None, Some(true))]);
+        let source = source_for(&mock);
+
+        let candidates = poll_ok(&source, "project = SAM");
+
+        assert_eq!(
+            candidates[0].state_fingerprint.as_str(),
+            "5e2f0d8590aae6cfe1c957faad698ceb973791f45753b3bb3039a98d2ec1c732"
         );
     }
 
