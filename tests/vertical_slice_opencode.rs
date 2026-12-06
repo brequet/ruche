@@ -4,9 +4,10 @@
 //!
 //! Drives the real Playbook parser, the real SQLite store, the live Daemon HTTP
 //! API and the real `OpenCodeAdapter` against a mock `opencode` executable. The
-//! mock emits NDJSON usage and calls the real `ruche link` binary from inside
-//! the Harness, so the slice proves the Harness environment, the Workspace
-//! template copy, usage persistence and the CLI summary all meet.
+//! mocks emit the NDJSON stream a real `opencode run` produces, call the real
+//! `ruche link` binary from inside the Harness and fail or hang after reporting
+//! usage, so the slice proves the Harness environment, the Workspace template
+//! copy, Source-context Hydration, failure usage and the CLI summary all meet.
 
 // Test helpers build fixtures; the workspace policy already allows `unwrap`
 // inside tests, and clippy only recognizes `#[test]` bodies, not helpers.
@@ -25,7 +26,10 @@ use ruche::adapters::http_client::HttpClient;
 use ruche::adapters::opencode::OpenCodeAdapter;
 use ruche::adapters::shell::ShellRunner;
 use ruche::app::{Clock, CycleOutcome, CycleRequest, StorePort, evaluate_and_run_playbook};
-use ruche::domain::{Candidate, ResourceKey, RunId, RunState, StateFingerprint, TriggerPolicy};
+use ruche::domain::{
+    Candidate, FailurePhase, Playbook, ResourceKey, RunId, RunState, StateFingerprint,
+    TriggerPolicy,
+};
 
 const CONFIG: &str = r#"identity:
   persona: ruche-bot
@@ -34,6 +38,9 @@ repos:
     path: /srv/backend
     description: The backend service
 "#;
+
+/// The Candidate context must reach the prompt under `## Source context`.
+const HYDRATED: &str = "HYDRATED-4.1C: reporter alice, incident INC-42";
 
 const PLAYBOOK: &str = r#"---
 name: implement-ticket
@@ -45,7 +52,7 @@ max_attempts: 2
 timeout: 5s
 workspace_template: "__TEMPLATE__"
 hooks:
-  before: printf '%s\n' "$RUCHE_RUN_ID" > before.txt
+  before: test "$(cat template-marker.txt)" = "seeded-by-template" && printf '%s|%s\n' "$RUCHE_RUN_ID" "$(cat template-marker.txt)" > before.txt
   after_success: printf '%s\n' "$RUCHE_ATTEMPT" > after.txt
 ---
 # Implement {{event.key}}
@@ -54,6 +61,60 @@ Title: {{event.title}}
 Persona: {{persona}}
 
 {{context.hydrated}}
+"#;
+
+const FAILING_PLAYBOOK: &str = r#"---
+name: failing-ticket
+runner: opencode
+on:
+  - source: jira
+    jql: "project = SAM"
+max_attempts: 2
+timeout: 5s
+---
+# Implement {{event.key}}
+"#;
+
+const SLOW_PLAYBOOK: &str = r#"---
+name: slow-opencode-ticket
+runner: opencode
+on:
+  - source: jira
+    jql: "project = SAM"
+max_attempts: 2
+timeout: 1s
+---
+# Implement {{event.key}}
+"#;
+
+/// The happy-path Harness: proves its environment and template, links through
+/// the live Daemon, then reports a summary, tokens and cost.
+const SUCCESS_MOCK: &str = r#"#!/bin/sh
+set -eu
+printf '%s|%s|%s|%s\n' "$RUCHE_RUN_ID" "$RUCHE_RESOURCE_KEY" "$RUCHE_PLAYBOOK" "$RUCHE_ATTEMPT" > env.txt
+printf '%s\n' "$@" > args.txt
+test -f template-marker.txt || { echo "missing workspace template" >&2; exit 9; }
+__RUCHE__ link "gitlab:mr:group/project!42"
+printf '%s\n' '{"type":"step_start","timestamp":1,"sessionID":"ses_mock_123","part":{"type":"step-start"}}'
+printf '%s\n' '{"type":"text","timestamp":2,"sessionID":"ses_mock_123","part":{"type":"text","text":"opened MR !42"}}'
+printf '%s\n' '{"type":"step_finish","timestamp":3,"sessionID":"ses_mock_123","part":{"type":"step-finish","reason":"stop","tokens":{"total":1500,"input":1200,"output":300,"reasoning":0,"cache":{"read":0,"write":0}},"cost":0.0042}}'
+"#;
+
+/// Reports usage, then exits non-zero: a failed Harness Run still spent it.
+const FAILING_MOCK: &str = r#"#!/bin/sh
+set -eu
+printf '%s\n' '{"type":"step_start","timestamp":1,"sessionID":"ses_mock_failed","part":{"type":"step-start"}}'
+printf '%s\n' '{"type":"step_finish","timestamp":2,"sessionID":"ses_mock_failed","part":{"type":"step-finish","reason":"error","tokens":{"total":900,"input":700,"output":200,"reasoning":0,"cache":{"read":0,"write":0}},"cost":0.0021}}'
+echo 'model exploded' >&2
+exit 7
+"#;
+
+/// Reports usage, then hangs until the Run timeout kills it.
+const SLOW_MOCK: &str = r#"#!/bin/sh
+set -eu
+printf '%s\n' '{"type":"step_start","timestamp":1,"sessionID":"ses_mock_slow","part":{"type":"step-start"}}'
+printf '%s\n' '{"type":"step_finish","timestamp":2,"sessionID":"ses_mock_slow","part":{"type":"step-finish","reason":"stop","tokens":{"total":400,"input":300,"output":100,"reasoning":0,"cache":{"read":0,"write":0}},"cost":0.0013}}'
+sleep 5
 "#;
 
 struct TempDir {
@@ -78,6 +139,61 @@ impl TempDir {
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// A Daemon and its temp directory, with a template and one Playbook loaded.
+///
+/// `daemon` is declared first so it shuts down before the temp directory is
+/// removed.
+struct Fixture {
+    daemon: RunningDaemon,
+    temp: TempDir,
+}
+
+impl Fixture {
+    fn new(playbook: &str) -> Self {
+        let temp = TempDir::new();
+        let config_path = temp.path.join("config.yaml");
+        let playbooks_dir = temp.path.join("playbooks");
+        let template_dir = temp.path.join("template");
+
+        fs::create_dir_all(&playbooks_dir).unwrap();
+        fs::create_dir_all(template_dir.join("nested")).unwrap();
+        fs::write(&config_path, CONFIG).unwrap();
+        fs::write(
+            template_dir.join("template-marker.txt"),
+            "seeded-by-template\n",
+        )
+        .unwrap();
+        fs::write(template_dir.join("nested/notes.txt"), "nested\n").unwrap();
+        fs::write(
+            playbooks_dir.join("playbook.md"),
+            playbook.replace("__TEMPLATE__", template_dir.to_str().unwrap()),
+        )
+        .unwrap();
+
+        let daemon = RunningDaemon::start(ServeOptions {
+            config_path,
+            playbooks_dir,
+            state_dir: temp.path.join(".ruche"),
+            port: 0,
+        })
+        .unwrap();
+
+        Self { daemon, temp }
+    }
+
+    fn state_dir(&self) -> PathBuf {
+        self.temp.path.join(".ruche")
+    }
+
+    fn playbook(&self) -> Playbook {
+        self.daemon.playbooks()[0].clone()
+    }
+
+    fn execution(&self, script: &str) -> OpenCodeAdapter {
+        OpenCodeAdapter::under(&self.state_dir()).with_binary(write_mock(&self.temp.path, script))
     }
 }
 
@@ -117,27 +233,20 @@ fn jira_candidate() -> Candidate {
         StateFingerprint::new("fp-1").unwrap(),
         vec!["status_changed".to_owned()],
         payload,
-        String::new(),
+        HYDRATED.to_owned(),
     )
 }
 
-/// The fake Harness: proves its environment and template, links through the
-/// live Daemon, then emits the NDJSON stream a real `opencode run` produces.
-fn mock_opencode(dir: &Path, ruche_binary: &str) -> PathBuf {
+/// Write an executable mock Harness that calls the real `ruche` binary.
+fn write_mock(dir: &Path, script: &str) -> PathBuf {
     let path = dir.join("opencode-mock");
     let staging = dir.join("opencode-mock.staging");
-    let script = r#"#!/bin/sh
-set -eu
-printf '%s|%s|%s|%s\n' "$RUCHE_RUN_ID" "$RUCHE_RESOURCE_KEY" "$RUCHE_PLAYBOOK" "$RUCHE_ATTEMPT" > env.txt
-printf '%s\n' "$@" > args.txt
-test -f template-marker.txt || { echo "missing workspace template" >&2; exit 9; }
-__RUCHE__ link "gitlab:mr:group/project!42"
-printf '%s\n' '{"type":"step_start","timestamp":1,"sessionID":"ses_mock_123","part":{"type":"step-start"}}'
-printf '%s\n' '{"type":"text","timestamp":2,"sessionID":"ses_mock_123","part":{"type":"text","text":"opened MR !42"}}'
-printf '%s\n' '{"type":"step_finish","timestamp":3,"sessionID":"ses_mock_123","part":{"type":"step-finish","reason":"stop","tokens":{"total":1500,"input":1200,"output":300,"reasoning":0,"cache":{"read":0,"write":0}},"cost":0.0042}}'
-"#;
     // Atomic rename: never exec an inode still open for writing (ETXTBSY).
-    fs::write(&staging, script.replace("__RUCHE__", ruche_binary)).unwrap();
+    fs::write(
+        &staging,
+        script.replace("__RUCHE__", env!("CARGO_BIN_EXE_ruche")),
+    )
+    .unwrap();
     let mut permissions = fs::metadata(&staging).unwrap().permissions();
     permissions.set_mode(0o755);
     fs::set_permissions(&staging, permissions).unwrap();
@@ -155,61 +264,46 @@ fn ruche(args: &[&str], base_url: &str) -> Output {
         .unwrap()
 }
 
-#[test]
-fn an_opencode_playbook_runs_end_to_end_and_reports_usage() {
-    let temp = TempDir::new();
-    let config_path = temp.path.join("config.yaml");
-    let playbooks_dir = temp.path.join("playbooks");
-    let state_dir = temp.path.join(".ruche");
-    let template_dir = temp.path.join("template");
+fn index_of(haystack: &str, needle: &str) -> usize {
+    haystack
+        .find(needle)
+        .unwrap_or_else(|| panic!("missing `{needle}` in:\n{haystack}"))
+}
 
-    fs::create_dir_all(&playbooks_dir).unwrap();
-    fs::create_dir_all(template_dir.join("nested")).unwrap();
-    fs::write(&config_path, CONFIG).unwrap();
-    fs::write(template_dir.join("template-marker.txt"), "seeded\n").unwrap();
-    fs::write(template_dir.join("nested/notes.txt"), "nested\n").unwrap();
-    fs::write(
-        playbooks_dir.join("implement-ticket.md"),
-        PLAYBOOK.replace("__TEMPLATE__", template_dir.to_str().unwrap()),
-    )
-    .unwrap();
-
-    let daemon = RunningDaemon::start(ServeOptions {
-        config_path,
-        playbooks_dir,
-        state_dir: state_dir.clone(),
-        port: 0,
-    })
-    .unwrap();
-    let base_url = daemon.base_url().to_owned();
-    let playbook = daemon.playbooks()[0].clone();
-    assert_eq!(playbook.name(), "implement-ticket");
-
-    let mock = mock_opencode(&temp.path, env!("CARGO_BIN_EXE_ruche"));
-    let mut store = daemon.store();
-    let mut shell = ShellRunner::under(&state_dir);
-    let mut execution = OpenCodeAdapter::under(&state_dir).with_binary(&mock);
-    let config = daemon.config().clone();
-    let clock = FakeClock::advancing(1_000, 50);
+fn cycle(fixture: &Fixture, execution: &mut OpenCodeAdapter, run_id: &str) -> CycleOutcome {
+    let playbook = fixture.playbook();
+    let config = fixture.daemon.config().clone();
+    let mut store = fixture.daemon.store();
+    let mut shell = ShellRunner::under(&fixture.state_dir());
+    let base_url = fixture.daemon.base_url().to_owned();
     let candidate = jira_candidate();
+    let clock = FakeClock::advancing(1_000, 50);
 
-    // --- one opencode cycle driven by the orchestrator ------------------
-    let outcome = evaluate_and_run_playbook(
+    evaluate_and_run_playbook(
         &mut store,
         &mut shell,
-        &mut execution,
+        execution,
         &clock,
         &CycleRequest {
             playbook: &playbook,
             candidate: &candidate,
             policy: TriggerPolicy::new(playbook.max_attempts(), 10, 0).unwrap(),
             config: &config,
-            run_id: RunId::new("run-1").unwrap(),
+            run_id: RunId::new(run_id).unwrap(),
             ruche_url: &base_url,
         },
     )
-    .unwrap();
+    .unwrap()
+}
 
+#[test]
+fn an_opencode_playbook_runs_end_to_end_and_reports_usage() {
+    let fixture = Fixture::new(PLAYBOOK);
+    let mut execution = fixture.execution(SUCCESS_MOCK);
+    let base_url = fixture.daemon.base_url().to_owned();
+
+    // --- one opencode cycle driven by the orchestrator ------------------
+    let outcome = cycle(&fixture, &mut execution, "run-1");
     let CycleOutcome::Finished(run) = outcome else {
         panic!("expected the cycle to finish, got {outcome:?}");
     };
@@ -226,33 +320,34 @@ fn an_opencode_playbook_runs_end_to_end_and_reports_usage() {
     );
 
     // --- the Workspace was seeded, then used by hooks and the Harness --
-    let workspace = state_dir.join("runs").join("run-1");
+    let workspace = fixture.state_dir().join("runs/run-1");
     assert_eq!(
         fs::read_to_string(workspace.join("template-marker.txt")).unwrap(),
-        "seeded\n"
+        "seeded-by-template\n"
     );
     assert_eq!(
         fs::read_to_string(workspace.join("nested/notes.txt")).unwrap(),
         "nested\n"
     );
     assert_eq!(
-        fs::read_to_string(workspace.join("env.txt")).unwrap(),
-        "run-1|jira:SAM-123|implement-ticket|1\n"
+        fs::read_to_string(workspace.join("before.txt")).unwrap(),
+        "run-1|seeded-by-template\n",
+        "the before hook must run after the workspace template is seeded"
     );
     assert_eq!(
-        fs::read_to_string(workspace.join("before.txt")).unwrap(),
-        "run-1\n"
+        fs::read_to_string(workspace.join("env.txt")).unwrap(),
+        "run-1|jira:SAM-123|implement-ticket|1\n"
     );
     assert_eq!(
         fs::read_to_string(workspace.join("after.txt")).unwrap(),
         "1\n"
     );
+
     let args = fs::read_to_string(workspace.join("args.txt")).unwrap();
     for expected in [
         "run",
         "--format",
         "json",
-        "# Implement jira:SAM-123",
         "Title: Fix login [SAM-123]",
         "Persona: ruche-bot",
         "## Past runs",
@@ -263,7 +358,33 @@ fn an_opencode_playbook_runs_end_to_end_and_reports_usage() {
         assert!(args.contains(expected), "missing `{expected}` in: {args}");
     }
 
+    // `{{event.key}}` is the Source payload key, not the canonical
+    // `ResourceKey`: the agent must not see `jira:SAM-1`.
+    assert!(
+        args.contains("# Implement SAM-123\n"),
+        "the event key must render without its source prefix: {args}"
+    );
+    assert!(
+        !args.contains("# Implement jira:SAM-123"),
+        "`event.key` must not render the canonical ResourceKey: {args}"
+    );
+
+    // The Candidate Hydration reaches the prompt as its own section, before
+    // the Past runs section.
+    let source = index_of(&args, "## Source context");
+    let hydrated = index_of(&args, HYDRATED);
+    let past = index_of(&args, "## Past runs");
+    assert!(
+        source < hydrated,
+        "the Candidate Hydration must sit under `## Source context`: {args}"
+    );
+    assert!(
+        hydrated < past,
+        "`## Source context` must precede `## Past runs`: {args}"
+    );
+
     // --- the Run is durable, including its Harness usage ---------------
+    let store = fixture.daemon.store();
     let stored = store
         .get_run(&RunId::new("run-1").unwrap())
         .unwrap()
@@ -297,6 +418,7 @@ fn an_opencode_playbook_runs_end_to_end_and_reports_usage() {
 
     // --- the Harness linked through the live API -----------------------
     let client = HttpClient::new(base_url.as_str()).unwrap();
+    let candidate = jira_candidate();
     let correlations = client.list_correlations(&candidate.resource_key).unwrap();
     assert!(
         correlations.iter().any(|correlation| {
@@ -308,6 +430,79 @@ fn an_opencode_playbook_runs_end_to_end_and_reports_usage() {
     let audits = client.list_audits(Some("implement-ticket")).unwrap();
     assert_eq!(audits.len(), 1);
     assert_eq!(audits[0].run_id.as_deref(), Some("run-1"));
+}
 
-    daemon.shutdown().unwrap();
+#[test]
+fn a_failed_harness_run_still_persists_the_usage_it_reported() {
+    let fixture = Fixture::new(FAILING_PLAYBOOK);
+    let mut execution = fixture.execution(FAILING_MOCK);
+
+    let outcome = cycle(&fixture, &mut execution, "run-1");
+    let CycleOutcome::Finished(run) = outcome else {
+        panic!("expected the failed cycle to finish, got {outcome:?}");
+    };
+
+    let RunState::Failed {
+        phase,
+        error,
+        ended_at,
+    } = run.state()
+    else {
+        panic!("expected a failed Run, got {:?}", run.state());
+    };
+    assert_eq!(*phase, FailurePhase::Runner);
+    assert_eq!(*ended_at, 1_050);
+    assert!(error.contains("exited with code 7"), "{error}");
+    assert!(error.contains("model exploded"), "{error}");
+    assert_eq!(run.tokens(), Some(900));
+    assert_eq!(run.cost(), Some(0.0021));
+
+    let store = fixture.daemon.store();
+    let stored = store
+        .get_run(&RunId::new("run-1").unwrap())
+        .unwrap()
+        .expect("the failed run must be persisted");
+    assert!(matches!(stored.state(), RunState::Failed { .. }));
+    assert_eq!(stored.tokens(), Some(900));
+    assert_eq!(stored.cost(), Some(0.0021));
+}
+
+#[test]
+fn a_timed_out_harness_run_still_persists_the_usage_it_reported() {
+    let fixture = Fixture::new(SLOW_PLAYBOOK);
+    let mut execution = fixture.execution(SLOW_MOCK);
+
+    let outcome = cycle(&fixture, &mut execution, "run-1");
+    let CycleOutcome::Finished(run) = outcome else {
+        panic!("expected the timed-out cycle to finish, got {outcome:?}");
+    };
+
+    assert!(
+        matches!(
+            run.state(),
+            RunState::TimedOut {
+                ended_at: 1_050,
+                phase: FailurePhase::Runner,
+            }
+        ),
+        "expected a timed-out Run, got {:?}",
+        run.state()
+    );
+    assert_eq!(run.tokens(), Some(400));
+    assert_eq!(run.cost(), Some(0.0013));
+
+    let store = fixture.daemon.store();
+    let stored = store
+        .get_run(&RunId::new("run-1").unwrap())
+        .unwrap()
+        .expect("the timed-out run must be persisted");
+    assert!(matches!(
+        stored.state(),
+        RunState::TimedOut {
+            phase: FailurePhase::Runner,
+            ..
+        }
+    ));
+    assert_eq!(stored.tokens(), Some(400));
+    assert_eq!(stored.cost(), Some(0.0013));
 }

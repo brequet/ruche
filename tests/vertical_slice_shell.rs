@@ -15,11 +15,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use ruche::adapters::lockfile::RucheLock;
+use ruche::adapters::opencode::OpenCodeAdapter;
 use ruche::adapters::shell::ShellRunner;
 use ruche::adapters::sqlite::SqliteStore;
 use ruche::app::{
-    Clock, CycleOutcome, CycleRequest, StorePort, evaluate_and_run_shell_playbook,
-    recover_on_startup,
+    Clock, CycleOutcome, CycleRequest, StorePort, evaluate_and_run_playbook, recover_on_startup,
 };
 use ruche::domain::{
     Candidate, Config, Playbook, ResourceKey, RunId, RunState, RunnerKind, SkipReason,
@@ -68,6 +68,20 @@ hooks:
   after_failure: echo failed >> after_failure.txt
 ---
 sleep 5
+"#;
+
+const TEMPLATE_PLAYBOOK: &str = r#"---
+name: templated-ticket
+runner: shell
+on:
+  - source: jira
+    jql: "project = SAM"
+workspace_template: "__TEMPLATE__"
+hooks:
+  before: test "$(cat marker.txt)" = "seeded-by-template" && cp marker.txt before-marker.txt
+---
+test "$(cat marker.txt)" = "seeded-by-template"
+echo "template seen"
 "#;
 
 struct TempDir {
@@ -158,6 +172,9 @@ fn a_shell_playbook_succeeds_once_and_skips_until_the_fingerprint_changes() {
     let lock = RucheLock::acquire(&ruche_dir).unwrap();
     let mut store = SqliteStore::open(&ruche_dir).unwrap();
     let mut shell = ShellRunner::under(&ruche_dir);
+    // The shell cycle never reaches the Harness, but the unified entry point
+    // still requires a real execution adapter.
+    let mut execution = OpenCodeAdapter::under(&ruche_dir);
     let playbook = Playbook::parse(PLAYBOOK).unwrap();
     let candidate = jira_candidate("fp-1");
     let config = config();
@@ -166,9 +183,10 @@ fn a_shell_playbook_succeeds_once_and_skips_until_the_fingerprint_changes() {
 
     // --- first cycle: fire and succeed ---------------------------------
     let clock = FakeClock::advancing(1_000, 50);
-    let outcome = evaluate_and_run_shell_playbook(
+    let outcome = evaluate_and_run_playbook(
         &mut store,
         &mut shell,
+        &mut execution,
         &clock,
         &request(&playbook, &candidate, &config, "run-1"),
     )
@@ -223,9 +241,10 @@ fn a_shell_playbook_succeeds_once_and_skips_until_the_fingerprint_changes() {
     assert_eq!(audits[0].evaluated_at, 1_000);
 
     // --- second cycle, same fingerprint: skip without executing --------
-    let outcome = evaluate_and_run_shell_playbook(
+    let outcome = evaluate_and_run_playbook(
         &mut store,
         &mut shell,
+        &mut execution,
         &FakeClock::advancing(2_000, 50),
         &request(&playbook, &candidate, &config, "run-2"),
     )
@@ -257,9 +276,10 @@ fn a_shell_playbook_succeeds_once_and_skips_until_the_fingerprint_changes() {
     // --- third cycle, new fingerprint: fire a fresh attempt 1 ----------
     let updated = jira_candidate("fp-2");
     let clock = FakeClock::advancing(3_000, 25);
-    let outcome = evaluate_and_run_shell_playbook(
+    let outcome = evaluate_and_run_playbook(
         &mut store,
         &mut shell,
+        &mut execution,
         &clock,
         &request(&playbook, &updated, &config, "run-3"),
     )
@@ -299,20 +319,71 @@ fn a_shell_playbook_succeeds_once_and_skips_until_the_fingerprint_changes() {
 }
 
 #[test]
+fn a_before_hook_sees_the_workspace_template_before_the_body() {
+    let temp = TempDir::new();
+    let ruche_dir = temp.path.join(".ruche");
+    let template_dir = temp.path.join("template");
+    fs::create_dir_all(&template_dir).unwrap();
+    fs::write(template_dir.join("marker.txt"), "seeded-by-template\n").unwrap();
+
+    let _lock = RucheLock::acquire(&ruche_dir).unwrap();
+    let mut store = SqliteStore::open(&ruche_dir).unwrap();
+    let mut shell = ShellRunner::under(&ruche_dir);
+    let mut execution = OpenCodeAdapter::under(&ruche_dir);
+    let playbook =
+        Playbook::parse(&TEMPLATE_PLAYBOOK.replace("__TEMPLATE__", template_dir.to_str().unwrap()))
+            .unwrap();
+    let candidate = jira_candidate("fp-1");
+    let config = config();
+    let clock = FakeClock::advancing(1_000, 50);
+
+    let outcome = evaluate_and_run_playbook(
+        &mut store,
+        &mut shell,
+        &mut execution,
+        &clock,
+        &request(&playbook, &candidate, &config, "run-1"),
+    )
+    .unwrap();
+
+    let CycleOutcome::Finished(run) = outcome else {
+        panic!("expected the templated cycle to run, got {outcome:?}");
+    };
+    assert!(
+        matches!(run.state(), RunState::Succeeded { .. }),
+        "the before hook must see the seeded template, got {:?}",
+        run.state()
+    );
+
+    let workspace = ruche_dir.join("runs/run-1");
+    assert_eq!(
+        fs::read_to_string(workspace.join("marker.txt")).unwrap(),
+        "seeded-by-template\n"
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.join("before-marker.txt")).unwrap(),
+        "seeded-by-template\n",
+        "the before hook must read the template marker"
+    );
+}
+
+#[test]
 fn a_timed_out_shell_body_ends_timed_out_and_runs_after_failure() {
     let temp = TempDir::new();
     let ruche_dir = temp.path.join(".ruche");
     let _lock = RucheLock::acquire(&ruche_dir).unwrap();
     let mut store = SqliteStore::open(&ruche_dir).unwrap();
     let mut shell = ShellRunner::under(&ruche_dir);
+    let mut execution = OpenCodeAdapter::under(&ruche_dir);
     let playbook = Playbook::parse(SLOW_PLAYBOOK).unwrap();
     let candidate = jira_candidate("fp-1");
     let config = Config::parse(SLOW_CONFIG).unwrap();
     let clock = FakeClock::advancing(1_000, 50);
 
-    let outcome = evaluate_and_run_shell_playbook(
+    let outcome = evaluate_and_run_playbook(
         &mut store,
         &mut shell,
+        &mut execution,
         &clock,
         &request(&playbook, &candidate, &config, "run-1"),
     )

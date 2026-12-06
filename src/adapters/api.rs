@@ -205,3 +205,107 @@ pub struct ApiErrorResponse {
     /// Human-readable error message.
     pub error: String,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::{
+        FailurePhase, ResourceKey, RunId, RunSpec, RunState, RunnerKind, StateFingerprint,
+    };
+
+    fn run(id: &str, state: RunState) -> Run {
+        Run::restore(
+            RunSpec {
+                id: RunId::new(id).unwrap(),
+                playbook: "implement-ticket",
+                runner_kind: RunnerKind::Opencode,
+                harness_session_id: Some("session-1"),
+                resource_key: ResourceKey::jira("SAM-123").unwrap(),
+                state_fingerprint: StateFingerprint::new("fp-1").unwrap(),
+                started_at: 100,
+                tokens: None,
+                cost: None,
+            },
+            state,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn run_dto_projects_the_state_accessors() {
+        let succeeded = RunDto::from(&run(
+            "run-ok",
+            RunState::Succeeded {
+                ended_at: 200,
+                summary: Some("done".to_owned()),
+            },
+        ));
+        assert_eq!(succeeded.state, "succeeded");
+        assert_eq!(succeeded.phase, None);
+        assert_eq!(succeeded.summary.as_deref(), Some("done"));
+        assert_eq!(succeeded.error, None);
+        assert_eq!(succeeded.ended_at, Some(200));
+
+        let hook = RunDto::from(&run(
+            "run-hook",
+            RunState::CompletedWithHookError {
+                ended_at: 210,
+                summary: Some("pushed".to_owned()),
+                hook_error: "notify failed".to_owned(),
+            },
+        ));
+        assert_eq!(hook.state, "completed_with_hook_error");
+        assert_eq!(hook.phase, None);
+        assert_eq!(hook.summary.as_deref(), Some("pushed"));
+        assert_eq!(hook.error.as_deref(), Some("notify failed"));
+
+        let failed = RunDto::from(&run(
+            "run-failed",
+            RunState::Failed {
+                ended_at: 220,
+                phase: FailurePhase::Runner,
+                error: "boom".to_owned(),
+            },
+        ));
+        assert_eq!(failed.state, "failed");
+        assert_eq!(failed.phase.as_deref(), Some("runner"));
+        assert_eq!(failed.summary, None);
+        assert_eq!(failed.error.as_deref(), Some("boom"));
+
+        let timed_out = RunDto::from(&run(
+            "run-timeout",
+            RunState::TimedOut {
+                ended_at: 230,
+                phase: FailurePhase::HookBefore,
+            },
+        ));
+        assert_eq!(timed_out.state, "timed_out");
+        assert_eq!(timed_out.phase.as_deref(), Some("hook_before"));
+        assert_eq!(timed_out.summary, None);
+        assert_eq!(timed_out.error, None);
+    }
+
+    #[test]
+    fn run_dto_keeps_the_typed_runner_and_usage() {
+        let mut run = run(
+            "run-usage",
+            RunState::Failed {
+                ended_at: 200,
+                phase: FailurePhase::Runner,
+                error: "boom".to_owned(),
+            },
+        );
+        run.record_usage(Some(1_500), Some(0.0042)).unwrap();
+
+        let dto = RunDto::from(&run);
+        assert_eq!(dto.id, "run-usage");
+        assert_eq!(dto.playbook, "implement-ticket");
+        assert_eq!(dto.runner_kind, "opencode");
+        assert_eq!(dto.harness_session_id.as_deref(), Some("session-1"));
+        assert_eq!(dto.resource_key, "jira:SAM-123");
+        assert_eq!(dto.state_fingerprint, "fp-1");
+        assert_eq!(dto.started_at, 100);
+        assert_eq!(dto.tokens, Some(1_500));
+        assert_eq!(dto.cost, Some(0.0042));
+    }
+}

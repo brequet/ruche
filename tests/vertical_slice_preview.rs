@@ -291,14 +291,19 @@ Reasons: {{event.reasons}}
         "candidate: jira:SAM-2",
         "decision: FIRE (attempt 1)",
         "prompt: ",
-        "# Implement jira:SAM-1",
-        "# Implement jira:SAM-2",
+        "## Source context",
+        "# Implement SAM-1",
+        "# Implement SAM-2",
     ] {
         assert!(
             stdout.contains(expected),
             "missing `{expected}` in:\n{stdout}"
         );
     }
+    assert!(
+        !stdout.contains("# Implement jira:SAM-1"),
+        "`event.key` must not render the canonical ResourceKey:\n{stdout}"
+    );
     assert!(
         stdout.contains("characters"),
         "the prompt line must include a character count:\n{stdout}"
