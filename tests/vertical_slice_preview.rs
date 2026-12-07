@@ -23,9 +23,9 @@ use axum::routing::get;
 use serde_json::json;
 
 use ruche::adapters::sources::configured_registry;
-use ruche::adapters::sqlite::SqliteStore;
+use ruche::adapters::sqlite::{DATABASE_FILE, SqliteStore};
 use ruche::app::{Clock, StorePort};
-use ruche::domain::{Config, Playbook, Run, RunId, RunSpec, RunState, RunnerKind};
+use ruche::domain::{Candidate, Config, Playbook, Run, RunId, RunSpec, RunState, RunnerKind};
 
 struct TempDir {
     path: PathBuf,
@@ -191,17 +191,82 @@ fn preview(
     playbooks: &Path,
     show_prompt: bool,
 ) -> std::process::Output {
+    preview_with_url(
+        config,
+        state_dir,
+        playbooks,
+        show_prompt,
+        &unreachable_url(),
+    )
+}
+
+fn preview_with_url(
+    config: &Path,
+    state_dir: &Path,
+    playbooks: &Path,
+    show_prompt: bool,
+    ruche_url: &str,
+) -> std::process::Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ruche"));
     command
         .arg("preview")
         .arg("--config")
         .arg(config)
         .arg("--state-dir")
-        .arg(state_dir);
+        .arg(state_dir)
+        .env("RUCHE_URL", ruche_url);
     if show_prompt {
         command.arg("--show-prompt");
     }
     command.arg(playbooks).output().unwrap()
+}
+
+/// A loopback URL with no listener, so preview takes its offline path.
+fn unreachable_url() -> String {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind a probe port");
+    let port = listener.local_addr().expect("read the probe port").port();
+    drop(listener);
+    format!("http://127.0.0.1:{port}")
+}
+
+fn jira_config(url: &str) -> String {
+    format!(
+        "identity:\n  persona: ruche-bot\nsources:\n  jira:\n    url: {url}\n    token: test-token\n    poll_interval: 60s\n"
+    )
+}
+
+const JIRA_PLAYBOOK: &str = r#"---
+name: implement-ticket
+runner: opencode
+on:
+  - source: jira
+    jql: "project = SAM"
+max_attempts: 2
+---
+# Implement {{event.key}}
+
+{{context.hydrated}}
+"#;
+
+fn succeeded_run(id: &str, playbook: &str, candidate: &Candidate) -> Run {
+    Run::restore(
+        RunSpec {
+            id: RunId::new(id).unwrap(),
+            playbook,
+            runner_kind: RunnerKind::Opencode,
+            harness_session_id: None,
+            resource_key: candidate.resource_key.clone(),
+            state_fingerprint: candidate.state_fingerprint.clone(),
+            started_at: 100,
+            tokens: None,
+            cost: None,
+        },
+        RunState::Succeeded {
+            ended_at: 200,
+            summary: Some("seeded".to_owned()),
+        },
+    )
+    .unwrap()
 }
 
 #[test]
@@ -396,4 +461,117 @@ echo tick
         "empty history must fire:\n{stdout}"
     );
     assert!(!state_dir.exists(), "preview created the state directory");
+}
+
+#[test]
+fn preview_reads_committed_wal_history_offline_and_leaves_it_untouched() {
+    let temp = TempDir::new();
+    let config_path = temp.path.join("config.yaml");
+    let playbook_path = temp.path.join("implement-ticket.md");
+    let state_dir = temp.path.join(".ruche");
+
+    let server = MockServer::start(jira_router());
+    let config_yaml = jira_config(server.base_url());
+    fs::write(&config_path, &config_yaml).unwrap();
+    fs::write(&playbook_path, JIRA_PLAYBOOK).unwrap();
+
+    let config = Config::parse(&config_yaml).unwrap();
+    let playbook = Playbook::parse(JIRA_PLAYBOOK).unwrap();
+    let registry = configured_registry(&config, Arc::new(FixedClock(1_700_000_000))).unwrap();
+    let candidate = registry
+        .poll(&playbook)
+        .unwrap()
+        .into_iter()
+        .find(|candidate| candidate.resource_key.to_string() == "jira:SAM-1")
+        .expect("the mock returned SAM-1");
+
+    // Keep the only SQLite connection open: the succeeded Run stays committed
+    // in the WAL and is never checkpointed into the main database file.
+    let mut store = SqliteStore::open(&state_dir).unwrap();
+    store
+        .save_run(&succeeded_run("run-wal", "implement-ticket", &candidate))
+        .unwrap();
+    let wal = state_dir.join(format!("{DATABASE_FILE}-wal"));
+    assert!(wal.is_file(), "the seed did not leave a WAL sidecar");
+    assert!(
+        fs::metadata(&wal).unwrap().len() > 0,
+        "the seed left an empty WAL sidecar"
+    );
+
+    let before = snapshot(&state_dir);
+    let output = preview(&config_path, &state_dir, &playbook_path, false);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "preview failed: {stderr}\n{stdout}"
+    );
+    assert!(
+        stdout.contains("history: read-only WAL snapshot"),
+        "preview must read a WAL snapshot:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("candidate: jira:SAM-1")
+            && stdout.contains("decision: SKIP (this StateFingerprint already succeeded)"),
+        "uncheckpointed committed history was missed:\n{stdout}"
+    );
+    assert_eq!(
+        snapshot(&state_dir),
+        before,
+        "preview changed the selected state directory"
+    );
+    assert!(
+        wal.is_file(),
+        "preview must not checkpoint or remove the selected WAL"
+    );
+
+    drop(store);
+}
+
+#[test]
+fn preview_fails_explicitly_when_the_existing_database_is_unreadable() {
+    let temp = TempDir::new();
+    let config_path = temp.path.join("config.yaml");
+    let playbook_path = temp.path.join("tick.md");
+    let state_dir = temp.path.join(".ruche");
+    fs::write(&config_path, "identity:\n  persona: ruche-bot\n").unwrap();
+    fs::write(
+        &playbook_path,
+        r#"---
+name: tick
+runner: shell
+on:
+  - source: cron
+    schedule: "* * * * * *"
+---
+echo tick
+"#,
+    )
+    .unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+    let database = state_dir.join(DATABASE_FILE);
+    let garbage = b"this is not a SQLite database".to_vec();
+    fs::write(&database, &garbage).unwrap();
+
+    let output = preview(&config_path, &state_dir, &playbook_path, false);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(
+        !output.status.success(),
+        "an unreadable database must fail preview:\n{stdout}\n{stderr}"
+    );
+    assert!(
+        stderr.contains("cannot read the history of") && stderr.contains("ruche.sqlite3"),
+        "the history error must name the database:\n{stderr}"
+    );
+    assert!(
+        !format!("{stdout}{stderr}").contains("FIRE"),
+        "preview must not guess with empty history:\n{stdout}\n{stderr}"
+    );
+    assert_eq!(
+        fs::read(&database).unwrap(),
+        garbage,
+        "preview changed the unreadable database"
+    );
 }
