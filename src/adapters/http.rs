@@ -1,8 +1,9 @@
 //! `axum` HTTP listener for the Daemon.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::routing::get;
 use axum::{Json, Router};
@@ -10,13 +11,20 @@ use axum::{Json, Router};
 use crate::adapters::api::{
     AUDITS_PATH, ApiErrorResponse, AuditDto, AuditsQuery, CORRELATIONS_PATH, CorrelationDto,
     CorrelationsQuery, CreateCorrelationRequest, HEALTH_PATH, HealthResponse, RUN_BY_ID_PATH,
-    RUNS_PATH, RunDto, RunsQuery, SCHEMA_PATH, SchemasResponse,
+    RUNS_PATH, RunDto, RunsQuery, SCHEMA_PATH, STATE_PATH, SchemasResponse, StateResponse,
 };
 use crate::app::{StoreError, StorePort};
 use crate::domain::{Config, Correlation, Playbook, ResourceKey, Run, RunId, TriggerAudit};
 
 /// Thread-safe handle to a synchronous [`StorePort`].
 pub type SharedStore<S> = Arc<Mutex<S>>;
+
+/// The Daemon facts `GET /api/state` reports besides the store.
+#[derive(Debug, Clone)]
+struct DaemonState {
+    /// Canonical path of the `.ruche/` directory.
+    state_dir: PathBuf,
+}
 
 /// JSON error envelope with its HTTP status.
 type ApiError = (StatusCode, Json<ApiErrorResponse>);
@@ -150,14 +158,15 @@ where
     }
 }
 
-/// Build the HTTP API router backed by `store`.
-pub fn router<S>(store: SharedStore<S>) -> Router
+/// Build the HTTP API router backed by `store` for the canonical `state_dir`.
+pub fn router<S>(store: SharedStore<S>, state_dir: PathBuf) -> Router
 where
     S: StorePort + Send + 'static,
 {
     Router::new()
         .route(HEALTH_PATH, get(health))
         .route(SCHEMA_PATH, get(schema))
+        .route(STATE_PATH, get(state))
         .route(RUNS_PATH, get(list_runs))
         .route(RUN_BY_ID_PATH, get(get_run))
         .route(
@@ -165,6 +174,7 @@ where
             get(list_correlations).post(create_correlation),
         )
         .route(AUDITS_PATH, get(list_audits))
+        .layer(Extension(DaemonState { state_dir }))
         .with_state(store)
 }
 
@@ -172,6 +182,20 @@ async fn health() -> Json<HealthResponse> {
     Json(HealthResponse {
         status: "ok".to_owned(),
     })
+}
+
+async fn state<S>(
+    State(store): State<SharedStore<S>>,
+    Extension(daemon): Extension<DaemonState>,
+) -> Result<Json<StateResponse>, ApiError>
+where
+    S: StorePort + Send + 'static,
+{
+    let active_run = store.has_active_run().map_err(store_failure)?;
+    Ok(Json(StateResponse {
+        state_dir: daemon.state_dir.to_string_lossy().into_owned(),
+        active_run,
+    }))
 }
 
 async fn schema() -> Result<Json<SchemasResponse>, ApiError> {
@@ -302,6 +326,10 @@ mod tests {
         Arc::new(Mutex::new(SqliteStore::in_memory().unwrap()))
     }
 
+    fn test_app(store: TestStore) -> Router {
+        router(store, PathBuf::from("/tmp/ruche-state"))
+    }
+
     fn run(id: &str, playbook: &str, resource: &str, started_at: u64, state: RunState) -> Run {
         Run::restore(
             RunSpec {
@@ -362,7 +390,7 @@ mod tests {
 
     #[tokio::test]
     async fn health_reports_ok() {
-        let response = router(store()).oneshot(get(HEALTH_PATH)).await.unwrap();
+        let response = test_app(store()).oneshot(get(HEALTH_PATH)).await.unwrap();
 
         assert_eq!(response.status(), StatusCode::OK);
         let body: HealthResponse = json(response).await;
@@ -375,8 +403,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn state_reports_the_canonical_directory_and_active_run() {
+        let store = store();
+        let state_dir = PathBuf::from("/tmp/ruche-state");
+        let app = router(store.clone(), state_dir.clone());
+
+        let response = app.clone().oneshot(get(STATE_PATH)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: StateResponse = json(response).await;
+        assert_eq!(body.state_dir, state_dir.to_string_lossy());
+        assert!(!body.active_run);
+
+        save(
+            &store,
+            &run(
+                "run-1",
+                "deploy",
+                "SAM-1",
+                100,
+                RunState::Active {
+                    phase: ActivePhase::Executing,
+                },
+            ),
+        );
+        let response = app.oneshot(get(STATE_PATH)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: StateResponse = json(response).await;
+        assert!(body.active_run);
+    }
+
+    #[tokio::test]
     async fn schema_exposes_the_playbook_and_config_schemas() {
-        let response = router(store()).oneshot(get(SCHEMA_PATH)).await.unwrap();
+        let response = test_app(store()).oneshot(get(SCHEMA_PATH)).await.unwrap();
 
         assert_eq!(response.status(), StatusCode::OK);
         let body: SchemasResponse = json(response).await;
@@ -397,7 +455,7 @@ mod tests {
         save(&store, &second);
         save(&store, &third);
 
-        let response = router(store).oneshot(get(RUNS_PATH)).await.unwrap();
+        let response = test_app(store).oneshot(get(RUNS_PATH)).await.unwrap();
 
         assert_eq!(response.status(), StatusCode::OK);
         let runs: Vec<RunDto> = json(response).await;
@@ -426,7 +484,7 @@ mod tests {
             &store,
             &run("run-3", "deploy", "SAM-2", 300, succeeded(301)),
         );
-        let app = router(store);
+        let app = test_app(store);
 
         let response = app
             .clone()
@@ -455,7 +513,7 @@ mod tests {
 
     #[tokio::test]
     async fn runs_reject_an_invalid_resource_key_filter() {
-        let response = router(store())
+        let response = test_app(store())
             .oneshot(get("/api/runs?resource_key=not-a-key"))
             .await
             .unwrap();
@@ -482,7 +540,10 @@ mod tests {
         saved.record_usage(Some(900), Some(0.05)).unwrap();
         save(&store, &saved);
 
-        let response = router(store).oneshot(get("/api/runs/run-1")).await.unwrap();
+        let response = test_app(store)
+            .oneshot(get("/api/runs/run-1"))
+            .await
+            .unwrap();
 
         assert_eq!(response.status(), StatusCode::OK);
         let body: RunDto = json(response).await;
@@ -496,7 +557,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unknown_run_is_a_not_found() {
-        let response = router(store())
+        let response = test_app(store())
             .oneshot(get("/api/runs/run-missing"))
             .await
             .unwrap();
@@ -518,7 +579,7 @@ mod tests {
             "/api/runs/%2E%2E",
             "/api/runs/%2E",
         ] {
-            let response = router(store()).oneshot(get(uri)).await.unwrap();
+            let response = test_app(store()).oneshot(get(uri)).await.unwrap();
 
             assert_eq!(response.status(), StatusCode::BAD_REQUEST, "uri `{uri}`");
             let body: ApiErrorResponse = json(response).await;
@@ -528,7 +589,7 @@ mod tests {
 
     #[tokio::test]
     async fn correlations_are_created_and_read_from_both_sides() {
-        let app = router(store());
+        let app = test_app(store());
         let payload = serde_json::json!({
             "from": "jira:SAM-1",
             "to": "gitlab:mr:group/project!7",
@@ -558,7 +619,7 @@ mod tests {
 
     #[tokio::test]
     async fn correlations_reject_invalid_resource_keys() {
-        let app = router(store());
+        let app = test_app(store());
 
         let response = app
             .clone()
@@ -585,7 +646,7 @@ mod tests {
             guard.record_audit(&audit("deploy", 100)).unwrap();
             guard.record_audit(&audit("maintain", 200)).unwrap();
         }
-        let app = router(store);
+        let app = test_app(store);
 
         let response = app.clone().oneshot(get(AUDITS_PATH)).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -620,7 +681,10 @@ mod tests {
             ),
         );
 
-        let response = router(store).oneshot(get("/api/runs/run-1")).await.unwrap();
+        let response = test_app(store)
+            .oneshot(get("/api/runs/run-1"))
+            .await
+            .unwrap();
 
         assert_eq!(response.status(), StatusCode::OK);
         let body: RunDto = json(response).await;

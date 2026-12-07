@@ -26,6 +26,9 @@ pub const HEALTH_PATH: &str = "/health";
 /// Route returning the JSON Schemas for Playbooks and `config.yaml`.
 pub const SCHEMA_PATH: &str = "/api/schema.json";
 
+/// Route reporting which state directory the Daemon owns.
+pub const STATE_PATH: &str = "/api/state";
+
 /// Route for listing Runs.
 pub const RUNS_PATH: &str = "/api/runs";
 
@@ -48,6 +51,15 @@ pub fn default_ruche_url() -> String {
 pub struct HealthResponse {
     /// Liveness status (`"ok"`).
     pub status: String,
+}
+
+/// Response body of `GET /api/state`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateResponse {
+    /// Canonical path of the `.ruche/` directory the Daemon owns.
+    pub state_dir: String,
+    /// Whether a Run currently holds the single execution slot.
+    pub active_run: bool,
 }
 
 /// Response body of `GET /api/schema.json`.
