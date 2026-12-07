@@ -931,12 +931,13 @@ mod tests {
     use super::*;
     use crate::adapters::api::DEFAULT_HOST;
     use crate::adapters::lockfile::{LOCK_FILE, LockError, RucheLock};
+    use crate::adapters::sources::cron::{CATCH_UP_WINDOW_SECS, CRON_POLL_INTERVAL, CronSource};
     use crate::app::{
         ExecutionOutcome, ExecutionPort, ExecutionStatus, SourceError, SourcePort, StorePort,
     };
     use crate::domain::{
-        ActivePhase, ResourceKey, Run, RunId, RunSpec, RunState, RunnerKind, StateFingerprint,
-        TriggerDecision,
+        ActivePhase, ResourceKey, Run, RunId, RunSpec, RunState, RunnerKind, SkipReason,
+        StartPhase, StateFingerprint, TriggerDecision,
     };
 
     #[cfg(unix)]
@@ -1708,6 +1709,12 @@ echo tick
         ))
     }
 
+    fn cron_opencode_playbook(name: &str, schedule: &str) -> Playbook {
+        parsed_playbook(&format!(
+            "---\nname: {name}\nrunner: opencode\non:\n  - source: cron\n    schedule: \"{schedule}\"\n---\ndo the work\n"
+        ))
+    }
+
     fn source_candidate(key: ResourceKey, fingerprint: &str, title: &str) -> Candidate {
         let mut payload = BTreeMap::new();
         payload.insert("title".to_owned(), title.to_owned());
@@ -1739,6 +1746,23 @@ echo tick
             },
         )
         .unwrap()
+    }
+
+    fn busy_run() -> Run {
+        Run::start(
+            RunSpec {
+                id: RunId::new("run-busy").unwrap(),
+                playbook: "other",
+                runner_kind: RunnerKind::Shell,
+                harness_session_id: None,
+                resource_key: ResourceKey::jira("SAM-9").unwrap(),
+                state_fingerprint: StateFingerprint::new("busy-fp").unwrap(),
+                started_at: 1,
+                tokens: None,
+                cost: None,
+            },
+            StartPhase::Executing,
+        )
     }
 
     /// A Source whose observations the test can change while a Run holds the
@@ -1835,6 +1859,15 @@ echo tick
                 on_first_start: Arc::clone(&on_first_start),
             }))
         })
+    }
+
+    fn cron_registry<C>(clock: Arc<C>) -> SourceRegistry
+    where
+        C: Clock + Send + Sync + 'static,
+    {
+        let mut registry = SourceRegistry::new();
+        registry.register(Box::new(CronSource::new(clock)), CRON_POLL_INTERVAL);
+        registry
     }
 
     #[tokio::test]
@@ -2213,6 +2246,260 @@ echo tick
             polls.load(Ordering::SeqCst),
             3,
             "the refresh poll must not push the next scheduled poll to 1_360"
+        );
+    }
+
+    // --- cron catch-up and budgeting -------------------------------------
+
+    /// 2026-01-01T00:00:00Z, the start of a cron occurrence.
+    const CRON_START: u64 = 1_767_225_600;
+
+    #[tokio::test]
+    async fn more_than_ten_cron_occurrences_each_fire_despite_the_default_budget() {
+        let directory = TempDir::new();
+        let clock = Arc::new(JumpingClock::at(CRON_START + 5));
+        let playbook = cron_opencode_playbook("hourly", "0 0 * * * *");
+        let starts = Arc::new(AtomicUsize::new(0));
+        let envs = Arc::new(Mutex::new(Vec::new()));
+        let poller = poller_with(
+            &directory,
+            Arc::clone(&clock),
+            cron_registry(Arc::clone(&clock)),
+            vec![playbook],
+            Config::parse(CONFIG).unwrap(),
+            recording_factory(Arc::clone(&starts), envs, Arc::new(|| {})),
+        );
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+        let mut schedule = PollSchedule::new();
+
+        for occurrence in 0..12u64 {
+            let now = CRON_START + occurrence * 3_600 + 5;
+            clock.advance_to(now);
+            assert!(poller.poll_due(&mut schedule, now, &stop).await);
+            assert_eq!(
+                starts.load(Ordering::SeqCst),
+                occurrence as usize + 1,
+                "occurrence {occurrence} must fire"
+            );
+        }
+
+        let runs = poller
+            .store
+            .lock()
+            .unwrap()
+            .list_runs(Some("hourly"), None)
+            .unwrap();
+        assert_eq!(runs.len(), 12);
+        assert!(
+            runs.iter()
+                .all(|run| matches!(run.state(), RunState::Succeeded { .. }))
+        );
+        let mut fingerprints: Vec<&str> = runs
+            .iter()
+            .map(|run| run.state_fingerprint().as_str())
+            .collect();
+        fingerprints.sort_unstable();
+        fingerprints.dedup();
+        assert_eq!(
+            fingerprints.len(),
+            12,
+            "every occurrence owns a distinct fingerprint"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_busy_slot_defers_a_cron_occurrence_until_catch_up() {
+        let directory = TempDir::new();
+        let clock = Arc::new(JumpingClock::at(CRON_START));
+        let playbook = cron_opencode_playbook("hourly", "0 0 * * * *");
+        let starts = Arc::new(AtomicUsize::new(0));
+        let envs = Arc::new(Mutex::new(Vec::new()));
+        let poller = poller_with(
+            &directory,
+            Arc::clone(&clock),
+            cron_registry(Arc::clone(&clock)),
+            vec![playbook.clone()],
+            Config::parse(CONFIG).unwrap(),
+            recording_factory(Arc::clone(&starts), envs, Arc::new(|| {})),
+        );
+        {
+            let mut store = poller.store.lock().unwrap();
+            store.save_run(&busy_run()).unwrap();
+        }
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+        let mut schedule = PollSchedule::new();
+
+        assert!(poller.poll_due(&mut schedule, CRON_START, &stop).await);
+        assert_eq!(
+            starts.load(Ordering::SeqCst),
+            0,
+            "the occurrence waits while the slot is busy"
+        );
+        let audits = poller
+            .store
+            .lock()
+            .unwrap()
+            .list_audits(Some("hourly"))
+            .unwrap();
+        assert_eq!(
+            audits.last().map(|audit| &audit.decision),
+            Some(&TriggerDecision::Skip(SkipReason::SlotBusy))
+        );
+
+        // The busy Run ends after ten minutes; the slot is free again.
+        {
+            let mut store = poller.store.lock().unwrap();
+            let mut run = store
+                .get_run(&RunId::new("run-busy").unwrap())
+                .unwrap()
+                .unwrap();
+            run.succeed(CRON_START + 600, None).unwrap();
+            store.save_run(&run).unwrap();
+        }
+        clock.advance_to(CRON_START + 600);
+        assert!(
+            poller
+                .poll_due(&mut schedule, CRON_START + 600, &stop)
+                .await
+        );
+
+        assert_eq!(
+            starts.load(Ordering::SeqCst),
+            1,
+            "the occurrence still fires from catch-up"
+        );
+        let runs = poller
+            .store
+            .lock()
+            .unwrap()
+            .list_runs(Some("hourly"), None)
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+        let expected = CronSource::new(Arc::new(JumpingClock::at(CRON_START + 600)))
+            .poll(&playbook, &playbook.triggers()[0])
+            .unwrap()
+            .remove(0);
+        assert_eq!(runs[0].state_fingerprint(), &expected.state_fingerprint);
+    }
+
+    #[tokio::test]
+    async fn a_completed_cron_occurrence_is_not_replayed_after_reopening_the_store() {
+        let directory = TempDir::new();
+        let clock = Arc::new(JumpingClock::at(CRON_START + 10));
+        let playbook = cron_opencode_playbook("hourly", "0 0 * * * *");
+        let starts = Arc::new(AtomicUsize::new(0));
+        let envs = Arc::new(Mutex::new(Vec::new()));
+        let factory = recording_factory(Arc::clone(&starts), envs, Arc::new(|| {}));
+        let poller = poller_with(
+            &directory,
+            Arc::clone(&clock),
+            cron_registry(Arc::clone(&clock)),
+            vec![playbook.clone()],
+            Config::parse(CONFIG).unwrap(),
+            Arc::clone(&factory),
+        );
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+        let mut schedule = PollSchedule::new();
+        assert!(poller.poll_due(&mut schedule, CRON_START + 10, &stop).await);
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        drop(poller);
+
+        // Restart within the catch-up window: the stored success still dedupes.
+        clock.advance_to(CRON_START + 20);
+        let poller = poller_with(
+            &directory,
+            Arc::clone(&clock),
+            cron_registry(Arc::clone(&clock)),
+            vec![playbook],
+            Config::parse(CONFIG).unwrap(),
+            factory,
+        );
+        let mut schedule = PollSchedule::new();
+        assert!(poller.poll_due(&mut schedule, CRON_START + 20, &stop).await);
+
+        assert_eq!(
+            starts.load(Ordering::SeqCst),
+            1,
+            "a completed occurrence must not be replayed"
+        );
+        assert_eq!(
+            poller
+                .store
+                .lock()
+                .unwrap()
+                .list_runs(Some("hourly"), None)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missed_recent_cron_occurrence_is_caught_up_after_a_restart() {
+        let directory = TempDir::new();
+        // A Daemon that was down across the occurrence opens its store only now.
+        drop(SqliteStore::open(&directory.path).unwrap());
+        let now = CRON_START + 1_800;
+        let clock = Arc::new(JumpingClock::at(now));
+        let playbook = cron_opencode_playbook("hourly", "0 0 * * * *");
+        let starts = Arc::new(AtomicUsize::new(0));
+        let envs = Arc::new(Mutex::new(Vec::new()));
+        let poller = poller_with(
+            &directory,
+            Arc::clone(&clock),
+            cron_registry(Arc::clone(&clock)),
+            vec![playbook],
+            Config::parse(CONFIG).unwrap(),
+            recording_factory(Arc::clone(&starts), envs, Arc::new(|| {})),
+        );
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+        let mut schedule = PollSchedule::new();
+
+        assert!(poller.poll_due(&mut schedule, now, &stop).await);
+
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            poller
+                .store
+                .lock()
+                .unwrap()
+                .list_runs(Some("hourly"), None)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn an_occurrence_older_than_the_catch_up_window_is_not_replayed() {
+        let directory = TempDir::new();
+        let now = CRON_START + CATCH_UP_WINDOW_SECS + 1;
+        let clock = Arc::new(JumpingClock::at(now));
+        let playbook = cron_opencode_playbook("daily", "0 0 0 * * *");
+        let starts = Arc::new(AtomicUsize::new(0));
+        let envs = Arc::new(Mutex::new(Vec::new()));
+        let poller = poller_with(
+            &directory,
+            Arc::clone(&clock),
+            cron_registry(Arc::clone(&clock)),
+            vec![playbook],
+            Config::parse(CONFIG).unwrap(),
+            recording_factory(Arc::clone(&starts), envs, Arc::new(|| {})),
+        );
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+        let mut schedule = PollSchedule::new();
+
+        assert!(poller.poll_due(&mut schedule, now, &stop).await);
+
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
+        assert!(
+            poller
+                .store
+                .lock()
+                .unwrap()
+                .list_runs(None, None)
+                .unwrap()
+                .is_empty()
         );
     }
 }
