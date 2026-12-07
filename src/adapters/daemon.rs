@@ -567,6 +567,7 @@ where
                 let candidates = {
                     let registry = Arc::clone(&self.registry);
                     let playbook = playbook.clone();
+                    let trigger = trigger.clone();
                     match tokio::task::spawn_blocking(move || {
                         registry.poll_trigger(&playbook, &trigger)
                     })
@@ -588,11 +589,33 @@ where
                     }
                 };
 
-                for candidate in candidates {
+                for (position, candidate) in candidates.into_iter().enumerate() {
                     if *stop.borrow() {
                         return false;
                     }
-                    self.run_cycle(&playbook, candidate, &name).await;
+                    if position == 0 {
+                        // The batch was just observed: this Candidate is fresh.
+                        self.run_cycle(&playbook, candidate, &name).await;
+                        continue;
+                    }
+                    // Everything after the first Candidate may have waited
+                    // behind an earlier Run, so it must be freshly eligible at
+                    // dispatch.
+                    match self
+                        .refresh_candidate(&playbook, &trigger, &candidate, &name, source)
+                        .await
+                    {
+                        RefreshedCandidate::Present(fresh) => {
+                            self.run_cycle(&playbook, fresh, &name).await;
+                        }
+                        RefreshedCandidate::Absent => {
+                            eprintln!(
+                                "ruche: skipping {} for Playbook `{name}`: no longer surfaced by {source}",
+                                candidate.resource_key
+                            );
+                        }
+                        RefreshedCandidate::Deferred => {}
+                    }
                 }
             }
         }
@@ -665,6 +688,62 @@ where
             }
         }
     }
+
+    /// Re-observe a Candidate that waited behind another Run in the same batch.
+    ///
+    /// A Source poll can return several eligible Candidates, and each earlier
+    /// Run may take long enough for a later one to become ineligible or change
+    /// state. Polling again immediately before dispatch keeps the decision on
+    /// fresh state. This is a correctness check, not a scheduled poll: it never
+    /// touches [`PollSchedule`], so the source's interval still starts at its
+    /// scheduled dispatch.
+    ///
+    /// A failed poll defers the Candidate instead of replaying a stale
+    /// observation; the next scheduled poll will observe it again.
+    async fn refresh_candidate(
+        &self,
+        playbook: &Playbook,
+        trigger: &TriggerSpec,
+        waited: &Candidate,
+        name: &str,
+        source: &'static str,
+    ) -> RefreshedCandidate {
+        let registry = Arc::clone(&self.registry);
+        let playbook = playbook.clone();
+        let trigger = trigger.clone();
+        let result =
+            tokio::task::spawn_blocking(move || registry.poll_trigger(&playbook, &trigger)).await;
+        match result {
+            Ok(Ok(candidates)) => candidates
+                .into_iter()
+                .find(|fresh| fresh.resource_key == waited.resource_key)
+                .map_or(RefreshedCandidate::Absent, RefreshedCandidate::Present),
+            Ok(Err(error)) => {
+                eprintln!(
+                    "ruche: deferring {} for Playbook `{name}`: refreshing {source} failed: {error}",
+                    waited.resource_key
+                );
+                RefreshedCandidate::Deferred
+            }
+            Err(error) => {
+                eprintln!(
+                    "ruche: deferring {} for Playbook `{name}`: the refresh poll failed to complete: {error}",
+                    waited.resource_key
+                );
+                RefreshedCandidate::Deferred
+            }
+        }
+    }
+}
+
+/// What a freshness poll found for a Candidate that waited in a batch.
+enum RefreshedCandidate {
+    /// The Source still surfaces the resource; use its fresh observation.
+    Present(Candidate),
+    /// The Source no longer surfaces the resource; do not start a Run.
+    Absent,
+    /// The refresh poll failed; defer to the next scheduled poll.
+    Deferred,
 }
 
 /// Which triggers are due at a given instant, per Source.
@@ -866,6 +945,7 @@ impl From<LoadError> for DaemonError {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
     use std::time::Instant;
@@ -873,12 +953,13 @@ mod tests {
     use super::*;
     use crate::adapters::api::DEFAULT_HOST;
     use crate::adapters::lockfile::{LOCK_FILE, LockError, RucheLock};
+    use crate::adapters::sources::cron::{CATCH_UP_WINDOW_SECS, CRON_POLL_INTERVAL, CronSource};
     use crate::app::{
         ExecutionOutcome, ExecutionPort, ExecutionStatus, SourceError, SourcePort, StorePort,
     };
     use crate::domain::{
-        ActivePhase, ResourceKey, Run, RunId, RunSpec, RunState, RunnerKind, StateFingerprint,
-        TriggerDecision,
+        ActivePhase, ResourceKey, Run, RunId, RunSpec, RunState, RunnerKind, SkipReason,
+        StartPhase, StateFingerprint, TriggerDecision,
     };
 
     #[cfg(unix)]
@@ -948,6 +1029,17 @@ on:
     jql: "project = SAM"
 ---
 echo tick
+"#;
+
+    /// A Jira Playbook whose Harness is a test double, for poller tests.
+    const OPENCODE_JIRA_PLAYBOOK: &str = r#"---
+name: triage
+runner: opencode
+on:
+  - source: jira
+    jql: "project = SAM"
+---
+do the work
 "#;
 
     const GITLAB_PLAYBOOK: &str = r#"---
@@ -1639,6 +1731,27 @@ echo tick
     where
         C: Clock + Send + Sync + 'static,
     {
+        poller_with(
+            directory,
+            clock,
+            registry,
+            playbooks,
+            Config::parse(CONFIG).unwrap(),
+            Arc::new(opencode_execution),
+        )
+    }
+
+    fn poller_with<C>(
+        directory: &TempDir,
+        clock: Arc<C>,
+        registry: SourceRegistry,
+        playbooks: Vec<Playbook>,
+        config: Config,
+        execution_factory: ExecutionFactory,
+    ) -> Poller<C>
+    where
+        C: Clock + Send + Sync + 'static,
+    {
         let store: SharedStore<SqliteStore> =
             Arc::new(Mutex::new(SqliteStore::open(&directory.path).unwrap()));
         Poller {
@@ -1646,11 +1759,11 @@ echo tick
             registry: Arc::new(registry),
             playbooks,
             store,
-            config: Config::parse(CONFIG).unwrap(),
+            config,
             state_dir: directory.path.join(".ruche"),
             ruche_url: "http://127.0.0.1:1".to_owned(),
             active: Arc::new(ActiveCycle::default()),
-            execution_factory: Arc::new(opencode_execution),
+            execution_factory,
         }
     }
 
@@ -1658,6 +1771,167 @@ echo tick
         parsed_playbook(&format!(
             "---\nname: {name}\nrunner: shell\non:\n  - source: cron\n    schedule: \"* * * * * *\"\n---\necho tick\n"
         ))
+    }
+
+    fn cron_opencode_playbook(name: &str, schedule: &str) -> Playbook {
+        parsed_playbook(&format!(
+            "---\nname: {name}\nrunner: opencode\non:\n  - source: cron\n    schedule: \"{schedule}\"\n---\ndo the work\n"
+        ))
+    }
+
+    fn source_candidate(key: ResourceKey, fingerprint: &str, title: &str) -> Candidate {
+        let mut payload = BTreeMap::new();
+        payload.insert("title".to_owned(), title.to_owned());
+        Candidate::new(
+            key,
+            StateFingerprint::new(fingerprint).unwrap(),
+            vec!["observed".to_owned()],
+            payload,
+            String::new(),
+        )
+    }
+
+    fn seeded_success(playbook: &str, key: ResourceKey, fingerprint: &str, started_at: u64) -> Run {
+        Run::restore(
+            RunSpec {
+                id: RunId::new(format!("seed-{started_at}")).unwrap(),
+                playbook,
+                runner_kind: RunnerKind::Opencode,
+                harness_session_id: None,
+                resource_key: key,
+                state_fingerprint: StateFingerprint::new(fingerprint).unwrap(),
+                started_at,
+                tokens: None,
+                cost: None,
+            },
+            RunState::Succeeded {
+                ended_at: started_at + 1,
+                summary: None,
+            },
+        )
+        .unwrap()
+    }
+
+    fn busy_run() -> Run {
+        Run::start(
+            RunSpec {
+                id: RunId::new("run-busy").unwrap(),
+                playbook: "other",
+                runner_kind: RunnerKind::Shell,
+                harness_session_id: None,
+                resource_key: ResourceKey::jira("SAM-9").unwrap(),
+                state_fingerprint: StateFingerprint::new("busy-fp").unwrap(),
+                started_at: 1,
+                tokens: None,
+                cost: None,
+            },
+            StartPhase::Executing,
+        )
+    }
+
+    /// A Source whose observations the test can change while a Run holds the
+    /// slot.
+    struct MutableSource {
+        namespace: &'static str,
+        observations: Arc<Mutex<Vec<Candidate>>>,
+        polls: Arc<AtomicUsize>,
+        fail_on_poll: Option<usize>,
+    }
+
+    impl MutableSource {
+        fn new(
+            namespace: &'static str,
+            observations: Arc<Mutex<Vec<Candidate>>>,
+            polls: Arc<AtomicUsize>,
+        ) -> Self {
+            Self {
+                namespace,
+                observations,
+                polls,
+                fail_on_poll: None,
+            }
+        }
+
+        fn failing_on_poll(mut self, poll: usize) -> Self {
+            self.fail_on_poll = Some(poll);
+            self
+        }
+    }
+
+    impl SourcePort for MutableSource {
+        fn source(&self) -> &'static str {
+            self.namespace
+        }
+
+        fn poll(
+            &self,
+            _playbook: &Playbook,
+            _trigger: &TriggerSpec,
+        ) -> Result<Vec<Candidate>, SourceError> {
+            let poll = self.polls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_on_poll == Some(poll) {
+                return Err(SourceError::Backend("the source is down".to_owned()));
+            }
+            Ok(self.observations.lock().unwrap().clone())
+        }
+    }
+
+    /// A Harness fake that records starts and lets the first one mutate the
+    /// world.
+    struct RecordingExecution {
+        starts: Arc<AtomicUsize>,
+        envs: Arc<Mutex<Vec<BTreeMap<String, String>>>>,
+        on_first_start: Arc<dyn Fn() + Send + Sync>,
+    }
+
+    impl ExecutionPort for RecordingExecution {
+        fn start(
+            &mut self,
+            request: ExecutionRequest<'_>,
+        ) -> Result<ExecutionHandle, ExecutionError> {
+            self.envs.lock().unwrap().push(request.env.clone());
+            if self.starts.fetch_add(1, Ordering::SeqCst) == 0 {
+                (self.on_first_start)();
+            }
+            ExecutionHandle::new(request.run.clone(), "recording-session")
+        }
+
+        fn wait(&mut self, handle: &ExecutionHandle) -> Result<ExecutionOutcome, ExecutionError> {
+            Ok(ExecutionOutcome {
+                harness_session_id: handle.harness_session_id().to_owned(),
+                status: ExecutionStatus::Succeeded,
+                summary: None,
+                tokens: None,
+                cost: None,
+            })
+        }
+
+        fn cancel(&mut self, _handle: &ExecutionHandle) -> Result<(), ExecutionError> {
+            Ok(())
+        }
+    }
+
+    fn recording_factory(
+        starts: Arc<AtomicUsize>,
+        envs: Arc<Mutex<Vec<BTreeMap<String, String>>>>,
+        on_first_start: Arc<dyn Fn() + Send + Sync>,
+    ) -> ExecutionFactory {
+        Arc::new(move || {
+            CycleExecution::Fake(Box::new(RecordingExecution {
+                starts: Arc::clone(&starts),
+                envs: Arc::clone(&envs),
+                on_first_start: Arc::clone(&on_first_start),
+            }))
+        })
+    }
+
+    fn cron_registry<C>(clock: Arc<C>) -> SourceRegistry
+    where
+        C: Clock + Send + Sync + 'static,
+    {
+        let mut registry = SourceRegistry::new();
+        registry.register(Box::new(CronSource::new(clock)), CRON_POLL_INTERVAL);
+        registry
     }
 
     #[tokio::test]
@@ -1794,6 +2068,502 @@ echo tick
             counts(),
             (2, 1),
             "Jira measures its interval from its dispatch at 1_300, not the sweep start"
+        );
+    }
+
+    // --- stale candidates at dispatch ------------------------------------
+
+    #[tokio::test]
+    async fn a_candidate_that_waited_behind_a_run_is_rechecked_before_dispatch() {
+        let directory = TempDir::new();
+        let clock = Arc::new(JumpingClock::at(1_000));
+        let sam_1 = ResourceKey::jira("SAM-1").unwrap();
+        let sam_2 = ResourceKey::jira("SAM-2").unwrap();
+        let observations = Arc::new(Mutex::new(vec![
+            source_candidate(sam_1.clone(), "fp-1", "first"),
+            source_candidate(sam_2.clone(), "fp-2", "second"),
+        ]));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let mut registry = SourceRegistry::new();
+        registry.register(
+            Box::new(MutableSource::new(
+                "jira",
+                Arc::clone(&observations),
+                Arc::clone(&polls),
+            )),
+            DurationSpec::from_secs(60),
+        );
+        let starts = Arc::new(AtomicUsize::new(0));
+        let envs = Arc::new(Mutex::new(Vec::new()));
+        let first_start = {
+            let observations = Arc::clone(&observations);
+            let sam_2 = sam_2.clone();
+            Arc::new(move || {
+                observations
+                    .lock()
+                    .unwrap()
+                    .retain(|candidate| candidate.resource_key != sam_2);
+            })
+        };
+        let poller = poller_with(
+            &directory,
+            Arc::clone(&clock),
+            registry,
+            vec![parsed_playbook(OPENCODE_JIRA_PLAYBOOK)],
+            Config::parse(CONFIG).unwrap(),
+            recording_factory(Arc::clone(&starts), Arc::clone(&envs), first_start),
+        );
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+        let mut schedule = PollSchedule::new();
+
+        assert!(poller.poll_due(&mut schedule, 1_000, &stop).await);
+
+        assert_eq!(
+            starts.load(Ordering::SeqCst),
+            1,
+            "only the first Candidate may start a Run"
+        );
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            2,
+            "the waited Candidate is re-observed exactly once"
+        );
+        let runs = poller.store.lock().unwrap().list_runs(None, None).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].resource_key(), &sam_1);
+    }
+
+    #[tokio::test]
+    async fn a_waited_candidate_runs_from_a_fresh_fingerprint_and_context() {
+        let directory = TempDir::new();
+        let clock = Arc::new(JumpingClock::at(1_000));
+        let sam_1 = ResourceKey::jira("SAM-1").unwrap();
+        let sam_2 = ResourceKey::jira("SAM-2").unwrap();
+        // A prior success on the stale fingerprint means re-using the batch
+        // observation would skip; only the fresh observation can fire.
+        {
+            let mut store = SqliteStore::open(&directory.path).unwrap();
+            store
+                .save_run(&seeded_success("triage", sam_2.clone(), "fp-2-old", 10))
+                .unwrap();
+        }
+        let observations = Arc::new(Mutex::new(vec![
+            source_candidate(sam_1.clone(), "fp-1", "first"),
+            source_candidate(sam_2.clone(), "fp-2-old", "old title"),
+        ]));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let mut registry = SourceRegistry::new();
+        registry.register(
+            Box::new(MutableSource::new(
+                "jira",
+                Arc::clone(&observations),
+                Arc::clone(&polls),
+            )),
+            DurationSpec::from_secs(60),
+        );
+        let starts = Arc::new(AtomicUsize::new(0));
+        let envs = Arc::new(Mutex::new(Vec::new()));
+        let first_start = {
+            let observations = Arc::clone(&observations);
+            let sam_2 = sam_2.clone();
+            Arc::new(move || {
+                let mut observations = observations.lock().unwrap();
+                let candidate = observations
+                    .iter_mut()
+                    .find(|candidate| candidate.resource_key == sam_2)
+                    .unwrap();
+                candidate.state_fingerprint = StateFingerprint::new("fp-2-fresh").unwrap();
+                candidate
+                    .payload
+                    .insert("title".to_owned(), "fresh title".to_owned());
+            })
+        };
+        let poller = poller_with(
+            &directory,
+            Arc::clone(&clock),
+            registry,
+            vec![parsed_playbook(OPENCODE_JIRA_PLAYBOOK)],
+            Config::parse(CONFIG).unwrap(),
+            recording_factory(Arc::clone(&starts), Arc::clone(&envs), first_start),
+        );
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+        let mut schedule = PollSchedule::new();
+
+        assert!(poller.poll_due(&mut schedule, 1_000, &stop).await);
+
+        assert_eq!(starts.load(Ordering::SeqCst), 2);
+        let runs = poller
+            .store
+            .lock()
+            .unwrap()
+            .list_runs(Some("triage"), Some(&sam_2))
+            .unwrap();
+        assert_eq!(runs.len(), 2, "the seeded Run plus the fresh Run");
+        assert_eq!(runs[1].state_fingerprint().as_str(), "fp-2-fresh");
+        assert_eq!(envs.lock().unwrap()[1]["EVENT_TITLE"], "fresh title");
+    }
+
+    #[tokio::test]
+    async fn a_refresh_poll_failure_defers_the_waited_candidate() {
+        let directory = TempDir::new();
+        let clock = Arc::new(JumpingClock::at(1_000));
+        let sam_1 = ResourceKey::jira("SAM-1").unwrap();
+        let sam_2 = ResourceKey::jira("SAM-2").unwrap();
+        let observations = Arc::new(Mutex::new(vec![
+            source_candidate(sam_1.clone(), "fp-1", "first"),
+            source_candidate(sam_2.clone(), "fp-2", "second"),
+        ]));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let mut registry = SourceRegistry::new();
+        registry.register(
+            Box::new(
+                MutableSource::new("jira", Arc::clone(&observations), Arc::clone(&polls))
+                    .failing_on_poll(1),
+            ),
+            DurationSpec::from_secs(60),
+        );
+        let starts = Arc::new(AtomicUsize::new(0));
+        let envs = Arc::new(Mutex::new(Vec::new()));
+        let poller = poller_with(
+            &directory,
+            Arc::clone(&clock),
+            registry,
+            vec![parsed_playbook(OPENCODE_JIRA_PLAYBOOK)],
+            Config::parse(CONFIG).unwrap(),
+            recording_factory(Arc::clone(&starts), envs, Arc::new(|| {})),
+        );
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+        let mut schedule = PollSchedule::new();
+
+        assert!(poller.poll_due(&mut schedule, 1_000, &stop).await);
+
+        assert_eq!(
+            starts.load(Ordering::SeqCst),
+            1,
+            "a stale Run must not start after a failed refresh"
+        );
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            2,
+            "the refresh fails once instead of spinning"
+        );
+        let runs = poller.store.lock().unwrap().list_runs(None, None).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].resource_key(), &sam_1);
+    }
+
+    #[tokio::test]
+    async fn a_freshness_poll_does_not_move_the_scheduled_interval() {
+        let directory = TempDir::new();
+        let clock = Arc::new(JumpingClock::at(1_000));
+        let sam_1 = ResourceKey::jira("SAM-1").unwrap();
+        let sam_2 = ResourceKey::jira("SAM-2").unwrap();
+        let observations = Arc::new(Mutex::new(vec![
+            source_candidate(sam_1.clone(), "fp-1", "first"),
+            source_candidate(sam_2.clone(), "fp-2", "second"),
+        ]));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let mut registry = SourceRegistry::new();
+        registry.register(
+            Box::new(MutableSource::new(
+                "jira",
+                Arc::clone(&observations),
+                Arc::clone(&polls),
+            )),
+            DurationSpec::from_secs(60),
+        );
+        let starts = Arc::new(AtomicUsize::new(0));
+        let envs = Arc::new(Mutex::new(Vec::new()));
+        let first_start = {
+            let observations = Arc::clone(&observations);
+            let clock = Arc::clone(&clock);
+            let sam_2 = sam_2.clone();
+            Arc::new(move || {
+                // The first Run is long: the refresh happens five minutes
+                // later, but the scheduled poll still owns the interval.
+                clock.advance_to(1_300);
+                observations
+                    .lock()
+                    .unwrap()
+                    .retain(|candidate| candidate.resource_key != sam_2);
+            })
+        };
+        let poller = poller_with(
+            &directory,
+            Arc::clone(&clock),
+            registry,
+            vec![parsed_playbook(OPENCODE_JIRA_PLAYBOOK)],
+            Config::parse(CONFIG).unwrap(),
+            recording_factory(Arc::clone(&starts), envs, first_start),
+        );
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+        let mut schedule = PollSchedule::new();
+
+        assert!(poller.poll_due(&mut schedule, 1_000, &stop).await);
+        assert_eq!(polls.load(Ordering::SeqCst), 2);
+
+        // The clock is now 1_300 because of the long Run. The scheduled poll at
+        // 1_000 still owns the interval, so Jira is due immediately; had the
+        // refresh stamped the schedule, it would not be due until 1_360.
+        assert!(poller.poll_due(&mut schedule, 1_300, &stop).await);
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            3,
+            "the refresh poll must not push the next scheduled poll to 1_360"
+        );
+    }
+
+    // --- cron catch-up and budgeting -------------------------------------
+
+    /// 2026-01-01T00:00:00Z, the start of a cron occurrence.
+    const CRON_START: u64 = 1_767_225_600;
+
+    #[tokio::test]
+    async fn more_than_ten_cron_occurrences_each_fire_despite_the_default_budget() {
+        let directory = TempDir::new();
+        let clock = Arc::new(JumpingClock::at(CRON_START + 5));
+        let playbook = cron_opencode_playbook("hourly", "0 0 * * * *");
+        let starts = Arc::new(AtomicUsize::new(0));
+        let envs = Arc::new(Mutex::new(Vec::new()));
+        let poller = poller_with(
+            &directory,
+            Arc::clone(&clock),
+            cron_registry(Arc::clone(&clock)),
+            vec![playbook],
+            Config::parse(CONFIG).unwrap(),
+            recording_factory(Arc::clone(&starts), envs, Arc::new(|| {})),
+        );
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+        let mut schedule = PollSchedule::new();
+
+        for occurrence in 0..12u64 {
+            let now = CRON_START + occurrence * 3_600 + 5;
+            clock.advance_to(now);
+            assert!(poller.poll_due(&mut schedule, now, &stop).await);
+            assert_eq!(
+                starts.load(Ordering::SeqCst),
+                occurrence as usize + 1,
+                "occurrence {occurrence} must fire"
+            );
+        }
+
+        let runs = poller
+            .store
+            .lock()
+            .unwrap()
+            .list_runs(Some("hourly"), None)
+            .unwrap();
+        assert_eq!(runs.len(), 12);
+        assert!(
+            runs.iter()
+                .all(|run| matches!(run.state(), RunState::Succeeded { .. }))
+        );
+        let mut fingerprints: Vec<&str> = runs
+            .iter()
+            .map(|run| run.state_fingerprint().as_str())
+            .collect();
+        fingerprints.sort_unstable();
+        fingerprints.dedup();
+        assert_eq!(
+            fingerprints.len(),
+            12,
+            "every occurrence owns a distinct fingerprint"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_busy_slot_defers_a_cron_occurrence_until_catch_up() {
+        let directory = TempDir::new();
+        let clock = Arc::new(JumpingClock::at(CRON_START));
+        let playbook = cron_opencode_playbook("hourly", "0 0 * * * *");
+        let starts = Arc::new(AtomicUsize::new(0));
+        let envs = Arc::new(Mutex::new(Vec::new()));
+        let poller = poller_with(
+            &directory,
+            Arc::clone(&clock),
+            cron_registry(Arc::clone(&clock)),
+            vec![playbook.clone()],
+            Config::parse(CONFIG).unwrap(),
+            recording_factory(Arc::clone(&starts), envs, Arc::new(|| {})),
+        );
+        {
+            let mut store = poller.store.lock().unwrap();
+            store.save_run(&busy_run()).unwrap();
+        }
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+        let mut schedule = PollSchedule::new();
+
+        assert!(poller.poll_due(&mut schedule, CRON_START, &stop).await);
+        assert_eq!(
+            starts.load(Ordering::SeqCst),
+            0,
+            "the occurrence waits while the slot is busy"
+        );
+        let audits = poller
+            .store
+            .lock()
+            .unwrap()
+            .list_audits(Some("hourly"))
+            .unwrap();
+        assert_eq!(
+            audits.last().map(|audit| &audit.decision),
+            Some(&TriggerDecision::Skip(SkipReason::SlotBusy))
+        );
+
+        // The busy Run ends after ten minutes; the slot is free again.
+        {
+            let mut store = poller.store.lock().unwrap();
+            let mut run = store
+                .get_run(&RunId::new("run-busy").unwrap())
+                .unwrap()
+                .unwrap();
+            run.succeed(CRON_START + 600, None).unwrap();
+            store.save_run(&run).unwrap();
+        }
+        clock.advance_to(CRON_START + 600);
+        assert!(
+            poller
+                .poll_due(&mut schedule, CRON_START + 600, &stop)
+                .await
+        );
+
+        assert_eq!(
+            starts.load(Ordering::SeqCst),
+            1,
+            "the occurrence still fires from catch-up"
+        );
+        let runs = poller
+            .store
+            .lock()
+            .unwrap()
+            .list_runs(Some("hourly"), None)
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+        let expected = CronSource::new(Arc::new(JumpingClock::at(CRON_START + 600)))
+            .poll(&playbook, &playbook.triggers()[0])
+            .unwrap()
+            .remove(0);
+        assert_eq!(runs[0].state_fingerprint(), &expected.state_fingerprint);
+    }
+
+    #[tokio::test]
+    async fn a_completed_cron_occurrence_is_not_replayed_after_reopening_the_store() {
+        let directory = TempDir::new();
+        let clock = Arc::new(JumpingClock::at(CRON_START + 10));
+        let playbook = cron_opencode_playbook("hourly", "0 0 * * * *");
+        let starts = Arc::new(AtomicUsize::new(0));
+        let envs = Arc::new(Mutex::new(Vec::new()));
+        let factory = recording_factory(Arc::clone(&starts), envs, Arc::new(|| {}));
+        let poller = poller_with(
+            &directory,
+            Arc::clone(&clock),
+            cron_registry(Arc::clone(&clock)),
+            vec![playbook.clone()],
+            Config::parse(CONFIG).unwrap(),
+            Arc::clone(&factory),
+        );
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+        let mut schedule = PollSchedule::new();
+        assert!(poller.poll_due(&mut schedule, CRON_START + 10, &stop).await);
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        drop(poller);
+
+        // Restart within the catch-up window: the stored success still dedupes.
+        clock.advance_to(CRON_START + 20);
+        let poller = poller_with(
+            &directory,
+            Arc::clone(&clock),
+            cron_registry(Arc::clone(&clock)),
+            vec![playbook],
+            Config::parse(CONFIG).unwrap(),
+            factory,
+        );
+        let mut schedule = PollSchedule::new();
+        assert!(poller.poll_due(&mut schedule, CRON_START + 20, &stop).await);
+
+        assert_eq!(
+            starts.load(Ordering::SeqCst),
+            1,
+            "a completed occurrence must not be replayed"
+        );
+        assert_eq!(
+            poller
+                .store
+                .lock()
+                .unwrap()
+                .list_runs(Some("hourly"), None)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missed_recent_cron_occurrence_is_caught_up_after_a_restart() {
+        let directory = TempDir::new();
+        // A Daemon that was down across the occurrence opens its store only now.
+        drop(SqliteStore::open(&directory.path).unwrap());
+        let now = CRON_START + 1_800;
+        let clock = Arc::new(JumpingClock::at(now));
+        let playbook = cron_opencode_playbook("hourly", "0 0 * * * *");
+        let starts = Arc::new(AtomicUsize::new(0));
+        let envs = Arc::new(Mutex::new(Vec::new()));
+        let poller = poller_with(
+            &directory,
+            Arc::clone(&clock),
+            cron_registry(Arc::clone(&clock)),
+            vec![playbook],
+            Config::parse(CONFIG).unwrap(),
+            recording_factory(Arc::clone(&starts), envs, Arc::new(|| {})),
+        );
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+        let mut schedule = PollSchedule::new();
+
+        assert!(poller.poll_due(&mut schedule, now, &stop).await);
+
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            poller
+                .store
+                .lock()
+                .unwrap()
+                .list_runs(Some("hourly"), None)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn an_occurrence_older_than_the_catch_up_window_is_not_replayed() {
+        let directory = TempDir::new();
+        let now = CRON_START + CATCH_UP_WINDOW_SECS + 1;
+        let clock = Arc::new(JumpingClock::at(now));
+        let playbook = cron_opencode_playbook("daily", "0 0 0 * * *");
+        let starts = Arc::new(AtomicUsize::new(0));
+        let envs = Arc::new(Mutex::new(Vec::new()));
+        let poller = poller_with(
+            &directory,
+            Arc::clone(&clock),
+            cron_registry(Arc::clone(&clock)),
+            vec![playbook],
+            Config::parse(CONFIG).unwrap(),
+            recording_factory(Arc::clone(&starts), envs, Arc::new(|| {})),
+        );
+        let (_stop_tx, stop) = tokio::sync::watch::channel(false);
+        let mut schedule = PollSchedule::new();
+
+        assert!(poller.poll_due(&mut schedule, now, &stop).await);
+
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
+        assert!(
+            poller
+                .store
+                .lock()
+                .unwrap()
+                .list_runs(None, None)
+                .unwrap()
+                .is_empty()
         );
     }
 }

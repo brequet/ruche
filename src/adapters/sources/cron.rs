@@ -1,11 +1,15 @@
-//! Cron Source: one Candidate per scheduled time bucket.
+//! Cron Source: one Candidate per scheduled occurrence.
 //!
-//! The Source is stateless. It maps the current instant to the scheduled
-//! occurrence it belongs to: the latest occurrence no more than
-//! [`BUCKET_GRACE_SECS`] old. The occurrence's Unix timestamp is hashed into the
-//! StateFingerprint, so polling again inside the same bucket yields the same
-//! fingerprint and the decision engine skips it; the next occurrence yields a
-//! new fingerprint and starts a fresh Attempt count.
+//! The Source is stateless. It maps the current instant to the latest scheduled
+//! occurrence within [`CATCH_UP_WINDOW_SECS`]. The occurrence's Unix timestamp
+//! is hashed into the StateFingerprint, so polling again inside the same
+//! occurrence yields the same fingerprint and the decision engine skips it; the
+//! next occurrence yields a new fingerprint and starts a fresh Attempt count.
+//!
+//! The catch-up window lets an occurrence survive a long Run or a Daemon
+//! restart: the slot may free well after the scheduled instant, and the Source
+//! still surfaces the latest occurrence as long as it is recent enough. Once
+//! the window passes, a missed occurrence is not replayed.
 
 use std::collections::BTreeMap;
 use std::str::FromStr;
@@ -22,15 +26,18 @@ use crate::domain::{
 /// How often the Daemon checks the cron Source.
 ///
 /// Cron is cheap and local, so it ticks at the Daemon's base cadence; the
-/// bucket grace below guarantees a poll lands inside every occurrence.
+/// catch-up window below keeps a scheduled occurrence eligible across a long
+/// Run or a restart.
 pub const CRON_POLL_INTERVAL: DurationSpec = DurationSpec::from_secs(1);
 
-/// How long after a scheduled instant its bucket is still considered current.
+/// How long after its scheduled instant an occurrence remains eligible.
 ///
-/// It must comfortably exceed the Daemon poll interval so a poll always lands
-/// inside the bucket, while staying far shorter than the gap between two
-/// occurrences so a late start does not replay a past schedule.
-const BUCKET_GRACE_SECS: u64 = 5;
+/// The Daemon may be busy with an earlier Run, or restart, across a scheduled
+/// instant. Within this window the Source surfaces the latest due occurrence so
+/// the Run still happens; beyond it the occurrence is considered missed and is
+/// not replayed. One hour covers a long Harness Run and a short restart while
+/// staying far shorter than the gap between daily occurrences.
+pub const CATCH_UP_WINDOW_SECS: u64 = 60 * 60;
 
 /// Version tag of the cron StateFingerprint encoding.
 ///
@@ -39,6 +46,8 @@ const BUCKET_GRACE_SECS: u64 = 5;
 /// schedule then starts one extra Run, subject to its Playbook's policy. The
 /// current shared-builder encoding already differs from the legacy
 /// `cron:<playbook>:<bucket>` bytes, so that one-time rotation has happened.
+/// Completed occurrences already in SQLite must keep deduping, so this stays
+/// stable; a test pins one encoded fingerprint.
 const FINGERPRINT_VERSION: &str = "cron-state-v1";
 
 /// A stateless Source for `TriggerSpec::Cron`.
@@ -80,7 +89,7 @@ where
             SourceError::Invalid(format!("invalid cron schedule `{schedule}`: {error}"))
         })?;
 
-        let Some(bucket) = current_bucket(&parsed, self.clock.now_secs())? else {
+        let Some(bucket) = latest_occurrence(&parsed, self.clock.now_secs())? else {
             return Ok(Vec::new());
         };
 
@@ -104,15 +113,16 @@ where
     }
 }
 
-/// The scheduled occurrence `now` belongs to, when one is within the bucket
-/// grace period.
+/// The latest scheduled occurrence `now` may still run, within the catch-up
+/// window.
 ///
 /// The window is inclusive at both ends: the occurrence instant itself fires
-/// (age zero), and so does `occurrence + BUCKET_GRACE_SECS` (age exactly the
-/// grace). The following second is silent until the next occurrence. Within the
-/// window the *latest* occurrence wins, so a schedule finer than the grace
-/// still advances one bucket per occurrence instead of replaying the first.
-fn current_bucket(schedule: &Schedule, now: u64) -> Result<Option<DateTime<Utc>>, SourceError> {
+/// (age zero), and so does `occurrence + CATCH_UP_WINDOW_SECS` (age exactly the
+/// window). The following second is silent until a newer occurrence enters the
+/// window. Within the window the *latest* occurrence wins, so a schedule finer
+/// than the window advances one occurrence per poll instead of replaying the
+/// first, and a missed occurrence is superseded rather than replayed late.
+fn latest_occurrence(schedule: &Schedule, now: u64) -> Result<Option<DateTime<Utc>>, SourceError> {
     let now = i64::try_from(now)
         .ok()
         .and_then(|seconds| DateTime::<Utc>::from_timestamp(seconds, 0))
@@ -122,16 +132,20 @@ fn current_bucket(schedule: &Schedule, now: u64) -> Result<Option<DateTime<Utc>>
             )
         })?;
     let window_start = now
-        .checked_sub_signed(TimeDelta::seconds(BUCKET_GRACE_SECS as i64))
+        .checked_sub_signed(TimeDelta::seconds(CATCH_UP_WINDOW_SECS as i64))
         .ok_or_else(|| {
-            SourceError::Backend("the bucket window starts outside the supported range".to_owned())
+            SourceError::Backend(
+                "the catch-up window starts outside the supported range".to_owned(),
+            )
         })?;
     // `Schedule::after` is strictly after its argument, but the window start is
     // inclusive; stepping back one second admits an occurrence exactly there.
     let search_from = window_start
         .checked_sub_signed(TimeDelta::seconds(1))
         .ok_or_else(|| {
-            SourceError::Backend("the bucket window starts outside the supported range".to_owned())
+            SourceError::Backend(
+                "the catch-up window starts outside the supported range".to_owned(),
+            )
         })?;
 
     Ok(schedule
@@ -171,6 +185,9 @@ mod tests {
     /// The minute schedule used by most tests.
     const EVERY_MINUTE: &str = "0 * * * * *";
 
+    /// One occurrence a day, so a long window cannot pick a newer occurrence.
+    const DAILY: &str = "0 0 0 * * *";
+
     fn source_at(clock: u64) -> CronSource<FixedClock> {
         CronSource::new(Arc::new(FixedClock::at(clock)))
     }
@@ -202,7 +219,7 @@ mod tests {
     }
 
     #[test]
-    fn fires_inside_a_bucket_with_a_useful_candidate() {
+    fn fires_within_the_catch_up_window_with_a_useful_candidate() {
         let source = source_at(START + 2);
 
         let candidate = poll_one(&source, EVERY_MINUTE);
@@ -223,7 +240,22 @@ mod tests {
     }
 
     #[test]
-    fn same_bucket_yields_the_same_fingerprint() {
+    fn the_fingerprint_of_a_stored_occurrence_does_not_change() {
+        // A successful occurrence persisted by an older Daemon must keep
+        // deduping after an upgrade. This literal pins the version tag, field
+        // names, field order and value rendering of the encoding.
+        let source = source_at(START);
+
+        let candidate = poll_one(&source, EVERY_MINUTE);
+
+        assert_eq!(
+            candidate.state_fingerprint.as_str(),
+            "c6a210f4167aa948603c3727f566ac8f18d7457419bff3213b4b431fa4642fc4"
+        );
+    }
+
+    #[test]
+    fn same_occurrence_yields_the_same_fingerprint() {
         let source = source_at(START + 1);
         let first = poll_one(&source, EVERY_MINUTE).state_fingerprint;
 
@@ -234,7 +266,7 @@ mod tests {
     }
 
     #[test]
-    fn the_next_bucket_yields_a_new_fingerprint() {
+    fn the_next_occurrence_yields_a_new_fingerprint() {
         let source = source_at(START + 2);
         let first = poll_one(&source, EVERY_MINUTE).state_fingerprint;
 
@@ -255,28 +287,40 @@ mod tests {
     }
 
     #[test]
-    fn keeps_the_bucket_through_the_grace_boundary() {
-        let source = source_at(START + BUCKET_GRACE_SECS);
+    fn keeps_an_occurrence_through_the_catch_up_boundary() {
+        let source = source_at(START + CATCH_UP_WINDOW_SECS);
 
-        let candidate = poll_one(&source, EVERY_MINUTE);
+        let candidate = poll_one(&source, DAILY);
         assert_eq!(scheduled_at(&candidate), "2026-01-01T00:00:00+00:00");
 
-        source.clock.set(START + BUCKET_GRACE_SECS + 1);
+        source.clock.set(START + CATCH_UP_WINDOW_SECS + 1);
         assert!(
             source
-                .poll(&playbook(), &trigger(EVERY_MINUTE))
+                .poll(&playbook(), &trigger(DAILY))
                 .unwrap()
-                .is_empty()
+                .is_empty(),
+            "an occurrence older than the window must not be replayed"
         );
     }
 
     #[test]
-    fn stays_silent_when_no_occurrence_is_within_the_grace_window() {
-        let source = source_at(START + 30);
+    fn catches_up_the_latest_occurrence_inside_the_window() {
+        let source = source_at(START + 90);
+
+        let candidate = poll_one(&source, EVERY_MINUTE);
+
+        assert_eq!(scheduled_at(&candidate), "2026-01-01T00:01:00+00:00");
+    }
+
+    #[test]
+    fn stays_silent_when_the_last_occurrence_predates_the_window() {
+        // Ten seconds before START, the daily occurrence is almost a full day
+        // old: far outside the catch-up window.
+        let source = source_at(START - 10);
 
         assert!(
             source
-                .poll(&playbook(), &trigger(EVERY_MINUTE))
+                .poll(&playbook(), &trigger(DAILY))
                 .unwrap()
                 .is_empty()
         );
@@ -292,7 +336,7 @@ mod tests {
     }
 
     #[test]
-    fn finer_than_grace_schedules_advance_one_bucket_per_occurrence() {
+    fn the_latest_occurrence_wins_even_finer_than_the_window() {
         let source = source_at(START + 4);
 
         let candidate = poll_one(&source, "* * * * * *");

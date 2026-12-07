@@ -17,7 +17,11 @@ use super::run::{Run, RunState};
 pub struct TriggerPolicy {
     /// Attempts allowed on one StateFingerprint.
     pub max_attempts: u32,
-    /// Runs allowed across every StateFingerprint of one resource.
+    /// Runs allowed for one resource, or for one cron occurrence.
+    ///
+    /// Jira and GitLab keep one lifetime budget across every StateFingerprint
+    /// of the resource. A cron occurrence is the unit of work behind the stable
+    /// `cron:<playbook>` resource, so its budget is scoped to its fingerprint.
     pub max_runs_per_resource: u32,
     /// Minimum delay after the latest terminal Run, in seconds.
     pub cooldown_secs: u64,
@@ -48,7 +52,7 @@ impl TriggerPolicy {
         self.max_attempts
     }
 
-    /// Runs allowed across every StateFingerprint of one resource.
+    /// Runs allowed for one resource, or for one cron occurrence.
     pub const fn max_runs_per_resource(self) -> u32 {
         self.max_runs_per_resource
     }
@@ -146,6 +150,11 @@ pub enum SkipReason {
 ///
 /// A new StateFingerprint starts a fresh Attempt count. An `Interrupted` Run
 /// consumes neither an Attempt nor Run budget, and never anchors a Cooldown.
+///
+/// Cron keeps one stable `cron:<playbook>` ResourceKey across occurrences: its
+/// Run budget is scoped to the Candidate's StateFingerprint, so every
+/// occurrence gets its own `max_runs_per_resource`. Jira and GitLab keep one
+/// lifetime budget across every fingerprint of the resource.
 pub fn decide(
     candidate: &Candidate,
     policy: TriggerPolicy,
@@ -195,7 +204,15 @@ pub fn decide(
         });
     }
 
-    let total_runs = scoped
+    // Cron's stable ResourceKey makes every occurrence share one history; the
+    // fingerprint is the occurrence identity, so budget each occurrence on its
+    // own. Jira and GitLab keep the lifetime budget across all fingerprints.
+    let budgeted: &[&Run] = if candidate.resource_key.namespace() == "cron" {
+        &same_fingerprint
+    } else {
+        &scoped
+    };
+    let total_runs = budgeted
         .iter()
         .filter(|run| !matches!(run.state(), RunState::Interrupted { .. }))
         .count() as u32;
@@ -265,7 +282,10 @@ mod tests {
     }
 
     fn run(sequence: usize, fingerprint: &str, state: RunState) -> Run {
-        let resource = key();
+        run_for(key(), sequence, fingerprint, state)
+    }
+
+    fn run_for(resource: ResourceKey, sequence: usize, fingerprint: &str, state: RunState) -> Run {
         Run::restore(
             RunSpec {
                 id: RunId::new(format!("run-{sequence}")).unwrap(),
@@ -281,6 +301,48 @@ mod tests {
             state,
         )
         .unwrap()
+    }
+
+    fn cron_candidate(fingerprint: &str) -> Candidate {
+        Candidate::new(
+            ResourceKey::cron("deploy").unwrap(),
+            StateFingerprint::new(fingerprint).unwrap(),
+            vec!["cron schedule due".to_owned()],
+            BTreeMap::new(),
+            String::new(),
+        )
+    }
+
+    fn cron_run(sequence: usize, fingerprint: &str, state: RunState) -> Run {
+        run_for(
+            ResourceKey::cron("deploy").unwrap(),
+            sequence,
+            fingerprint,
+            state,
+        )
+    }
+
+    fn cron_succeeded(sequence: usize, fingerprint: &str) -> Run {
+        cron_run(
+            sequence,
+            fingerprint,
+            RunState::Succeeded {
+                ended_at: 200,
+                summary: None,
+            },
+        )
+    }
+
+    fn cron_failed(sequence: usize, fingerprint: &str) -> Run {
+        cron_run(
+            sequence,
+            fingerprint,
+            RunState::Failed {
+                ended_at: 200,
+                phase: FailurePhase::Runner,
+                error: "boom".to_owned(),
+            },
+        )
     }
 
     fn failed(sequence: usize, fingerprint: &str) -> Run {
@@ -477,6 +539,96 @@ mod tests {
         ];
         let decision = decide(&candidate("fp-a"), policy(3, 2, 0), 1_000, false, &history);
         assert_eq!(decision, TriggerDecision::Fire { attempt: 2 });
+    }
+
+    #[test]
+    fn cron_occurrences_each_get_their_own_run_budget() {
+        let policy = policy(3, 10, 0);
+        let mut history = Vec::new();
+
+        for occurrence in 0..15 {
+            let fingerprint = format!("cron-occurrence-{occurrence}");
+            let decision = decide(
+                &cron_candidate(&fingerprint),
+                policy,
+                1_000,
+                false,
+                &history,
+            );
+            assert_eq!(
+                decision,
+                TriggerDecision::Fire { attempt: 1 },
+                "occurrence {occurrence} must fire even though earlier occurrences consumed the stable resource"
+            );
+            history.push(cron_succeeded(occurrence, &fingerprint));
+        }
+    }
+
+    #[test]
+    fn cron_attempts_and_success_dedupe_stay_inside_one_occurrence() {
+        let policy = policy(3, 10, 0);
+        let mut history = Vec::new();
+
+        assert_eq!(
+            decide(&cron_candidate("cron-fp-1"), policy, 1_000, false, &history),
+            TriggerDecision::Fire { attempt: 1 }
+        );
+
+        history.push(cron_failed(1, "cron-fp-1"));
+        assert_eq!(
+            decide(&cron_candidate("cron-fp-1"), policy, 1_000, false, &history),
+            TriggerDecision::Fire { attempt: 2 },
+            "a failure on the current occurrence consumes one Attempt"
+        );
+
+        history.push(cron_succeeded(2, "cron-fp-1"));
+        assert_eq!(
+            decide(&cron_candidate("cron-fp-1"), policy, 1_000, false, &history),
+            TriggerDecision::Skip(SkipReason::AlreadySucceeded),
+            "a successful occurrence is not retried"
+        );
+
+        assert_eq!(
+            decide(&cron_candidate("cron-fp-2"), policy, 1_000, false, &history),
+            TriggerDecision::Fire { attempt: 1 },
+            "the next occurrence starts with a fresh Attempt count"
+        );
+    }
+
+    #[test]
+    fn lifetime_run_budget_still_covers_jira_and_gitlab_resources() {
+        let policy = policy(3, 10, 0);
+        let resources = [
+            ResourceKey::jira("SAM-1").unwrap(),
+            ResourceKey::gitlab_mr("group/project", 7).unwrap(),
+        ];
+
+        for resource in resources {
+            let history: Vec<Run> = (0..10)
+                .map(|sequence| {
+                    run_for(
+                        resource.clone(),
+                        sequence,
+                        &format!("state-{sequence}"),
+                        RunState::Succeeded {
+                            ended_at: 200,
+                            summary: None,
+                        },
+                    )
+                })
+                .collect();
+            let mut candidate = candidate("state-final");
+            candidate.resource_key = resource.clone();
+
+            assert_eq!(
+                decide(&candidate, policy, 1_000, false, &history),
+                TriggerDecision::Skip(SkipReason::ResourceBudgetExhausted {
+                    total_runs: 10,
+                    max_runs_per_resource: 10
+                }),
+                "{resource} must keep one lifetime Run budget"
+            );
+        }
     }
 
     #[test]
