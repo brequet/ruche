@@ -31,7 +31,11 @@ impl TempDir {
     }
 
     fn write(&self, relative: &str, content: &str) -> PathBuf {
-        let path = self.path.join(relative);
+        // Build the path one component at a time so a fixture written with
+        // `/` still compares equal to the native path the loader reports.
+        let path = relative
+            .split('/')
+            .fold(self.path.clone(), |path, component| path.join(component));
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).unwrap();
         }
@@ -132,7 +136,7 @@ fn a_file_alias_and_its_directory_are_not_duplicates() {
     let temp = TempDir::new();
     let playbooks = temp.path.join("playbooks");
     temp.write("playbooks/deploy.md", &playbook("deploy"));
-    let alias = PathBuf::from(format!("{}/./deploy.md", playbooks.display()));
+    let alias = playbooks.join(".").join("deploy.md");
 
     let output = validate(&[&alias, &playbooks]);
     let stdout = String::from_utf8_lossy(&output.stdout);

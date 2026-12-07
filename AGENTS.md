@@ -73,6 +73,15 @@ value is rejected when the configuration is parsed), while
 `limits.max_runs_per_resource` defaults to `10` and is enforced by the trigger
 policy.
 
+Shell steps, including hooks, always run as `<interpreter> -c <script>` inside
+the Run's Workspace. `limits.default_shell` defaults to `sh`, which is present
+on Unix. Windows does not provide a POSIX shell by default, so a Windows
+deployment must set `limits.default_shell` to a real interpreter, for example
+`powershell.exe` (Windows PowerShell 5.1) or `pwsh` when PowerShell 7 is
+installed, and write every hook and `runner: shell` body in that interpreter's
+syntax. A Playbook may override the interpreter with `shell_interpreter`.
+Agent prompts are rendered by Ruche and stay interpreter-independent.
+
 ## Invariants
 
 - `domain` and `app` never import `crate::adapters` or an I/O crate

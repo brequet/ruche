@@ -129,6 +129,7 @@ pub enum LockError {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -159,6 +160,18 @@ mod tests {
         }
     }
 
+    /// Read the owner pid through the lock's own handle.
+    ///
+    /// On Windows the `LockFileEx` byte-range lock denies reads through any
+    /// other handle, including a second one opened by the same process.
+    fn owner_pid(lock: &RucheLock) -> String {
+        let mut file = &lock.file;
+        file.seek(SeekFrom::Start(0)).unwrap();
+        let mut text = String::new();
+        file.read_to_string(&mut text).unwrap();
+        text.trim().to_owned()
+    }
+
     #[test]
     fn acquiring_creates_the_directory_and_the_lock_file() {
         let temp = TempDir::new();
@@ -169,8 +182,7 @@ mod tests {
         assert_eq!(lock.directory(), ruche_dir);
         assert_eq!(lock.path(), ruche_dir.join(LOCK_FILE));
         assert!(lock.path().is_file());
-        let pid = fs::read_to_string(lock.path()).unwrap();
-        assert_eq!(pid.trim(), std::process::id().to_string());
+        assert_eq!(owner_pid(&lock), std::process::id().to_string());
     }
 
     #[test]
@@ -183,8 +195,7 @@ mod tests {
 
         assert!(matches!(error, LockError::Held { .. }));
         assert!(ruche_dir.join(LOCK_FILE).is_file());
-        let pid = fs::read_to_string(held.path()).unwrap();
-        assert_eq!(pid.trim(), std::process::id().to_string());
+        assert_eq!(owner_pid(&held), std::process::id().to_string());
     }
 
     #[test]
@@ -198,8 +209,7 @@ mod tests {
 
         let lock = RucheLock::acquire(&ruche_dir).unwrap();
 
-        let pid = fs::read_to_string(lock.path()).unwrap();
-        assert_eq!(pid.trim(), std::process::id().to_string());
+        assert_eq!(owner_pid(&lock), std::process::id().to_string());
     }
 
     #[test]
@@ -214,8 +224,7 @@ mod tests {
 
         let second = RucheLock::acquire(&ruche_dir).unwrap();
         assert!(second.path().is_file());
-        let pid = fs::read_to_string(second.path()).unwrap();
-        assert_eq!(pid.trim(), std::process::id().to_string());
+        assert_eq!(owner_pid(&second), std::process::id().to_string());
     }
 
     #[test]

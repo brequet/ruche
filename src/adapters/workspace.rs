@@ -99,6 +99,18 @@ mod tests {
         assert!(!target.join("source").exists());
     }
 
+    /// Create a symbolic link to a file, on either platform.
+    fn symlink_file(original: &Path, link: &Path) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(original, link)
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(original, link)
+        }
+    }
+
     #[test]
     fn skips_symbolic_links_in_a_template() {
         let temp = TempDir::new();
@@ -106,7 +118,16 @@ mod tests {
         let target = temp.path.join("target");
         fs::create_dir_all(&source).unwrap();
         fs::write(source.join("real.txt"), "real").unwrap();
-        std::os::unix::fs::symlink(source.join("real.txt"), source.join("link.txt")).unwrap();
+        if let Err(error) = symlink_file(&source.join("real.txt"), &source.join("link.txt")) {
+            // Windows only grants SeCreateSymbolicLinkPrivilege to elevated
+            // processes or when Developer Mode is enabled. Without it there is
+            // no symlink to skip, so the test cannot exercise the branch.
+            #[cfg(windows)]
+            if error.raw_os_error() == Some(1314) {
+                return;
+            }
+            panic!("cannot create the symbolic link: {error}");
+        }
 
         prepare(&target, Some(source.to_str().unwrap())).unwrap();
 

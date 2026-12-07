@@ -137,6 +137,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::MutexGuard;
     use std::sync::atomic::{AtomicU32, Ordering};
+    #[cfg(target_os = "linux")]
     use std::thread::sleep;
 
     use super::*;
@@ -192,6 +193,7 @@ mod tests {
         env
     }
 
+    #[cfg(unix)]
     fn command<'a>(
         workspace: &'a Workspace,
         env: &'a BTreeMap<String, String>,
@@ -217,6 +219,7 @@ mod tests {
         assert_eq!(workspace.path().parent(), Some(runner.runs_root()));
     }
 
+    #[cfg(unix)]
     #[test]
     fn captures_standard_output() {
         let temp = TempDir::new();
@@ -236,6 +239,7 @@ mod tests {
         assert!(workspace.path().is_dir());
     }
 
+    #[cfg(unix)]
     #[test]
     fn captures_a_non_zero_exit_and_standard_error() {
         let temp = TempDir::new();
@@ -255,6 +259,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn injects_the_environment_and_runs_in_the_workspace() {
         let temp = TempDir::new();
@@ -277,6 +282,7 @@ mod tests {
         assert_eq!(lines.next(), Some(workspace.path().to_str().unwrap()));
     }
 
+    #[cfg(unix)]
     #[test]
     fn creates_the_workspace_when_it_does_not_exist() {
         let temp = TempDir::new();
@@ -289,6 +295,7 @@ mod tests {
         assert!(workspace.path().is_dir());
     }
 
+    #[cfg(unix)]
     #[test]
     fn kills_a_command_that_exceeds_its_timeout() {
         let temp = TempDir::new();
@@ -366,5 +373,123 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(error, ShellError::Execution(_)));
+    }
+
+    /// The Windows interpreter is PowerShell: `-c` runs the script as a
+    /// command, exactly like `sh -c`.
+    #[cfg(windows)]
+    mod windows {
+        use super::*;
+
+        fn command<'a>(
+            workspace: &'a Workspace,
+            env: &'a BTreeMap<String, String>,
+            script: &'a str,
+        ) -> ShellCommand<'a> {
+            ShellCommand {
+                run: run_id(),
+                workspace,
+                interpreter: "powershell.exe",
+                script,
+                env,
+                timeout: DurationSpec::from_secs(10),
+            }
+        }
+
+        #[test]
+        fn captures_standard_output() {
+            let temp = TempDir::new();
+            let (mut runner, workspace) = runner(&temp);
+            let env = env();
+
+            let outcome = runner
+                .run(command(&workspace, &env, "[Console]::Out.Write('hello')"))
+                .unwrap();
+
+            assert_eq!(
+                outcome,
+                ShellOutcome::Success {
+                    stdout: "hello".to_owned()
+                }
+            );
+            assert!(workspace.path().is_dir());
+        }
+
+        #[test]
+        fn captures_a_non_zero_exit_and_standard_error() {
+            let temp = TempDir::new();
+            let (mut runner, workspace) = runner(&temp);
+            let env = env();
+
+            let outcome = runner
+                .run(command(
+                    &workspace,
+                    &env,
+                    "[Console]::Error.WriteLine('boom'); exit 3",
+                ))
+                .unwrap();
+
+            let ShellOutcome::Failed { exit_code, stderr } = outcome else {
+                panic!("expected a failed outcome, got {outcome:?}");
+            };
+            assert_eq!(exit_code, Some(3));
+            assert_eq!(stderr.trim(), "boom");
+        }
+
+        #[test]
+        fn injects_the_environment_and_runs_in_the_workspace() {
+            let temp = TempDir::new();
+            let (mut runner, workspace) = runner(&temp);
+            let env = env();
+
+            let outcome = runner
+                .run(command(
+                    &workspace,
+                    &env,
+                    "Write-Output \"$env:RUCHE_RUN_ID|$env:EVENT_KEY\"; Write-Output (Get-Location).Path",
+                ))
+                .unwrap();
+
+            let ShellOutcome::Success { stdout } = outcome else {
+                panic!("expected success, got {outcome:?}");
+            };
+            let mut lines = stdout.lines();
+            assert_eq!(lines.next(), Some("run-1|SAM-123"));
+            assert_eq!(lines.next(), Some(workspace.path().to_str().unwrap()));
+        }
+
+        #[test]
+        fn creates_the_workspace_when_it_does_not_exist() {
+            let temp = TempDir::new();
+            let (mut runner, workspace) = runner(&temp);
+            assert!(!workspace.path().exists());
+            let env = env();
+
+            runner.run(command(&workspace, &env, "exit 0")).unwrap();
+
+            assert!(workspace.path().is_dir());
+        }
+
+        #[test]
+        fn kills_a_command_that_exceeds_its_timeout() {
+            let temp = TempDir::new();
+            let (mut runner, workspace) = runner(&temp);
+            let env = env();
+
+            let outcome = runner
+                .run(ShellCommand {
+                    run: run_id(),
+                    workspace: &workspace,
+                    interpreter: "powershell.exe",
+                    script: "Start-Sleep -Seconds 5",
+                    env: &env,
+                    timeout: DurationSpec::from_secs(1),
+                })
+                .unwrap();
+
+            assert_eq!(outcome, ShellOutcome::TimedOut);
+            assert!(!workspace.path().join(STDOUT_FILE).exists());
+            assert!(!workspace.path().join(STDERR_FILE).exists());
+        }
     }
 }

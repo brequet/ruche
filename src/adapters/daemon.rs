@@ -859,8 +859,18 @@ mod tests {
         TriggerDecision,
     };
 
+    #[cfg(unix)]
     const CONFIG: &str = r#"identity:
   persona: ruche-bot
+limits:
+  default_shell: sh
+"#;
+
+    #[cfg(windows)]
+    const CONFIG: &str = r#"identity:
+  persona: ruche-bot
+limits:
+  default_shell: powershell.exe
 "#;
 
     const PLAYBOOK: &str = r#"---
@@ -873,6 +883,7 @@ on:
 echo tick
 "#;
 
+    #[cfg(unix)]
     const CRON_PLAYBOOK: &str = r#"---
 name: tick
 runner: shell
@@ -882,6 +893,18 @@ on:
 ---
 echo tick > marker.txt
 echo deployed
+"#;
+
+    #[cfg(windows)]
+    const CRON_PLAYBOOK: &str = r#"---
+name: tick
+runner: shell
+on:
+  - source: cron
+    schedule: "* * * * * *"
+---
+[IO.File]::WriteAllText('marker.txt', 'tick')
+Write-Output 'deployed'
 "#;
 
     /// A cron Playbook whose Harness is meant to outlive the test.

@@ -426,9 +426,13 @@ mod tests {
         let root = Path::new("/tmp/ruche/runs");
         let workspace = Workspace::under(root, &run);
 
-        assert_eq!(workspace.path(), root.join(run.as_str()));
+        let expected = root.join(run.as_str());
+        assert_eq!(workspace.path(), expected);
         assert_eq!(workspace.path().parent(), Some(root));
-        assert_eq!(workspace.to_string(), "/tmp/ruche/runs/run-1");
+        assert_eq!(
+            workspace.to_string(),
+            expected.to_string_lossy().into_owned()
+        );
     }
 
     #[test]

@@ -27,6 +27,7 @@ use ruche::domain::{
     StateFingerprint, TriggerDecision,
 };
 
+#[cfg(unix)]
 const CONFIG: &str = r#"identity:
   persona: ruche-bot
 limits:
@@ -35,7 +36,17 @@ limits:
   default_timeout_opencode: 1h
 "#;
 
+#[cfg(windows)]
+const CONFIG: &str = r#"identity:
+  persona: ruche-bot
+limits:
+  default_shell: powershell.exe
+  default_timeout_shell: 30s
+  default_timeout_opencode: 1h
+"#;
+
 /// The slow slice shortens the shell timeout through configuration.
+#[cfg(unix)]
 const SLOW_CONFIG: &str = r#"identity:
   persona: ruche-bot
 limits:
@@ -44,6 +55,16 @@ limits:
   default_timeout_opencode: 1h
 "#;
 
+#[cfg(windows)]
+const SLOW_CONFIG: &str = r#"identity:
+  persona: ruche-bot
+limits:
+  default_shell: powershell.exe
+  default_timeout_shell: 1s
+  default_timeout_opencode: 1h
+"#;
+
+#[cfg(unix)]
 const PLAYBOOK: &str = r#"---
 name: deploy-ticket
 runner: shell
@@ -59,6 +80,27 @@ echo body >> order.txt
 echo "deployed $EVENT_KEY"
 "#;
 
+#[cfg(windows)]
+const PLAYBOOK: &str = r#"---
+name: deploy-ticket
+runner: shell
+on:
+  - source: jira
+    jql: "project = SAM AND status = Done"
+max_attempts: 2
+hooks:
+  before: |
+    [IO.File]::WriteAllText('before.txt', "$env:EVENT_KEY|$env:EVENT_TITLE|$env:RUCHE_RUN_ID|$env:RUCHE_RESOURCE_KEY|$env:RUCHE_URL`n")
+    [IO.File]::AppendAllText('order.txt', "before`n")
+  after_success: |
+    [IO.File]::WriteAllText('after.txt', "$env:EVENT_KEY|$env:RUCHE_ATTEMPT`n")
+    [IO.File]::AppendAllText('order.txt', "after_success`n")
+---
+[IO.File]::AppendAllText('order.txt', "body`n")
+Write-Output "deployed $env:EVENT_KEY"
+"#;
+
+#[cfg(unix)]
 const SLOW_PLAYBOOK: &str = r#"---
 name: slow-ticket
 runner: shell
@@ -69,6 +111,20 @@ hooks:
   after_failure: echo failed >> after_failure.txt
 ---
 sleep 5
+"#;
+
+#[cfg(windows)]
+const SLOW_PLAYBOOK: &str = r#"---
+name: slow-ticket
+runner: shell
+on:
+  - source: jira
+    jql: "project = SAM"
+hooks:
+  after_failure: |
+    [IO.File]::AppendAllText('after_failure.txt', "failed`n")
+---
+Start-Sleep -Seconds 5
 "#;
 
 /// A Harness the `runner: shell` slice must never reach.
@@ -88,6 +144,7 @@ impl ExecutionPort for NoHarness {
     }
 }
 
+#[cfg(unix)]
 const TEMPLATE_PLAYBOOK: &str = r#"---
 name: templated-ticket
 runner: shell
@@ -101,6 +158,30 @@ hooks:
 test "$(cat marker.txt)" = "seeded-by-template"
 echo "template seen"
 "#;
+
+#[cfg(windows)]
+const TEMPLATE_PLAYBOOK: &str = r#"---
+name: templated-ticket
+runner: shell
+on:
+  - source: jira
+    jql: "project = SAM"
+workspace_template: "__TEMPLATE__"
+hooks:
+  before: |
+    if ((Get-Content -Raw marker.txt).Trim() -eq 'seeded-by-template') { Copy-Item marker.txt before-marker.txt }
+---
+if ((Get-Content -Raw marker.txt).Trim() -ne 'seeded-by-template') { exit 1 }
+Write-Output "template seen"
+"#;
+
+/// Serialize an arbitrary string as a YAML double-quoted scalar.
+///
+/// A Windows template path contains backslashes, which a hand-written
+/// double-quoted YAML scalar would read as escape sequences.
+fn yaml_string(value: &str) -> String {
+    serde_json::to_string(value).unwrap()
+}
 
 struct TempDir {
     path: PathBuf,
@@ -313,7 +394,7 @@ fn a_shell_playbook_succeeds_once_and_skips_until_the_fingerprint_changes() {
         }
     );
     assert_eq!(
-        fs::read_to_string(ruche_dir.join("runs/run-3/order.txt")).unwrap(),
+        fs::read_to_string(ruche_dir.join("runs").join("run-3").join("order.txt")).unwrap(),
         "before\nbody\nafter_success\n"
     );
 
@@ -345,9 +426,11 @@ fn a_before_hook_sees_the_workspace_template_before_the_body() {
     let _lock = RucheLock::acquire(&ruche_dir).unwrap();
     let mut store = SqliteStore::open(&ruche_dir).unwrap();
     let mut shell = ShellRunner::under(&ruche_dir);
-    let playbook =
-        Playbook::parse(&TEMPLATE_PLAYBOOK.replace("__TEMPLATE__", template_dir.to_str().unwrap()))
-            .unwrap();
+    let playbook = Playbook::parse(&TEMPLATE_PLAYBOOK.replace(
+        "\"__TEMPLATE__\"",
+        &yaml_string(template_dir.to_str().unwrap()),
+    ))
+    .unwrap();
     let candidate = jira_candidate("fp-1");
     let config = config();
     let clock = FakeClock::advancing(1_000, 50);
@@ -370,7 +453,7 @@ fn a_before_hook_sees_the_workspace_template_before_the_body() {
         run.state()
     );
 
-    let workspace = ruche_dir.join("runs/run-1");
+    let workspace = ruche_dir.join("runs").join("run-1");
     assert_eq!(
         fs::read_to_string(workspace.join("marker.txt")).unwrap(),
         "seeded-by-template\n"
@@ -415,7 +498,13 @@ fn a_timed_out_shell_body_ends_timed_out_and_runs_after_failure() {
         }
     ));
     assert_eq!(
-        fs::read_to_string(ruche_dir.join("runs/run-1/after_failure.txt")).unwrap(),
+        fs::read_to_string(
+            ruche_dir
+                .join("runs")
+                .join("run-1")
+                .join("after_failure.txt"),
+        )
+        .unwrap(),
         "failed\n"
     );
     assert_eq!(
