@@ -645,6 +645,51 @@ echo tick
 }
 
 #[test]
+fn preview_fails_explicitly_when_the_database_path_is_not_a_regular_file() {
+    let temp = TempDir::new();
+    let config_path = temp.path.join("config.yaml");
+    let playbook_path = temp.path.join("tick.md");
+    let state_dir = temp.path.join(".ruche");
+    fs::write(&config_path, "identity:\n  persona: ruche-bot\n").unwrap();
+    fs::write(
+        &playbook_path,
+        r#"---
+name: tick
+runner: shell
+on:
+  - source: cron
+    schedule: "* * * * * *"
+---
+echo tick
+"#,
+    )
+    .unwrap();
+
+    let database = state_dir.join(DATABASE_FILE);
+    fs::create_dir_all(&database).unwrap();
+
+    let output = preview(&config_path, &state_dir, &playbook_path, false);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(
+        !output.status.success(),
+        "a non-file database must fail preview:\n{stdout}\n{stderr}"
+    );
+    assert!(
+        stderr.contains("cannot read the history of")
+            && stderr.contains("ruche.sqlite3")
+            && stderr.contains("not a regular file"),
+        "the history error must name the non-file path:\n{stderr}"
+    );
+    assert!(
+        !format!("{stdout}{stderr}").contains("FIRE"),
+        "preview must not treat a non-file path as absent:\n{stdout}\n{stderr}"
+    );
+    assert!(database.is_dir(), "preview removed the non-file path");
+}
+
+#[test]
 fn preview_uses_the_live_daemons_uncheckpointed_wal_history() {
     let temp = TempDir::new();
     let config_path = temp.path.join("config.yaml");

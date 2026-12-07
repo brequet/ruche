@@ -162,11 +162,39 @@ impl History {
                 _snapshot: None,
             });
         }
-        if !path.is_file() {
-            return Self::empty(format!(
-                "empty (`{}` does not exist; preview created nothing)",
-                path.display()
-            ));
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) => {
+                let is_file = if metadata.file_type().is_symlink() {
+                    fs::metadata(&path)
+                        .map(|target| target.is_file())
+                        .map_err(|error| {
+                            history_error(
+                                &path,
+                                format!("its symlink target cannot be read: {error}"),
+                            )
+                        })?
+                } else {
+                    metadata.is_file()
+                };
+                if !is_file {
+                    return Err(history_error(
+                        &path,
+                        "it exists but is not a regular file".to_owned(),
+                    ));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Self::empty(format!(
+                    "empty (`{}` does not exist; preview created nothing)",
+                    path.display()
+                ));
+            }
+            Err(error) => {
+                return Err(history_error(
+                    &path,
+                    format!("its metadata cannot be read: {error}"),
+                ));
+            }
         }
 
         if state_dir.join(format!("{DATABASE_FILE}-wal")).is_file() {
