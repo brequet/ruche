@@ -22,6 +22,7 @@ use axum::http::header;
 use axum::routing::get;
 use serde_json::json;
 
+use ruche::adapters::daemon::{RunningDaemon, ServeOptions};
 use ruche::adapters::sources::configured_registry;
 use ruche::adapters::sqlite::{DATABASE_FILE, SqliteStore};
 use ruche::app::{Clock, StorePort};
@@ -122,32 +123,26 @@ fn wait_until_listening(port: u16) {
 }
 
 fn jira_router() -> Router {
-    let body = json!({
-        "issues": [
-            {
-                "key": "SAM-1",
+    jira_router_with_keys(&["SAM-1", "SAM-2"])
+}
+
+fn jira_router_with_keys(keys: &[&str]) -> Router {
+    let issues: Vec<serde_json::Value> = keys
+        .iter()
+        .map(|key| {
+            json!({
+                "key": key,
                 "fields": {
-                    "summary": "Fix the login",
-                    "description": "The login fails.",
+                    "summary": format!("Issue {key}"),
+                    "description": "A ticket.",
                     "status": { "name": "To Do" },
                     "labels": ["backend"],
                     "comment": { "comments": [] }
                 }
-            },
-            {
-                "key": "SAM-2",
-                "fields": {
-                    "summary": "Add the audit log",
-                    "description": "Record who changed what.",
-                    "status": { "name": "To Do" },
-                    "labels": ["backend"],
-                    "comment": { "comments": [] }
-                }
-            }
-        ],
-        "isLast": true
-    })
-    .to_string();
+            })
+        })
+        .collect();
+    let body = json!({ "issues": issues, "isLast": true }).to_string();
 
     Router::new().route(
         "/rest/api/3/search/jql",
@@ -157,6 +152,67 @@ fn jira_router() -> Router {
         }),
     )
 }
+
+/// A file's identity without reading it: Windows locks the live SQLite files,
+/// but metadata still proves preview neither wrote nor replaced them.
+#[derive(Debug, PartialEq, Eq)]
+struct FileStamp {
+    relative: PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+fn durable_snapshot(root: &Path) -> Vec<FileStamp> {
+    let mut entries = Vec::new();
+    visit_stamps(root, root, &mut entries);
+    entries.sort_by(|left, right| left.relative.cmp(&right.relative));
+    entries
+}
+
+fn visit_stamps(root: &Path, directory: &Path, entries: &mut Vec<FileStamp>) {
+    for entry in fs::read_dir(directory).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            visit_stamps(root, &path, entries);
+            continue;
+        }
+        let relative = path.strip_prefix(root).unwrap().to_path_buf();
+        if relative.to_string_lossy().ends_with("-shm") {
+            // SQLite's shared-memory index changes when the Daemon reads, even
+            // though no durable state changes.
+            continue;
+        }
+        let metadata = fs::metadata(&path).unwrap();
+        entries.push(FileStamp {
+            relative,
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        });
+    }
+}
+
+/// A Daemon whose only Playbook has no configured Source, so it never polls
+/// or writes while a test inspects its state.
+fn start_idle_daemon(config_path: &Path, playbooks_dir: &Path, state_dir: &Path) -> RunningDaemon {
+    RunningDaemon::start(ServeOptions {
+        config_path: config_path.to_path_buf(),
+        playbooks_dir: playbooks_dir.to_path_buf(),
+        state_dir: state_dir.to_path_buf(),
+        port: 0,
+    })
+    .expect("start the idle daemon")
+}
+
+const UNRELATED_PLAYBOOK: &str = r#"---
+name: unrelated
+runner: shell
+on:
+  - source: gitlab.mr
+    group: group/project
+    state: opened
+---
+echo tick
+"#;
 
 struct FixedClock(u64);
 
@@ -247,6 +303,18 @@ max_attempts: 2
 
 {{context.hydrated}}
 "#;
+
+fn only_jira_candidate(config_yaml: &str) -> Candidate {
+    let config = Config::parse(config_yaml).unwrap();
+    let playbook = Playbook::parse(JIRA_PLAYBOOK).unwrap();
+    let registry = configured_registry(&config, Arc::new(FixedClock(1_700_000_000))).unwrap();
+    registry
+        .poll(&playbook)
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("the mock returned one Candidate")
+}
 
 fn succeeded_run(id: &str, playbook: &str, candidate: &Candidate) -> Run {
     Run::restore(
@@ -573,5 +641,193 @@ echo tick
         fs::read(&database).unwrap(),
         garbage,
         "preview changed the unreadable database"
+    );
+}
+
+#[test]
+fn preview_uses_the_live_daemons_uncheckpointed_wal_history() {
+    let temp = TempDir::new();
+    let config_path = temp.path.join("config.yaml");
+    let preview_playbooks = temp.path.join("playbooks");
+    let daemon_playbooks = temp.path.join("daemon-playbooks");
+    let state_dir = temp.path.join(".ruche");
+    fs::create_dir_all(&preview_playbooks).unwrap();
+    fs::create_dir_all(&daemon_playbooks).unwrap();
+
+    let server = MockServer::start(jira_router_with_keys(&["SAM-1"]));
+    let config_yaml = jira_config(server.base_url());
+    fs::write(&config_path, &config_yaml).unwrap();
+    fs::write(preview_playbooks.join("implement-ticket.md"), JIRA_PLAYBOOK).unwrap();
+    fs::write(daemon_playbooks.join("unrelated.md"), UNRELATED_PLAYBOOK).unwrap();
+
+    let daemon = start_idle_daemon(&config_path, &daemon_playbooks, &state_dir);
+    let candidate = only_jira_candidate(&config_yaml);
+    {
+        let store = daemon.store();
+        store
+            .lock()
+            .unwrap()
+            .save_run(&succeeded_run("run-live", "implement-ticket", &candidate))
+            .unwrap();
+    }
+
+    // The committed Run lives only in the Daemon's WAL sidecar: an immutable
+    // snapshot of `ruche.sqlite3` would miss it.
+    let wal = state_dir.join(format!("{DATABASE_FILE}-wal"));
+    assert!(
+        wal.is_file() && fs::metadata(&wal).unwrap().len() > 0,
+        "the live Daemon did not keep the seeded Run in its WAL"
+    );
+
+    let before = durable_snapshot(&state_dir);
+    let output = preview_with_url(
+        &config_path,
+        &state_dir,
+        &preview_playbooks,
+        false,
+        daemon.base_url(),
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "preview failed: {stderr}\n{stdout}"
+    );
+    assert!(
+        stdout.contains("history: daemon"),
+        "preview must read the live Daemon's history:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("candidate: jira:SAM-1")
+            && stdout.contains("decision: SKIP (this StateFingerprint already succeeded)"),
+        "the live daemon's committed Run was missed:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("FIRE"),
+        "a succeeded Candidate must not fire:\n{stdout}"
+    );
+    assert_eq!(
+        durable_snapshot(&state_dir),
+        before,
+        "preview changed the live Daemon's state directory"
+    );
+    assert!(
+        wal.is_file(),
+        "preview must not checkpoint the live Daemon's WAL"
+    );
+
+    daemon.shutdown().unwrap();
+}
+
+#[test]
+fn preview_ignores_a_daemon_serving_another_state_directory() {
+    let temp = TempDir::new();
+    let config_path = temp.path.join("config.yaml");
+    let preview_playbooks = temp.path.join("playbooks");
+    let daemon_playbooks = temp.path.join("daemon-playbooks");
+    let daemon_state = temp.path.join(".ruche-daemon");
+    let selected_state = temp.path.join(".ruche-selected");
+    fs::create_dir_all(&preview_playbooks).unwrap();
+    fs::create_dir_all(&daemon_playbooks).unwrap();
+
+    let server = MockServer::start(jira_router_with_keys(&["SAM-1"]));
+    let config_yaml = jira_config(server.base_url());
+    fs::write(&config_path, &config_yaml).unwrap();
+    fs::write(preview_playbooks.join("implement-ticket.md"), JIRA_PLAYBOOK).unwrap();
+    fs::write(daemon_playbooks.join("unrelated.md"), UNRELATED_PLAYBOOK).unwrap();
+
+    let daemon = start_idle_daemon(&config_path, &daemon_playbooks, &daemon_state);
+    let candidate = only_jira_candidate(&config_yaml);
+    {
+        let store = daemon.store();
+        store
+            .lock()
+            .unwrap()
+            .save_run(&succeeded_run(
+                "run-other-daemon",
+                "implement-ticket",
+                &candidate,
+            ))
+            .unwrap();
+    }
+
+    let output = preview_with_url(
+        &config_path,
+        &selected_state,
+        &preview_playbooks,
+        false,
+        daemon.base_url(),
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "preview failed: {stderr}\n{stdout}"
+    );
+    assert!(
+        stdout.contains("history: empty"),
+        "a foreign Daemon's history must not be used:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("decision: FIRE (attempt 1)"),
+        "the selected state directory is empty, so the Candidate fires:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("already succeeded"),
+        "the foreign Daemon's succeeded Run leaked into the preview:\n{stdout}"
+    );
+    assert!(
+        !selected_state.exists(),
+        "preview created the selected state directory"
+    );
+
+    daemon.shutdown().unwrap();
+}
+
+#[test]
+fn preview_fails_when_a_reachable_daemon_cannot_report_its_state() {
+    let temp = TempDir::new();
+    let config_path = temp.path.join("config.yaml");
+    let playbook_path = temp.path.join("tick.md");
+    let state_dir = temp.path.join(".ruche");
+    fs::write(&config_path, "identity:\n  persona: ruche-bot\n").unwrap();
+    fs::write(
+        &playbook_path,
+        r#"---
+name: tick
+runner: shell
+on:
+  - source: cron
+    schedule: "* * * * * *"
+---
+echo tick
+"#,
+    )
+    .unwrap();
+
+    // A reachable server without `GET /api/state`: preview must not fall back
+    // to a snapshot it cannot prove is current.
+    let server = MockServer::start(Router::new());
+    let output = preview_with_url(
+        &config_path,
+        &state_dir,
+        &playbook_path,
+        false,
+        server.base_url(),
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(
+        !output.status.success(),
+        "an unverifiable daemon must fail preview:\n{stdout}\n{stderr}"
+    );
+    assert!(
+        stderr.contains("cannot verify the daemon"),
+        "the error must name the unverifiable daemon:\n{stderr}"
+    );
+    assert!(
+        !format!("{stdout}{stderr}").contains("FIRE"),
+        "preview must not guess with a stale snapshot:\n{stdout}\n{stderr}"
     );
 }

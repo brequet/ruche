@@ -1,9 +1,14 @@
 //! `ruche preview`: poll Sources once and print trigger decisions.
 //!
 //! The command is read-only by construction: it never starts a Run, never runs
-//! a hook, never writes SQLite and never requires the Daemon. Historical Runs
-//! are read from an immutable snapshot of `.ruche/ruche.sqlite3`; when the file
-//! is absent, decisions use empty history.
+//! a hook, never writes SQLite and never mutates the selected state directory.
+//!
+//! When `$RUCHE_URL` answers `GET /api/state` with the canonical selected
+//! directory, historical Runs come from the live Daemon over HTTP. Otherwise
+//! preview reads an offline snapshot: committed WAL data is copied to a private
+//! temporary directory before SQLite opens it, and an absent database means
+//! explicit empty history. A reachable Daemon that cannot prove which directory
+//! it owns is an error, as is an existing database that cannot be read.
 
 use std::fs;
 use std::io;
@@ -13,6 +18,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use thiserror::Error;
 
+use crate::adapters::api_store::ApiStore;
+use crate::adapters::http_client::{HttpClient, HttpClientError};
 use crate::adapters::loader::{self, LoadError, SystemClock};
 use crate::adapters::sources::{SourceRegistry, configured_registry};
 use crate::adapters::sqlite::{DATABASE_FILE, SqliteStore, SqliteStoreError};
@@ -148,6 +155,13 @@ impl History {
     /// Open history read-only, or fall back to empty history only when absent.
     fn open(state_dir: &Path) -> Result<Self, PreviewError> {
         let path = state_dir.join(DATABASE_FILE);
+        if let Some((store, description)) = daemon_history(state_dir)? {
+            return Ok(Self {
+                store: Box::new(store),
+                description,
+                _snapshot: None,
+            });
+        }
         if !path.is_file() {
             return Self::empty(format!(
                 "empty (`{}` does not exist; preview created nothing)",
@@ -314,6 +328,62 @@ fn private_directory_builder() -> fs::DirBuilder {
     fs::DirBuilder::new()
 }
 
+/// Read history from a Daemon, but only when it owns the selected directory.
+///
+/// `Ok(None)` means the Daemon is unreachable or serves another state
+/// directory: the caller then reads the selected directory offline. A
+/// reachable Daemon that cannot prove which directory it owns is an error, not
+/// a reason to guess from a possibly stale snapshot.
+fn daemon_history(state_dir: &Path) -> Result<Option<(ApiStore, String)>, PreviewError> {
+    let client = HttpClient::from_env().map_err(|error| PreviewError::DaemonState {
+        url: crate::adapters::api::default_ruche_url(),
+        reason: error.to_string(),
+    })?;
+
+    let state = match client.state() {
+        Ok(state) => state,
+        Err(HttpClientError::Unreachable { .. }) => return Ok(None),
+        Err(error) => {
+            return Err(PreviewError::DaemonState {
+                url: client.base_url().to_owned(),
+                reason: error.to_string(),
+            });
+        }
+    };
+
+    let reported = state.state_dir.trim();
+    if reported.is_empty() || Path::new(reported).is_relative() {
+        return Err(PreviewError::DaemonState {
+            url: client.base_url().to_owned(),
+            reason: format!(
+                "it reported a non-canonical state directory `{}`",
+                state.state_dir
+            ),
+        });
+    }
+
+    let selected = match fs::canonicalize(state_dir) {
+        Ok(path) => path,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(PreviewError::DaemonState {
+                url: client.base_url().to_owned(),
+                reason: format!(
+                    "cannot canonicalize the selected state directory `{}`: {error}",
+                    state_dir.display()
+                ),
+            });
+        }
+    };
+
+    if selected != Path::new(reported) {
+        return Ok(None);
+    }
+
+    let description = format!("daemon `{}` (`{reported}`)", client.base_url());
+    Ok(Some((ApiStore::new(client, state.active_run), description)))
+}
+
 fn history_error(path: &Path, reason: String) -> PreviewError {
     PreviewError::History {
         path: path.to_path_buf(),
@@ -384,6 +454,14 @@ pub enum PreviewError {
         /// Database that could not be read.
         path: PathBuf,
         /// Why it could not be read.
+        reason: String,
+    },
+    /// A reachable Daemon did not prove which state directory it owns.
+    #[error("cannot verify the daemon at `{url}`: {reason}")]
+    DaemonState {
+        /// Daemon base URL.
+        url: String,
+        /// Why its state could not be verified.
         reason: String,
     },
     /// The selection contained no Playbook.

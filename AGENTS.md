@@ -25,10 +25,13 @@ Rust 2024, one Cargo package, three layers.
   Candidate's decision read-only, without starting Runs.
 
 `link`, `runs` and `run-summary` are CLI clients: they call the Daemon API
-through `$RUCHE_URL` and fail fast when it is down. `schema`, `validate` and
-`preview` run without a Daemon. On SIGINT/SIGTERM, `serve` cancels an in-flight
-Harness Run; shell hooks and `runner: shell` bodies still finish or reach their
-shell timeout.
+through `$RUCHE_URL` and fail fast when it is down. `schema` and `validate`
+run without a Daemon. `preview` asks a reachable Daemon for its canonical
+state directory (`GET /api/state`): it reads history over the API when that
+directory matches `--state-dir`, and otherwise reads the selected directory
+offline, including committed WAL data, without mutating it. On SIGINT/SIGTERM,
+`serve` cancels an in-flight Harness Run; shell hooks and `runner: shell`
+bodies still finish or reach their shell timeout.
 
 The toolchain is pinned in `rust-toolchain.toml`; the flake reads it.
 With direnv + nix-direnv (already enabled), `.envrc` loads the shell on `cd`;
