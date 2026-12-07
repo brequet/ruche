@@ -394,7 +394,7 @@ fn a_shell_playbook_succeeds_once_and_skips_until_the_fingerprint_changes() {
         }
     );
     assert_eq!(
-        fs::read_to_string(ruche_dir.join("runs/run-3/order.txt")).unwrap(),
+        fs::read_to_string(ruche_dir.join("runs").join("run-3").join("order.txt")).unwrap(),
         "before\nbody\nafter_success\n"
     );
 
@@ -453,7 +453,7 @@ fn a_before_hook_sees_the_workspace_template_before_the_body() {
         run.state()
     );
 
-    let workspace = ruche_dir.join("runs/run-1");
+    let workspace = ruche_dir.join("runs").join("run-1");
     assert_eq!(
         fs::read_to_string(workspace.join("marker.txt")).unwrap(),
         "seeded-by-template\n"
@@ -498,7 +498,13 @@ fn a_timed_out_shell_body_ends_timed_out_and_runs_after_failure() {
         }
     ));
     assert_eq!(
-        fs::read_to_string(ruche_dir.join("runs/run-1/after_failure.txt")).unwrap(),
+        fs::read_to_string(
+            ruche_dir
+                .join("runs")
+                .join("run-1")
+                .join("after_failure.txt"),
+        )
+        .unwrap(),
         "failed\n"
     );
     assert_eq!(

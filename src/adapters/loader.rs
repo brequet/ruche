@@ -650,7 +650,7 @@ mod tests {
     fn a_file_selected_with_its_directory_is_not_a_duplicate() {
         let directory = TempDir::new();
         directory.write("a.md", &playbook("a"));
-        let alias = PathBuf::from(format!("{}/./a.md", directory.path.display()));
+        let alias = directory.path.join(".").join("a.md");
 
         let playbooks = load_playbook_selection(&[alias, directory.path.clone()]).unwrap();
 
@@ -662,7 +662,7 @@ mod tests {
     fn check_dedups_an_alias_of_a_selected_file() {
         let directory = TempDir::new();
         directory.write("a.md", &playbook("a"));
-        let alias = PathBuf::from(format!("{}/./a.md", directory.path.display()));
+        let alias = directory.path.join(".").join("a.md");
 
         let outcomes = check(&[alias, directory.path.clone()]).unwrap();
 

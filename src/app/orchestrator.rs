@@ -819,7 +819,7 @@ fn exit_message(exit_code: Option<i32>, stderr: &str) -> String {
 mod tests {
     use std::cell::Cell;
     use std::collections::VecDeque;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::OnceLock;
 
     use super::*;
@@ -984,10 +984,10 @@ mod tests {
             }
         }
 
-        fn unprepared(workspace: &str, reason: &str) -> Self {
+        fn unprepared(workspace: PathBuf, reason: &str) -> Self {
             Self {
                 prepare_error: Some(WorkspaceError::Prepare {
-                    workspace: Path::new(workspace).to_path_buf(),
+                    workspace,
                     reason: reason.to_owned(),
                 }),
                 ..Self::default()
@@ -1284,12 +1284,14 @@ mod tests {
         }
     }
 
+    /// The Run-1 Workspace under the fake runs root.
+    fn workspace_path() -> PathBuf {
+        Path::new("/tmp/ruche/runs").join("run-1")
+    }
+
     /// The rendered path of the Run-1 Workspace on the current platform.
     fn workspace_text() -> String {
-        Path::new("/tmp/ruche/runs")
-            .join("run-1")
-            .to_string_lossy()
-            .into_owned()
+        workspace_path().to_string_lossy().into_owned()
     }
 
     // --- lifecycle -------------------------------------------------------
@@ -2800,7 +2802,7 @@ mod tests {
         let shell_playbook = playbook(&hooks);
         let candidate = candidate("fp-1");
         let mut store = FakeStore::default();
-        let mut shell = FakeShell::unprepared("/tmp/ruche/runs/run-1", "missing template");
+        let mut shell = FakeShell::unprepared(workspace_path(), "missing template");
         let clock = FakeClock::advancing(100, 3);
 
         let outcome = run_shell(
@@ -2832,7 +2834,7 @@ mod tests {
 
         let opencode = opencode_playbook(&hooks);
         let mut store = FakeStore::default();
-        let mut shell = FakeShell::unprepared("/tmp/ruche/runs/run-1", "missing template");
+        let mut shell = FakeShell::unprepared(workspace_path(), "missing template");
         let mut execution = FakeExecution::default();
         let clock = FakeClock::advancing(100, 3);
 
@@ -2885,7 +2887,7 @@ mod tests {
             timeout: DurationSpec::from_secs(30),
         };
         let error = || WorkspaceError::Prepare {
-            workspace: Path::new("/tmp/ruche/runs/run-1").to_path_buf(),
+            workspace: workspace_path(),
             reason: "missing template".to_owned(),
         };
 
