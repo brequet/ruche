@@ -3,6 +3,7 @@
 //! This is the only layer allowed to talk to the outside world.
 
 pub mod api;
+pub mod api_store;
 pub mod cli;
 pub mod daemon;
 pub mod http;

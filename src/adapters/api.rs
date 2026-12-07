@@ -5,8 +5,12 @@
 //! share one definition.
 
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
-use crate::domain::{Correlation, Run, TriggerAudit, TriggerDecision};
+use crate::domain::{
+    ActivePhase, Correlation, FailurePhase, ResourceKey, Run, RunId, RunSpec, RunState, RunnerKind,
+    StateFingerprint, TriggerAudit, TriggerDecision,
+};
 
 /// Loopback address the Daemon binds to.
 pub const DEFAULT_HOST: &str = "127.0.0.1";
@@ -25,6 +29,9 @@ pub const HEALTH_PATH: &str = "/health";
 
 /// Route returning the JSON Schemas for Playbooks and `config.yaml`.
 pub const SCHEMA_PATH: &str = "/api/schema.json";
+
+/// Route reporting which state directory the Daemon owns.
+pub const STATE_PATH: &str = "/api/state";
 
 /// Route for listing Runs.
 pub const RUNS_PATH: &str = "/api/runs";
@@ -48,6 +55,15 @@ pub fn default_ruche_url() -> String {
 pub struct HealthResponse {
     /// Liveness status (`"ok"`).
     pub status: String,
+}
+
+/// Response body of `GET /api/state`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateResponse {
+    /// Canonical path of the `.ruche/` directory the Daemon owns.
+    pub state_dir: String,
+    /// Whether a Run currently holds the single execution slot.
+    pub active_run: bool,
 }
 
 /// Response body of `GET /api/schema.json`.
@@ -199,6 +215,145 @@ impl From<&TriggerAudit> for AuditDto {
     }
 }
 
+impl TryFrom<&RunDto> for Run {
+    type Error = DtoError;
+
+    fn try_from(dto: &RunDto) -> Result<Self, Self::Error> {
+        let context = |message: String| DtoError(format!("run `{}`: {message}", dto.id));
+        let id = RunId::new(&dto.id).map_err(|error| context(error.to_string()))?;
+        let runner_kind = RunnerKind::parse(&dto.runner_kind)
+            .ok_or_else(|| context(format!("unknown runner `{}`", dto.runner_kind)))?;
+        let resource_key = dto
+            .resource_key
+            .parse::<ResourceKey>()
+            .map_err(|error| context(error.to_string()))?;
+        let state_fingerprint = StateFingerprint::new(&dto.state_fingerprint)
+            .map_err(|error| context(error.to_string()))?;
+        let state = decode_dto_state(dto).map_err(context)?;
+
+        Run::restore(
+            RunSpec {
+                id,
+                playbook: &dto.playbook,
+                runner_kind,
+                harness_session_id: dto.harness_session_id.as_deref(),
+                resource_key,
+                state_fingerprint,
+                started_at: dto.started_at,
+                tokens: dto.tokens,
+                cost: dto.cost,
+            },
+            state,
+        )
+        .map_err(|error| context(error.to_string()))
+    }
+}
+
+fn decode_dto_state(dto: &RunDto) -> Result<RunState, String> {
+    let ended = || dto.ended_at.ok_or_else(|| "missing ended_at".to_owned());
+    let failure_phase = || {
+        dto.phase
+            .as_deref()
+            .and_then(FailurePhase::parse)
+            .ok_or_else(|| match dto.phase.as_deref() {
+                Some(label) => format!("unknown failure phase `{label}`"),
+                None => "missing failure phase".to_owned(),
+            })
+    };
+
+    Ok(match dto.state.as_str() {
+        "active" => RunState::Active {
+            phase: dto
+                .phase
+                .as_deref()
+                .and_then(ActivePhase::parse)
+                .ok_or_else(|| match dto.phase.as_deref() {
+                    Some(label) => format!("unknown active phase `{label}`"),
+                    None => "missing active phase".to_owned(),
+                })?,
+        },
+        "succeeded" => RunState::Succeeded {
+            ended_at: ended()?,
+            summary: dto.summary.clone(),
+        },
+        "completed_with_hook_error" => RunState::CompletedWithHookError {
+            ended_at: ended()?,
+            summary: dto.summary.clone(),
+            hook_error: dto
+                .error
+                .clone()
+                .ok_or_else(|| "missing hook error".to_owned())?,
+        },
+        "failed" => RunState::Failed {
+            ended_at: ended()?,
+            phase: failure_phase()?,
+            error: dto.error.clone().unwrap_or_default(),
+        },
+        "timed_out" => RunState::TimedOut {
+            ended_at: ended()?,
+            phase: failure_phase()?,
+        },
+        "interrupted" => RunState::Interrupted { ended_at: ended()? },
+        "cancelled" => RunState::Cancelled { ended_at: ended()? },
+        other => return Err(format!("unknown state `{other}`")),
+    })
+}
+
+impl TryFrom<&AuditDto> for TriggerAudit {
+    type Error = DtoError;
+
+    fn try_from(dto: &AuditDto) -> Result<Self, Self::Error> {
+        let context = |message: String| {
+            DtoError(format!(
+                "trigger audit of `{}` by `{}`: {message}",
+                dto.resource_key, dto.playbook
+            ))
+        };
+        let resource_key = dto
+            .resource_key
+            .parse::<ResourceKey>()
+            .map_err(|error| context(error.to_string()))?;
+        let state_fingerprint = StateFingerprint::new(&dto.state_fingerprint)
+            .map_err(|error| context(error.to_string()))?;
+        let run_id = dto
+            .run_id
+            .as_deref()
+            .map(RunId::new)
+            .transpose()
+            .map_err(|error| context(error.to_string()))?;
+
+        Ok(TriggerAudit::new(
+            dto.playbook.clone(),
+            resource_key,
+            state_fingerprint,
+            dto.evaluated_at,
+            dto.decision.clone(),
+            run_id,
+        ))
+    }
+}
+
+impl TryFrom<&CorrelationDto> for Correlation {
+    type Error = DtoError;
+
+    fn try_from(dto: &CorrelationDto) -> Result<Self, Self::Error> {
+        let from = dto
+            .from
+            .parse::<ResourceKey>()
+            .map_err(|error| DtoError(format!("correlation source `{}`: {error}", dto.from)))?;
+        let to = dto
+            .to
+            .parse::<ResourceKey>()
+            .map_err(|error| DtoError(format!("correlation target `{}`: {error}", dto.to)))?;
+        Ok(Correlation::new(from, to))
+    }
+}
+
+/// Why a JSON payload from the Daemon is not a valid domain value.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("invalid daemon payload: {0}")]
+pub struct DtoError(String);
+
 /// Standard JSON error envelope returned by the HTTP API on 4xx/5xx responses.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiErrorResponse {
@@ -283,6 +438,66 @@ mod tests {
         assert_eq!(timed_out.phase.as_deref(), Some("hook_before"));
         assert_eq!(timed_out.summary, None);
         assert_eq!(timed_out.error, None);
+    }
+
+    #[test]
+    fn run_dto_round_trips_through_the_domain() {
+        let original = run(
+            "run-ok",
+            RunState::Succeeded {
+                ended_at: 200,
+                summary: Some("done".to_owned()),
+            },
+        );
+        let dto = RunDto::from(&original);
+        assert_eq!(Run::try_from(&dto).unwrap(), original);
+
+        let failed = run(
+            "run-failed",
+            RunState::Failed {
+                ended_at: 220,
+                phase: FailurePhase::Runner,
+                error: "boom".to_owned(),
+            },
+        );
+        let dto = RunDto::from(&failed);
+        assert_eq!(Run::try_from(&dto).unwrap(), failed);
+    }
+
+    #[test]
+    fn a_run_dto_with_an_unknown_state_is_rejected() {
+        let mut dto = RunDto::from(&run(
+            "run-1",
+            RunState::Succeeded {
+                ended_at: 200,
+                summary: None,
+            },
+        ));
+        dto.state = "exploded".to_owned();
+
+        let error = Run::try_from(&dto).unwrap_err();
+        assert!(error.to_string().contains("exploded"), "{error}");
+    }
+
+    #[test]
+    fn audit_and_correlation_dtos_round_trip_through_the_domain() {
+        let audit = TriggerAudit::new(
+            "deploy",
+            ResourceKey::jira("SAM-1").unwrap(),
+            StateFingerprint::new("fp-1").unwrap(),
+            100,
+            TriggerDecision::Fire { attempt: 1 },
+            Some(RunId::new("run-1").unwrap()),
+        );
+        let dto = AuditDto::from(&audit);
+        assert_eq!(TriggerAudit::try_from(&dto).unwrap(), audit);
+
+        let correlation = Correlation::new(
+            ResourceKey::jira("SAM-1").unwrap(),
+            ResourceKey::gitlab_mr("group/project", 7).unwrap(),
+        );
+        let dto = CorrelationDto::from(&correlation);
+        assert_eq!(Correlation::try_from(&dto).unwrap(), correlation);
     }
 
     #[test]

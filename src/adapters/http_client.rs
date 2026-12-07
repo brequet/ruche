@@ -13,7 +13,7 @@ use thiserror::Error;
 use crate::adapters::api::{
     ApiErrorResponse, AuditDto, AuditsQuery, CORRELATIONS_PATH, CorrelationDto,
     CreateCorrelationRequest, HEALTH_PATH, HealthResponse, RUCHE_URL_ENV, RUNS_PATH, RunDto,
-    default_ruche_url,
+    STATE_PATH, StateResponse, default_ruche_url,
 };
 use crate::domain::{ResourceKey, RunId};
 
@@ -90,6 +90,17 @@ impl HttpClient {
     /// with an error or an unexpected body.
     pub fn health(&self) -> Result<HealthResponse, HttpClientError> {
         let response = self.send(self.client.get(self.route(HEALTH_PATH)))?;
+        self.decode(response)
+    }
+
+    /// Read the Daemon's state directory and execution slot (`GET /api/state`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HttpClientError`] when the Daemon is unreachable or answers
+    /// with an error or an unexpected body.
+    pub fn state(&self) -> Result<StateResponse, HttpClientError> {
+        let response = self.send(self.client.get(self.route(STATE_PATH)))?;
         self.decode(response)
     }
 
@@ -342,6 +353,20 @@ mod tests {
 
         let health = client.health().expect("health response");
         assert_eq!(health.status, "ok");
+        handle.join().expect("join mock Daemon");
+    }
+
+    #[test]
+    fn parses_the_state_payload() {
+        let (url, handle) = mock_daemon(
+            "200 OK",
+            r#"{"state_dir":"/tmp/ruche/.ruche","active_run":true}"#,
+        );
+        let client = HttpClient::new(url).expect("build client");
+
+        let state = client.state().expect("state response");
+        assert_eq!(state.state_dir, "/tmp/ruche/.ruche");
+        assert!(state.active_run);
         handle.join().expect("join mock Daemon");
     }
 

@@ -44,7 +44,7 @@ pub fn preview_candidates<S, C>(
     show_prompt: bool,
 ) -> Result<Vec<CandidatePreview>, StoreError>
 where
-    S: StorePort,
+    S: StorePort + ?Sized,
     C: Clock,
 {
     let policy = TriggerPolicy::for_playbook(playbook, config);

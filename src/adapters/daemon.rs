@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 #[cfg(test)]
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -183,6 +183,7 @@ impl ActiveCycle {
 pub struct RunningDaemon {
     base_url: String,
     port: u16,
+    state_dir: PathBuf,
     store: SharedStore<SqliteStore>,
     config: Config,
     playbooks: Vec<Playbook>,
@@ -223,7 +224,18 @@ impl RunningDaemon {
         let playbooks = loader::load_playbooks(&options.playbooks_dir)?;
 
         let lock = RucheLock::acquire(&options.state_dir)?;
-        let mut store = SqliteStore::open(&options.state_dir)?;
+        // `ruche preview` verifies it is looking at the same state directory as
+        // the live Daemon, so both sides compare canonical paths.
+        let state_dir = options.state_dir.canonicalize().map_err(|error| {
+            daemon_error(
+                format!(
+                    "cannot canonicalize the state directory `{}`",
+                    options.state_dir.display()
+                ),
+                error,
+            )
+        })?;
+        let mut store = SqliteStore::open(&state_dir)?;
         recover_on_startup(&mut store, SystemClock.now_secs())?;
         let store: SharedStore<SqliteStore> = Arc::new(Mutex::new(store));
 
@@ -260,7 +272,7 @@ impl RunningDaemon {
             playbooks: polled,
             store: Arc::clone(&store),
             config: config.clone(),
-            state_dir: options.state_dir.clone(),
+            state_dir: state_dir.clone(),
             ruche_url: base_url.clone(),
             active: Arc::clone(&active),
             execution_factory,
@@ -271,6 +283,7 @@ impl RunningDaemon {
         let failure: Arc<Mutex<Option<DaemonError>>> = Arc::new(Mutex::new(None));
         let thread_failure = Arc::clone(&failure);
         let router_store = Arc::clone(&store);
+        let router_state_dir = state_dir.clone();
 
         let join = std::thread::Builder::new()
             .name("ruche-daemon".to_owned())
@@ -306,8 +319,11 @@ impl RunningDaemon {
                     });
 
                     let poller = tokio::spawn(poller.run(stop_rx.clone()));
-                    let http = axum::serve(listener, crate::adapters::http::router(router_store))
-                        .with_graceful_shutdown(wait_for_stop(stop_rx));
+                    let http = axum::serve(
+                        listener,
+                        crate::adapters::http::router(router_store, router_state_dir),
+                    )
+                    .with_graceful_shutdown(wait_for_stop(stop_rx));
                     let result = http
                         .await
                         .map_err(|error| daemon_error("the daemon HTTP listener failed", error));
@@ -335,6 +351,7 @@ impl RunningDaemon {
         Ok(Self {
             base_url,
             port: bound_port,
+            state_dir,
             store,
             config,
             playbooks,
@@ -354,6 +371,11 @@ impl RunningDaemon {
     /// The TCP port the Daemon actually bound.
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// The canonical path of the `.ruche/` directory the Daemon owns.
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
     }
 
     /// A handle to the Daemon's SQLite store.
@@ -1144,6 +1166,48 @@ echo tick
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn the_state_endpoint_reports_the_canonical_directory_and_active_run() {
+        use crate::adapters::http_client::HttpClient;
+
+        let directory = TempDir::new();
+        write_config(&directory, CONFIG);
+        write_playbook(&directory, "review.md", GITLAB_PLAYBOOK);
+        fs::create_dir_all(directory.path.join("nested")).unwrap();
+        let state_dir = directory.path.join("nested").join("..").join(".ruche");
+        let daemon = RunningDaemon::start(ServeOptions {
+            config_path: directory.path.join("config.yaml"),
+            playbooks_dir: directory.path.join("playbooks"),
+            state_dir,
+            port: 0,
+        })
+        .unwrap();
+
+        let expected = fs::canonicalize(directory.path.join(".ruche")).unwrap();
+        assert_eq!(daemon.state_dir(), expected);
+
+        let client = HttpClient::new(daemon.base_url()).unwrap();
+        let state = client.state().unwrap();
+        assert_eq!(Path::new(&state.state_dir), expected);
+        assert!(!state.active_run);
+
+        {
+            let store = daemon.store();
+            store
+                .lock()
+                .unwrap()
+                .save_run(&active_run("run-active"))
+                .unwrap();
+        }
+        let state = client.state().unwrap();
+        assert!(
+            state.active_run,
+            "the endpoint must report the seeded active Run"
+        );
+
+        daemon.shutdown().unwrap();
     }
 
     #[test]

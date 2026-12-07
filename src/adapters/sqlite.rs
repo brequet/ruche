@@ -159,6 +159,32 @@ impl SqliteStore {
         connection.pragma_update(None, "query_only", true)?;
         Ok(Self { connection })
     }
+
+    /// Open one database file read-only *without* `immutable=1`.
+    ///
+    /// This is the read-only mode for a private copy of a live `.ruche/`
+    /// snapshot: SQLite must still consult the copied `-wal` and `-shm`
+    /// sidecars, which an immutable connection ignores. `query_only` keeps the
+    /// copy unchanged as well.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteStoreError::Open`] when the database cannot be opened
+    /// read-only, and [`SqliteStoreError::Database`] when a connection pragma
+    /// fails.
+    pub fn open_snapshot(database: &Path) -> Result<Self, SqliteStoreError> {
+        let connection = Connection::open_with_flags(
+            database,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|source| SqliteStoreError::Open {
+            path: database.to_path_buf(),
+            source,
+        })?;
+        connection.pragma_update(None, "busy_timeout", BUSY_TIMEOUT_MS)?;
+        connection.pragma_update(None, "query_only", true)?;
+        Ok(Self { connection })
+    }
 }
 
 /// The read-only SQLite URI of `path`, with `immutable=1`.

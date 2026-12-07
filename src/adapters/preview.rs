@@ -1,15 +1,25 @@
 //! `ruche preview`: poll Sources once and print trigger decisions.
 //!
 //! The command is read-only by construction: it never starts a Run, never runs
-//! a hook, never writes SQLite and never requires the Daemon. Historical Runs
-//! are read from an immutable snapshot of `.ruche/ruche.sqlite3`; when the file
-//! is absent, decisions use empty history.
+//! a hook, never writes SQLite and never mutates the selected state directory.
+//!
+//! When `$RUCHE_URL` answers `GET /api/state` with the canonical selected
+//! directory, historical Runs come from the live Daemon over HTTP. Otherwise
+//! preview reads an offline snapshot: committed WAL data is copied to a private
+//! temporary directory before SQLite opens it, and an absent database means
+//! explicit empty history. A reachable Daemon that cannot prove which directory
+//! it owns is an error, as is an existing database that cannot be read.
 
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use thiserror::Error;
 
+use crate::adapters::api_store::ApiStore;
+use crate::adapters::http_client::{HttpClient, HttpClientError};
 use crate::adapters::loader::{self, LoadError, SystemClock};
 use crate::adapters::sources::{SourceRegistry, configured_registry};
 use crate::adapters::sqlite::{DATABASE_FILE, SqliteStore, SqliteStoreError};
@@ -60,7 +70,7 @@ pub fn run(options: PreviewOptions) -> Result<(), PreviewError> {
         if let Err(error) = report_playbook(
             &registry,
             &config,
-            &history.store,
+            history.store.as_ref(),
             clock.as_ref(),
             playbook,
             options.show_prompt,
@@ -83,7 +93,7 @@ pub fn run(options: PreviewOptions) -> Result<(), PreviewError> {
 fn report_playbook(
     registry: &SourceRegistry,
     config: &Config,
-    history: &SqliteStore,
+    history: &dyn StorePort,
     clock: &SystemClock,
     playbook: &Playbook,
     show_prompt: bool,
@@ -130,59 +140,282 @@ fn report_playbook(
 
 /// Historical Runs, read from `.ruche/` without touching it.
 ///
-/// The store is always present: an absent or unreadable database falls back to
-/// an in-memory store holding empty history, so opening it creates nothing.
+/// An absent database is explicit empty history. An existing database that
+/// cannot be read is an error: guessing with empty history could print `FIRE`
+/// for a Run the Daemon already recorded.
 struct History {
-    store: SqliteStore,
+    /// Declared before `snapshot` so SQLite closes the copy before the
+    /// private directory is removed.
+    store: Box<dyn StorePort>,
     description: String,
+    _snapshot: Option<Snapshot>,
 }
 
 impl History {
-    /// Open an immutable snapshot, or fall back to empty history with a reason.
+    /// Open history read-only, or fall back to empty history only when absent.
     fn open(state_dir: &Path) -> Result<Self, PreviewError> {
         let path = state_dir.join(DATABASE_FILE);
-        if !path.is_file() {
-            return Self::empty(format!(
-                "empty (`{}` does not exist; preview created nothing)",
-                path.display()
-            ));
+        if let Some((store, description)) = daemon_history(state_dir)? {
+            return Ok(Self {
+                store: Box::new(store),
+                description,
+                _snapshot: None,
+            });
+        }
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) => {
+                let is_file = if metadata.file_type().is_symlink() {
+                    fs::metadata(&path)
+                        .map(|target| target.is_file())
+                        .map_err(|error| {
+                            history_error(
+                                &path,
+                                format!("its symlink target cannot be read: {error}"),
+                            )
+                        })?
+                } else {
+                    metadata.is_file()
+                };
+                if !is_file {
+                    return Err(history_error(
+                        &path,
+                        "it exists but is not a regular file".to_owned(),
+                    ));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Self::empty(format!(
+                    "empty (`{}` does not exist; preview created nothing)",
+                    path.display()
+                ));
+            }
+            Err(error) => {
+                return Err(history_error(
+                    &path,
+                    format!("its metadata cannot be read: {error}"),
+                ));
+            }
         }
 
-        let wal_pending = state_dir.join(format!("{DATABASE_FILE}-wal")).is_file();
-        match SqliteStore::open_read_only(state_dir) {
-            Ok(store) => match store.list_runs(None, None) {
-                Ok(runs) => {
-                    let mut description = format!(
-                        "read-only `{}` ({} stored Run(s))",
-                        path.display(),
-                        runs.len()
-                    );
-                    if wal_pending {
-                        description.push_str(
-                            "; WAL sidecar ignored, so uncheckpointed Runs may be missing",
-                        );
-                    }
-                    Ok(Self { store, description })
-                }
-                Err(error) => Self::unreadable(&path, error),
-            },
-            Err(error) => Self::unreadable(&path, error),
+        if state_dir.join(format!("{DATABASE_FILE}-wal")).is_file() {
+            return Self::open_wal_snapshot(state_dir, &path);
         }
+
+        let store = SqliteStore::open_read_only(state_dir).map_err(|error| {
+            history_error(&path, format!("it cannot be opened read-only: {error}"))
+        })?;
+        let runs = store
+            .list_runs(None, None)
+            .map_err(|error| history_error(&path, format!("it cannot be decoded: {error}")))?;
+        Ok(Self {
+            description: format!(
+                "read-only `{}` ({} stored Run(s))",
+                path.display(),
+                runs.len()
+            ),
+            store: Box::new(store),
+            _snapshot: None,
+        })
+    }
+
+    /// Copy the database and its WAL sidecars, then read the private copy.
+    ///
+    /// Opening the selected directory directly would checkpoint it, so preview
+    /// never does. The copy lives in a private temporary directory that is
+    /// removed when the report ends.
+    fn open_wal_snapshot(state_dir: &Path, path: &Path) -> Result<Self, PreviewError> {
+        let snapshot = Snapshot::copy(state_dir)?;
+        let database = snapshot.database();
+        let store = SqliteStore::open_snapshot(&database).map_err(|error| {
+            history_error(
+                path,
+                format!(
+                    "its WAL snapshot `{}` cannot be opened read-only: {error}",
+                    database.display()
+                ),
+            )
+        })?;
+        let runs = store.list_runs(None, None).map_err(|error| {
+            history_error(
+                path,
+                format!(
+                    "its WAL snapshot `{}` cannot be decoded: {error}",
+                    database.display()
+                ),
+            )
+        })?;
+        Ok(Self {
+            description: format!(
+                "read-only WAL snapshot of `{}` ({} stored Run(s); uncheckpointed commits included)",
+                path.display(),
+                runs.len()
+            ),
+            store: Box::new(store),
+            _snapshot: Some(snapshot),
+        })
     }
 
     /// Empty history backed by an in-memory database: no file is touched.
     fn empty(description: String) -> Result<Self, PreviewError> {
         Ok(Self {
-            store: SqliteStore::in_memory()?,
+            store: Box::new(SqliteStore::in_memory()?),
             description,
+            _snapshot: None,
         })
     }
+}
 
-    fn unreadable(path: &Path, error: impl std::fmt::Display) -> Result<Self, PreviewError> {
-        Self::empty(format!(
-            "empty (`{}` could not be read read-only: {error})",
-            path.display()
-        ))
+/// A private copy of one database and its WAL sidecars.
+struct Snapshot {
+    directory: PathBuf,
+}
+
+impl Snapshot {
+    /// Copy `ruche.sqlite3`, `-wal` and, when present, `-shm` into a fresh
+    /// private directory under the system temporary directory.
+    fn copy(state_dir: &Path) -> Result<Self, PreviewError> {
+        let database = state_dir.join(DATABASE_FILE);
+        let directory = create_private_directory().map_err(|error| {
+            history_error(
+                &database,
+                format!("a private snapshot directory cannot be created: {error}"),
+            )
+        })?;
+        let snapshot = Self { directory };
+
+        snapshot.copy_file(&database, DATABASE_FILE)?;
+        for suffix in ["-wal", "-shm"] {
+            let name = format!("{DATABASE_FILE}{suffix}");
+            let source = state_dir.join(&name);
+            if source.is_file() {
+                snapshot.copy_file(&source, &name)?;
+            }
+        }
+        Ok(snapshot)
+    }
+
+    fn copy_file(&self, source: &Path, name: &str) -> Result<(), PreviewError> {
+        let target = self.directory.join(name);
+        fs::copy(source, &target).map_err(|error| {
+            history_error(
+                source,
+                format!(
+                    "it cannot be copied to the private snapshot `{}`: {error}",
+                    target.display()
+                ),
+            )
+        })?;
+        Ok(())
+    }
+
+    fn database(&self) -> PathBuf {
+        self.directory.join(DATABASE_FILE)
+    }
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.directory);
+    }
+}
+
+/// Create a fresh directory only its owner can read, retrying on a name
+/// collision.
+fn create_private_directory() -> io::Result<PathBuf> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    let builder = private_directory_builder();
+
+    for _ in 0..16 {
+        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("ruche-preview-{}-{sequence}", std::process::id()));
+        match builder.create(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "no unique preview snapshot directory is available",
+    ))
+}
+
+#[cfg(unix)]
+fn private_directory_builder() -> fs::DirBuilder {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700);
+    builder
+}
+
+#[cfg(not(unix))]
+fn private_directory_builder() -> fs::DirBuilder {
+    fs::DirBuilder::new()
+}
+
+/// Read history from a Daemon, but only when it owns the selected directory.
+///
+/// `Ok(None)` means the Daemon is unreachable or serves another state
+/// directory: the caller then reads the selected directory offline. A
+/// reachable Daemon that cannot prove which directory it owns is an error, not
+/// a reason to guess from a possibly stale snapshot.
+fn daemon_history(state_dir: &Path) -> Result<Option<(ApiStore, String)>, PreviewError> {
+    let client = HttpClient::from_env().map_err(|error| PreviewError::DaemonState {
+        url: crate::adapters::api::default_ruche_url(),
+        reason: error.to_string(),
+    })?;
+
+    let state = match client.state() {
+        Ok(state) => state,
+        Err(HttpClientError::Unreachable { .. }) => return Ok(None),
+        Err(error) => {
+            return Err(PreviewError::DaemonState {
+                url: client.base_url().to_owned(),
+                reason: error.to_string(),
+            });
+        }
+    };
+
+    let reported = state.state_dir.trim();
+    if reported.is_empty() || Path::new(reported).is_relative() {
+        return Err(PreviewError::DaemonState {
+            url: client.base_url().to_owned(),
+            reason: format!(
+                "it reported a non-canonical state directory `{}`",
+                state.state_dir
+            ),
+        });
+    }
+
+    let selected = match fs::canonicalize(state_dir) {
+        Ok(path) => path,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(PreviewError::DaemonState {
+                url: client.base_url().to_owned(),
+                reason: format!(
+                    "cannot canonicalize the selected state directory `{}`: {error}",
+                    state_dir.display()
+                ),
+            });
+        }
+    };
+
+    if selected != Path::new(reported) {
+        return Ok(None);
+    }
+
+    let description = format!("daemon `{}` (`{reported}`)", client.base_url());
+    Ok(Some((ApiStore::new(client, state.active_run), description)))
+}
+
+fn history_error(path: &Path, reason: String) -> PreviewError {
+    PreviewError::History {
+        path: path.to_path_buf(),
+        reason,
     }
 }
 
@@ -243,6 +476,22 @@ pub enum PreviewError {
     /// Historical Runs could not be read during the report.
     #[error(transparent)]
     Store(#[from] StoreError),
+    /// An existing state directory cannot provide trustworthy history.
+    #[error("cannot read the history of `{path}`: {reason}")]
+    History {
+        /// Database that could not be read.
+        path: PathBuf,
+        /// Why it could not be read.
+        reason: String,
+    },
+    /// A reachable Daemon did not prove which state directory it owns.
+    #[error("cannot verify the daemon at `{url}`: {reason}")]
+    DaemonState {
+        /// Daemon base URL.
+        url: String,
+        /// Why its state could not be verified.
+        reason: String,
+    },
     /// The selection contained no Playbook.
     #[error("no Playbook found in the given paths")]
     NoPlaybooks,
