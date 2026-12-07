@@ -32,8 +32,18 @@ use ruche::domain::{
     Candidate, Config, ResourceKey, RunId, RunState, StateFingerprint, TriggerDecision,
 };
 
+#[cfg(unix)]
 const CONFIG: &str = r#"identity:
   persona: ruche-bot
+limits:
+  default_shell: sh
+"#;
+
+#[cfg(windows)]
+const CONFIG: &str = r#"identity:
+  persona: ruche-bot
+limits:
+  default_shell: powershell.exe
 "#;
 
 /// A Harness the `runner: shell` cycle must never reach.
@@ -103,6 +113,7 @@ impl Clock for FakeClock {
 
 /// The Playbook under test: a shell body whose `after_success` hook links the
 /// current resource to a merge request through the live Daemon HTTP API.
+#[cfg(unix)]
 fn deploy_ticket_playbook(binary: &str) -> String {
     format!(
         r#"---
@@ -117,6 +128,25 @@ hooks:
     "{binary}" link "gitlab:mr:group/project!42"
 ---
 echo "deployed $EVENT_KEY"
+"#
+    )
+}
+
+#[cfg(windows)]
+fn deploy_ticket_playbook(binary: &str) -> String {
+    format!(
+        r#"---
+name: deploy-ticket
+runner: shell
+on:
+  - source: jira
+    jql: "project = SAM AND status = Done"
+max_attempts: 2
+hooks:
+  after_success: |
+    & "{binary}" link "gitlab:mr:group/project!42"
+---
+Write-Output "deployed $env:EVENT_KEY"
 "#
     )
 }

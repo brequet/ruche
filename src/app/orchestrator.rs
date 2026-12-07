@@ -1284,6 +1284,14 @@ mod tests {
         }
     }
 
+    /// The rendered path of the Run-1 Workspace on the current platform.
+    fn workspace_text() -> String {
+        Path::new("/tmp/ruche/runs")
+            .join("run-1")
+            .to_string_lossy()
+            .into_owned()
+    }
+
     // --- lifecycle -------------------------------------------------------
 
     #[test]
@@ -1342,7 +1350,7 @@ mod tests {
             shell.scripts,
             vec!["./before.sh", BODY, "./after_success.sh"]
         );
-        assert_eq!(shell.workspaces[0], "/tmp/ruche/runs/run-1");
+        assert_eq!(shell.workspaces[0], workspace_text());
 
         assert_eq!(store.audits.len(), 1);
         let audit = &store.audits[0];
@@ -2172,13 +2180,9 @@ mod tests {
         assert_eq!(execution.envs[0]["EVENT_KEY"], "SAM-123");
 
         assert_eq!(shell.scripts, vec!["./before.sh", "./after_success.sh"]);
-        assert!(
-            shell
-                .workspaces
-                .iter()
-                .all(|workspace| workspace == "/tmp/ruche/runs/run-1")
-        );
-        assert_eq!(execution.workspaces, vec!["/tmp/ruche/runs/run-1"]);
+        let workspace = workspace_text();
+        assert!(shell.workspaces.iter().all(|actual| actual == &workspace));
+        assert_eq!(execution.workspaces, vec![workspace]);
         assert_eq!(shell.timeouts, vec![30, 30]);
 
         let stored = store.runs.first().expect("the run must be persisted");
@@ -2644,8 +2648,8 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(shell.workspaces, vec!["/tmp/ruche/runs/run-1"]);
-        assert_eq!(execution.workspaces, vec!["/tmp/ruche/runs/run-1"]);
+        assert_eq!(shell.workspaces, vec![workspace_text()]);
+        assert_eq!(execution.workspaces, vec![workspace_text()]);
         assert_eq!(
             transitions(&store),
             vec![
@@ -2762,14 +2766,15 @@ mod tests {
 
         // One prepare, before the `before` hook, for both runners; the shell
         // body is the only step the runners do not share.
+        let prepare = format!("prepare:{}", workspace_text());
         assert_eq!(
             shell_calls.first().map(String::as_str),
-            Some("prepare:/tmp/ruche/runs/run-1")
+            Some(prepare.as_str())
         );
         assert_eq!(
             shell_calls,
             vec![
-                "prepare:/tmp/ruche/runs/run-1".to_owned(),
+                prepare.clone(),
                 "run:./before.sh".to_owned(),
                 format!("run:{BODY}"),
                 "run:./after_success.sh".to_owned(),
@@ -2778,9 +2783,9 @@ mod tests {
         assert_eq!(
             shell.calls,
             vec![
-                "prepare:/tmp/ruche/runs/run-1",
-                "run:./before.sh",
-                "run:./after_success.sh",
+                prepare,
+                "run:./before.sh".to_owned(),
+                "run:./after_success.sh".to_owned(),
             ]
         );
     }
