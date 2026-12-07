@@ -51,3 +51,8 @@ limits:
   max_runs_per_resource: 10
   default_timeout_opencode: 1h
   default_timeout_shell: 5m
+  # Shell steps run as `<default_shell> -c <script>`. The default is `sh`,
+  # which exists on Unix. On Windows set this to an installed interpreter such
+  # as `powershell.exe` (or `pwsh` for PowerShell 7) and write hooks and
+  # `runner: shell` bodies in that interpreter's syntax.
+  # default_shell: powershell.exe
