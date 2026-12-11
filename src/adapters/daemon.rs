@@ -1553,48 +1553,68 @@ echo tick
     }
 
     #[test]
-    fn jira_is_polled_no_faster_than_its_interval() {
-        let playbook = parsed_playbook(JIRA_PLAYBOOK);
-        let mut schedule = PollSchedule::new();
-        let interval = |source: &str| (source == "jira").then(|| DurationSpec::from_secs(60));
+    fn each_source_is_polled_no_faster_than_its_interval() {
+        let cases = [
+            (
+                "jira",
+                parsed_playbook(JIRA_PLAYBOOK),
+                "jira",
+                DurationSpec::from_secs(60),
+                1_000,
+                1_059,
+                1_060,
+            ),
+            (
+                "gitlab",
+                parsed_playbook(GITLAB_PLAYBOOK),
+                "gitlab.mr",
+                DurationSpec::from_secs(30),
+                1_000,
+                1_029,
+                1_030,
+            ),
+            (
+                "cron",
+                parsed_playbook(CRON_PLAYBOOK),
+                "cron",
+                crate::adapters::sources::cron::CRON_POLL_INTERVAL,
+                500,
+                500,
+                501,
+            ),
+        ];
 
-        assert_eq!(schedule.due_triggers(&playbook, 1_000, interval).len(), 1);
-        schedule.mark_polled("jira", 1_000);
-        assert!(
-            schedule.due_triggers(&playbook, 1_059, interval).is_empty(),
-            "59 s after the last poll, Jira is still cooling down"
-        );
-        assert_eq!(schedule.due_triggers(&playbook, 1_060, interval).len(), 1);
-        schedule.mark_polled("jira", 1_060);
-        assert!(schedule.due_triggers(&playbook, 1_119, interval).is_empty());
-        assert_eq!(schedule.due_triggers(&playbook, 1_120, interval).len(), 1);
-    }
+        for (name, playbook, source, duration, start, early, due) in cases {
+            let interval = |actual: &str| (actual == source).then_some(duration);
+            let seconds = duration.as_secs();
+            let mut schedule = PollSchedule::new();
 
-    #[test]
-    fn gitlab_is_polled_no_faster_than_its_interval() {
-        let playbook = parsed_playbook(GITLAB_PLAYBOOK);
-        let mut schedule = PollSchedule::new();
-        let interval = |source: &str| (source == "gitlab.mr").then(|| DurationSpec::from_secs(30));
+            assert_eq!(
+                schedule.due_triggers(&playbook, start, interval).len(),
+                1,
+                "{name} must poll immediately"
+            );
+            schedule.mark_polled(source, start);
+            assert!(
+                schedule.due_triggers(&playbook, early, interval).is_empty(),
+                "{name} must still be cooling down before {seconds} s have elapsed"
+            );
+            assert_eq!(schedule.due_triggers(&playbook, due, interval).len(), 1);
 
-        assert_eq!(schedule.due_triggers(&playbook, 1_000, interval).len(), 1);
-        schedule.mark_polled("gitlab.mr", 1_000);
-        assert!(schedule.due_triggers(&playbook, 1_029, interval).is_empty());
-        assert_eq!(schedule.due_triggers(&playbook, 1_030, interval).len(), 1);
-    }
-
-    #[test]
-    fn cron_is_due_every_second() {
-        let playbook = parsed_playbook(CRON_PLAYBOOK);
-        let mut schedule = PollSchedule::new();
-        let interval = |_: &str| Some(crate::adapters::sources::cron::CRON_POLL_INTERVAL);
-
-        assert_eq!(schedule.due_triggers(&playbook, 500, interval).len(), 1);
-        schedule.mark_polled("cron", 500);
-        assert!(
-            schedule.due_triggers(&playbook, 500, interval).is_empty(),
-            "two ticks in the same second must not poll cron twice"
-        );
-        assert_eq!(schedule.due_triggers(&playbook, 501, interval).len(), 1);
+            schedule.mark_polled(source, due);
+            assert!(
+                schedule
+                    .due_triggers(&playbook, due + seconds - 1, interval)
+                    .is_empty(),
+                "{name} must cool down again after the next poll"
+            );
+            assert_eq!(
+                schedule
+                    .due_triggers(&playbook, due + seconds, interval)
+                    .len(),
+                1
+            );
+        }
     }
 
     #[test]

@@ -1538,77 +1538,58 @@ mod tests {
     }
 
     #[test]
-    fn the_read_only_uri_encodes_every_uri_metacharacter() {
-        let uri = immutable_uri(Path::new("/tmp/odd ?#%\\ dir/ruche.sqlite3"));
+    fn the_read_only_uri_preserves_path_structure() {
+        let cases = [
+            (
+                "/tmp/odd ?#%\\ dir/ruche.sqlite3",
+                "file:/tmp/odd%20%3F%23%25%5C%20dir/ruche.sqlite3?immutable=1",
+            ),
+            (
+                "//tmp/ruche/ruche.sqlite3",
+                "file:/%2Ftmp/ruche/ruche.sqlite3?immutable=1",
+            ),
+        ];
 
-        assert_eq!(
-            uri,
-            "file:/tmp/odd%20%3F%23%25%5C%20dir/ruche.sqlite3?immutable=1"
-        );
-    }
-
-    #[test]
-    fn the_read_only_uri_does_not_create_a_uri_authority_from_a_double_slash() {
-        let uri = immutable_uri(Path::new("//tmp/ruche/ruche.sqlite3"));
-
-        assert_eq!(uri, "file:/%2Ftmp/ruche/ruche.sqlite3?immutable=1");
+        for (path, expected) in cases {
+            assert_eq!(immutable_uri(Path::new(path)), expected, "path: {path}");
+        }
     }
 
     #[cfg(unix)]
     #[test]
-    fn a_read_only_snapshot_accepts_a_double_slash_path() {
+    fn read_only_snapshots_accept_uri_sensitive_paths() {
         let directory = TempDir::new();
-        {
-            let mut store = SqliteStore::open(&directory.path).unwrap();
-            store
-                .save_run(&simple(
-                    "run-1",
-                    RunState::Succeeded {
-                        ended_at: 110,
-                        summary: Some("done".to_owned()),
-                    },
-                ))
-                .unwrap();
-        }
-
         // POSIX treats a leading `//` like `/`; SQLite must not read it as a
         // URI authority.
         let double_slash = PathBuf::from(format!("/{}", directory.path.display()));
-        let store = SqliteStore::open_read_only(&double_slash).unwrap();
+        let paths = [double_slash, directory.path.join("odd ? # % \\ state")];
 
-        assert_eq!(store.list_runs(None, None).unwrap().len(), 1);
-    }
+        for path in paths {
+            {
+                let mut store = SqliteStore::open(&path).unwrap();
+                store
+                    .save_run(&simple(
+                        "run-1",
+                        RunState::Succeeded {
+                            ended_at: 110,
+                            summary: Some("done".to_owned()),
+                        },
+                    ))
+                    .unwrap();
+            }
 
-    #[cfg(unix)]
-    #[test]
-    fn a_read_only_snapshot_handles_uri_metacharacters_in_the_path() {
-        let temp = TempDir::new();
-        let directory = temp.path.join("odd ? # % \\ state");
-        fs::create_dir_all(&directory).unwrap();
-        {
-            let mut store = SqliteStore::open(&directory).unwrap();
-            store
-                .save_run(&simple(
-                    "run-1",
-                    RunState::Succeeded {
-                        ended_at: 110,
-                        summary: Some("done".to_owned()),
-                    },
-                ))
-                .unwrap();
+            let before = snapshot(&path);
+            {
+                let store = SqliteStore::open_read_only(&path).unwrap();
+                assert_eq!(store.list_runs(None, None).unwrap().len(), 1);
+                assert!(!store.has_active_run().unwrap());
+            }
+            assert_eq!(
+                snapshot(&path),
+                before,
+                "a read-only open must not create sidecars or touch the database"
+            );
         }
-
-        let before = snapshot(&directory);
-        {
-            let store = SqliteStore::open_read_only(&directory).unwrap();
-            assert_eq!(store.list_runs(None, None).unwrap().len(), 1);
-            assert!(!store.has_active_run().unwrap());
-        }
-        assert_eq!(
-            snapshot(&directory),
-            before,
-            "a read-only open must not create sidecars or touch the database"
-        );
     }
 
     #[test]

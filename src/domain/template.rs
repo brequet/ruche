@@ -254,33 +254,34 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unclosed_placeholders() {
-        assert_eq!(
-            check_placeholders("hello {{event.title"),
-            Err(TemplateError::Unclosed)
-        );
-        assert_eq!(check_placeholders("{{"), Err(TemplateError::Unclosed));
-    }
+    fn check_and_render_reject_invalid_placeholders() {
+        let cases = [
+            ("hello {{event.title", TemplateError::Unclosed),
+            ("{{", TemplateError::Unclosed),
+            ("{{}}", TemplateError::Empty),
+            ("{{  }}", TemplateError::Empty),
+            ("{{event.title {{persona}}", TemplateError::Nested),
+            ("{{persona {{event.key}}", TemplateError::Nested),
+            (
+                "{{event.body}}",
+                TemplateError::Unknown {
+                    name: "event.body".to_owned(),
+                },
+            ),
+        ];
 
-    #[test]
-    fn rejects_empty_and_nested_placeholders() {
-        assert_eq!(check_placeholders("{{}}"), Err(TemplateError::Empty));
-        assert_eq!(check_placeholders("{{  }}"), Err(TemplateError::Empty));
-        assert_eq!(
-            check_placeholders("{{event.title {{persona}}"),
-            Err(TemplateError::Nested)
-        );
-    }
-
-    #[test]
-    fn rejects_unknown_placeholders() {
-        assert_eq!(
-            check_placeholders("{{event.body}}"),
-            Err(TemplateError::Unknown {
-                name: "event.body".to_owned()
-            })
-        );
-        assert_eq!(check_placeholders("{{ persona }}"), Ok(()));
+        for (body, expected) in cases {
+            assert_eq!(
+                check_placeholders(body),
+                Err(expected.clone()),
+                "check_placeholders rejected the wrong error for {body:?}"
+            );
+            assert_eq!(
+                render(body, &vars()),
+                Err(expected),
+                "render rejected the wrong error for {body:?}"
+            );
+        }
     }
 
     #[test]
@@ -345,6 +346,7 @@ mod tests {
 
     #[test]
     fn accepts_whitespace_inside_braces() {
+        assert_eq!(check_placeholders("{{ persona }}"), Ok(()));
         let body = "Hello {{ persona }} — {{  event.key\t}}!";
         assert_eq!(render_ok(body, &vars()), "Hello reviewer — jira:SAM-123!");
     }
@@ -380,51 +382,31 @@ mod tests {
     }
 
     #[test]
-    fn rejects_missing_candidate_title() {
-        let mut vars = vars();
-        vars.candidate.title = None;
-        assert_eq!(
-            render("{{event.title}}", &vars),
-            Err(TemplateError::MissingValue {
-                name: "event.title".to_owned()
-            })
-        );
-    }
+    fn render_rejects_each_missing_optional_candidate_value() {
+        type ClearValue = fn(&mut TemplateVars);
 
-    #[test]
-    fn rejects_missing_candidate_url() {
-        let mut vars = vars();
-        vars.candidate.url = None;
-        assert_eq!(
-            render("{{event.url}}", &vars),
-            Err(TemplateError::MissingValue {
-                name: "event.url".to_owned()
-            })
-        );
-    }
+        let cases: [(&str, ClearValue); 4] = [
+            ("event.title", |vars| vars.candidate.title = None),
+            ("event.url", |vars| vars.candidate.url = None),
+            ("event.source_branch", |vars| {
+                vars.candidate.source_branch = None
+            }),
+            ("event.target_branch", |vars| {
+                vars.candidate.target_branch = None
+            }),
+        ];
 
-    #[test]
-    fn rejects_missing_candidate_source_branch() {
-        let mut vars = vars();
-        vars.candidate.source_branch = None;
-        assert_eq!(
-            render("{{event.source_branch}}", &vars),
-            Err(TemplateError::MissingValue {
-                name: "event.source_branch".to_owned()
-            })
-        );
-    }
-
-    #[test]
-    fn rejects_missing_candidate_target_branch() {
-        let mut vars = vars();
-        vars.candidate.target_branch = None;
-        assert_eq!(
-            render("{{event.target_branch}}", &vars),
-            Err(TemplateError::MissingValue {
-                name: "event.target_branch".to_owned()
-            })
-        );
+        for (name, clear) in cases {
+            let mut vars = vars();
+            clear(&mut vars);
+            let body = ["{{", name, "}}"].concat();
+            assert_eq!(
+                render(&body, &vars),
+                Err(TemplateError::MissingValue {
+                    name: name.to_owned()
+                })
+            );
+        }
     }
 
     #[test]
@@ -446,39 +428,6 @@ mod tests {
             render("{{context.hydrated}}", &vars),
             Ok("literal {{event.title}} and {{persona}}".to_owned())
         );
-    }
-
-    #[test]
-    fn rejects_unknown_placeholders_when_rendering() {
-        assert_eq!(
-            render("{{event.body}}", &vars()),
-            Err(TemplateError::Unknown {
-                name: "event.body".to_owned()
-            })
-        );
-    }
-
-    #[test]
-    fn rejects_empty_placeholders_when_rendering() {
-        assert_eq!(render("{{}}", &vars()), Err(TemplateError::Empty));
-        assert_eq!(render("{{  }}", &vars()), Err(TemplateError::Empty));
-    }
-
-    #[test]
-    fn rejects_nested_placeholders_when_rendering() {
-        assert_eq!(
-            render("{{persona {{event.key}}", &vars()),
-            Err(TemplateError::Nested)
-        );
-    }
-
-    #[test]
-    fn rejects_unclosed_placeholders_when_rendering() {
-        assert_eq!(
-            render("hello {{event.title", &vars()),
-            Err(TemplateError::Unclosed)
-        );
-        assert_eq!(render("{{", &vars()), Err(TemplateError::Unclosed));
     }
 
     #[test]
