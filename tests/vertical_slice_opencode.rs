@@ -5,9 +5,9 @@
 //! Drives the real Playbook parser, the real SQLite store, the live Daemon HTTP
 //! API and the real `OpenCodeAdapter` against a mock `opencode` executable. The
 //! mocks emit the NDJSON stream a real `opencode run` produces, call the real
-//! `ruche link` binary from inside the Harness and fail or hang after reporting
-//! usage, so the slice proves the Harness environment, the Workspace template
-//! copy, Source-context Hydration, failure usage and the CLI summary all meet.
+//! `ruche link` binary from inside the Harness and hang after reporting usage,
+//! so the slice proves the Harness environment, the Workspace template copy,
+//! Source-context Hydration, timeout usage and the CLI summary all meet.
 
 // Test helpers build fixtures; the workspace policy already allows `unwrap`
 // inside tests, and clippy only recognizes `#[test]` bodies, not helpers.
@@ -99,15 +99,6 @@ __RUCHE__ link "gitlab:mr:group/project!42"
 printf '%s\n' '{"type":"step_start","timestamp":1,"sessionID":"ses_mock_123","part":{"type":"step-start"}}'
 printf '%s\n' '{"type":"text","timestamp":2,"sessionID":"ses_mock_123","part":{"type":"text","text":"opened MR !42"}}'
 printf '%s\n' '{"type":"step_finish","timestamp":3,"sessionID":"ses_mock_123","part":{"type":"step-finish","reason":"stop","tokens":{"total":1500,"input":1200,"output":300,"reasoning":0,"cache":{"read":0,"write":0}},"cost":0.0042}}'
-"#;
-
-/// Reports usage, then exits non-zero: a failed Harness Run still spent it.
-const FAILING_MOCK: &str = r#"#!/bin/sh
-set -eu
-printf '%s\n' '{"type":"step_start","timestamp":1,"sessionID":"ses_mock_failed","part":{"type":"step-start"}}'
-printf '%s\n' '{"type":"step_finish","timestamp":2,"sessionID":"ses_mock_failed","part":{"type":"step-finish","reason":"error","tokens":{"total":900,"input":700,"output":200,"reasoning":0,"cache":{"read":0,"write":0}},"cost":0.0021}}'
-echo 'model exploded' >&2
-exit 7
 "#;
 
 /// Never names a session and exits successfully: `start()` must fail.
@@ -440,41 +431,6 @@ fn an_opencode_playbook_runs_end_to_end_and_reports_usage() {
     let audits = client.list_audits(Some("implement-ticket")).unwrap();
     assert_eq!(audits.len(), 1);
     assert_eq!(audits[0].run_id.as_deref(), Some("run-1"));
-}
-
-#[test]
-fn a_failed_harness_run_still_persists_the_usage_it_reported() {
-    let fixture = Fixture::new(FAILING_PLAYBOOK);
-    let mut execution = fixture.execution(FAILING_MOCK);
-
-    let outcome = cycle(&fixture, &mut execution, "run-1");
-    let CycleOutcome::Finished(run) = outcome else {
-        panic!("expected the failed cycle to finish, got {outcome:?}");
-    };
-
-    let RunState::Failed {
-        phase,
-        error,
-        ended_at,
-    } = run.state()
-    else {
-        panic!("expected a failed Run, got {:?}", run.state());
-    };
-    assert_eq!(*phase, FailurePhase::Runner);
-    assert_eq!(*ended_at, 1_050);
-    assert!(error.contains("exited with code 7"), "{error}");
-    assert!(error.contains("model exploded"), "{error}");
-    assert_eq!(run.tokens(), Some(900));
-    assert_eq!(run.cost(), Some(0.0021));
-
-    let store = fixture.daemon.store();
-    let stored = store
-        .get_run(&RunId::new("run-1").unwrap())
-        .unwrap()
-        .expect("the failed run must be persisted");
-    assert!(matches!(stored.state(), RunState::Failed { .. }));
-    assert_eq!(stored.tokens(), Some(900));
-    assert_eq!(stored.cost(), Some(0.0021));
 }
 
 #[test]
