@@ -5,27 +5,73 @@
 
 use thiserror::Error;
 
-/// Placeholders an `opencode` prompt body may use.
-pub const ALLOWED_PLACEHOLDERS: [&str; 8] = [
-    "persona",
-    "context.hydrated",
-    "event.key",
-    "event.title",
-    "event.url",
-    "event.source_branch",
-    "event.target_branch",
-    "event.reasons",
-];
-
-/// Does this text open a template expression?
-pub fn opens_template(input: &str) -> bool {
-    input.contains("{{")
+/// A placeholder an `opencode` prompt body may use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Placeholder {
+    Persona,
+    Hydrated,
+    Key,
+    Title,
+    Url,
+    SourceBranch,
+    TargetBranch,
+    Reasons,
 }
 
-/// Validate every `{{...}}` placeholder in an agent prompt body.
-///
-/// Rejects unclosed expressions and names outside [`ALLOWED_PLACEHOLDERS`].
-pub fn check_placeholders(input: &str) -> Result<(), TemplateError> {
+impl Placeholder {
+    #[cfg(test)]
+    const ALL: [Self; 8] = [
+        Self::Persona,
+        Self::Hydrated,
+        Self::Key,
+        Self::Title,
+        Self::Url,
+        Self::SourceBranch,
+        Self::TargetBranch,
+        Self::Reasons,
+    ];
+
+    fn parse(name: &str) -> Result<Self, TemplateError> {
+        match name {
+            "persona" => Ok(Self::Persona),
+            "context.hydrated" => Ok(Self::Hydrated),
+            "event.key" => Ok(Self::Key),
+            "event.title" => Ok(Self::Title),
+            "event.url" => Ok(Self::Url),
+            "event.source_branch" => Ok(Self::SourceBranch),
+            "event.target_branch" => Ok(Self::TargetBranch),
+            "event.reasons" => Ok(Self::Reasons),
+            _ => Err(TemplateError::Unknown {
+                name: name.to_owned(),
+            }),
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Persona => "persona",
+            Self::Hydrated => "context.hydrated",
+            Self::Key => "event.key",
+            Self::Title => "event.title",
+            Self::Url => "event.url",
+            Self::SourceBranch => "event.source_branch",
+            Self::TargetBranch => "event.target_branch",
+            Self::Reasons => "event.reasons",
+        }
+    }
+}
+
+/// One literal or typed placeholder from a template.
+enum Token<'a> {
+    Literal(&'a str),
+    Placeholder(Placeholder),
+}
+
+/// Stream literals and validated, typed placeholders to `on_token`.
+fn tokenize<'a>(
+    input: &'a str,
+    mut on_token: impl FnMut(Token<'a>) -> Result<(), TemplateError>,
+) -> Result<(), TemplateError> {
     let mut rest = input;
     while let Some(start) = rest.find("{{") {
         let after = &rest[start + 2..];
@@ -39,14 +85,23 @@ pub fn check_placeholders(input: &str) -> Result<(), TemplateError> {
         if name.contains("{{") {
             return Err(TemplateError::Nested);
         }
-        if !ALLOWED_PLACEHOLDERS.contains(&name) {
-            return Err(TemplateError::Unknown {
-                name: name.to_owned(),
-            });
-        }
+        on_token(Token::Literal(&rest[..start]))?;
+        on_token(Token::Placeholder(Placeholder::parse(name)?))?;
         rest = &after[end + 2..];
     }
-    Ok(())
+    on_token(Token::Literal(rest))
+}
+
+/// Does this text open a template expression?
+pub fn opens_template(input: &str) -> bool {
+    input.contains("{{")
+}
+
+/// Validate every `{{...}}` placeholder in an agent prompt body.
+///
+/// Rejects unclosed expressions and names outside the fixed placeholder set.
+pub fn check_placeholders(input: &str) -> Result<(), TemplateError> {
+    tokenize(input, |_| Ok(()))
 }
 
 /// Values available to an agent prompt template.
@@ -83,48 +138,48 @@ pub struct CandidateVars {
 }
 
 impl TemplateVars {
-    /// Append the value for an already validated placeholder name.
-    fn append_value(&self, name: &str, out: &mut String) -> Result<(), TemplateError> {
-        match name {
-            "persona" => out.push_str(&self.persona),
-            "context.hydrated" => out.push_str(&self.hydrated),
-            "event.key" => out.push_str(&self.candidate.key),
-            "event.title" => out.push_str(
+    /// Append the value for an already parsed placeholder.
+    fn append_value(
+        &self,
+        placeholder: Placeholder,
+        out: &mut String,
+    ) -> Result<(), TemplateError> {
+        let name = placeholder.name();
+        match placeholder {
+            Placeholder::Persona => out.push_str(&self.persona),
+            Placeholder::Hydrated => out.push_str(&self.hydrated),
+            Placeholder::Key => out.push_str(&self.candidate.key),
+            Placeholder::Title => out.push_str(
                 self.candidate
                     .title
                     .as_deref()
                     .ok_or_else(|| missing_value(name))?,
             ),
-            "event.url" => out.push_str(
+            Placeholder::Url => out.push_str(
                 self.candidate
                     .url
                     .as_deref()
                     .ok_or_else(|| missing_value(name))?,
             ),
-            "event.source_branch" => out.push_str(
+            Placeholder::SourceBranch => out.push_str(
                 self.candidate
                     .source_branch
                     .as_deref()
                     .ok_or_else(|| missing_value(name))?,
             ),
-            "event.target_branch" => out.push_str(
+            Placeholder::TargetBranch => out.push_str(
                 self.candidate
                     .target_branch
                     .as_deref()
                     .ok_or_else(|| missing_value(name))?,
             ),
-            "event.reasons" => {
+            Placeholder::Reasons => {
                 for (index, reason) in self.candidate.reasons.iter().enumerate() {
                     if index > 0 {
                         out.push_str(", ");
                     }
                     out.push_str(reason);
                 }
-            }
-            _ => {
-                return Err(TemplateError::Unknown {
-                    name: name.to_owned(),
-                });
             }
         }
         Ok(())
@@ -140,24 +195,13 @@ impl TemplateVars {
 /// placeholders are preserved exactly.
 pub fn render(body: &str, vars: &TemplateVars) -> Result<String, TemplateError> {
     let mut out = String::with_capacity(body.len());
-    let mut rest = body;
-    while let Some(start) = rest.find("{{") {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 2..];
-        let Some(end) = after.find("}}") else {
-            return Err(TemplateError::Unclosed);
-        };
-        let name = after[..end].trim();
-        if name.is_empty() {
-            return Err(TemplateError::Empty);
+    tokenize(body, |token| {
+        match token {
+            Token::Literal(literal) => out.push_str(literal),
+            Token::Placeholder(placeholder) => vars.append_value(placeholder, &mut out)?,
         }
-        if name.contains("{{") {
-            return Err(TemplateError::Nested);
-        }
-        vars.append_value(name, &mut out)?;
-        rest = &after[end + 2..];
-    }
-    out.push_str(rest);
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -279,7 +323,8 @@ mod tests {
     #[test]
     fn renders_each_allowed_placeholder_alone() {
         let vars = vars();
-        for name in ALLOWED_PLACEHOLDERS {
+        for placeholder in Placeholder::ALL {
+            let name = placeholder.name();
             let body = ["{{", name, "}}"].concat();
             assert!(
                 render(&body, &vars).is_ok(),
