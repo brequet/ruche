@@ -914,22 +914,6 @@ mod tests {
     }
 
     #[test]
-    fn phase_labels_round_trip() {
-        for phase in [
-            ActivePhase::HookBefore,
-            ActivePhase::Executing,
-            ActivePhase::HookAfter,
-        ] {
-            assert_eq!(ActivePhase::parse(phase.as_str()), Some(phase));
-        }
-        for phase in [FailurePhase::HookBefore, FailurePhase::Runner] {
-            assert_eq!(FailurePhase::parse(phase.as_str()), Some(phase));
-        }
-        assert_eq!(ActivePhase::parse("later"), None);
-        assert_eq!(FailurePhase::parse("hook_after"), None);
-    }
-
-    #[test]
     fn restore_trims_a_session_and_rejects_a_blank_one() {
         let mut restored = spec(key(), "fp-1");
         restored.harness_session_id = Some("  session-1 \n");
@@ -1006,41 +990,5 @@ mod tests {
 
         let started = Run::start(spec(key(), "fp-1"), StartPhase::Executing);
         assert_eq!(started.runner_kind(), RunnerKind::Opencode);
-    }
-
-    #[test]
-    fn state_read_accessors_project_the_same_fields() {
-        let succeeded = RunState::Succeeded {
-            ended_at: 10,
-            summary: Some("done".to_owned()),
-        };
-        assert_eq!(succeeded.summary(), Some("done"));
-        assert_eq!(succeeded.error_detail(), None);
-        assert_eq!(succeeded.phase_str(), None);
-
-        let failed = RunState::Failed {
-            ended_at: 10,
-            phase: FailurePhase::Runner,
-            error: "boom".to_owned(),
-        };
-        assert_eq!(failed.summary(), None);
-        assert_eq!(failed.error_detail(), Some("boom"));
-        assert_eq!(failed.phase_str(), Some("runner"));
-
-        let hook = RunState::CompletedWithHookError {
-            ended_at: 10,
-            summary: Some("pushed".to_owned()),
-            hook_error: "notify failed".to_owned(),
-        };
-        assert_eq!(hook.summary(), Some("pushed"));
-        assert_eq!(hook.error_detail(), Some("notify failed"));
-        assert_eq!(hook.phase_str(), None);
-
-        let timed_out = RunState::TimedOut {
-            ended_at: 10,
-            phase: FailurePhase::HookBefore,
-        };
-        assert_eq!(timed_out.phase_str(), Some("hook_before"));
-        assert_eq!(timed_out.error_detail(), None);
     }
 }

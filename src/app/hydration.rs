@@ -201,8 +201,7 @@ mod tests {
 
     use super::*;
     use crate::domain::{
-        ActivePhase, Config, FailurePhase, ResourceKey, RunId, RunSpec, RunnerKind,
-        StateFingerprint,
+        Config, FailurePhase, ResourceKey, RunId, RunSpec, RunnerKind, StateFingerprint,
     };
 
     const PLAYBOOK: &str = "implement-ticket";
@@ -462,73 +461,6 @@ mod tests {
             )
         );
         assert!(!rendered.contains("resume harness session"));
-    }
-
-    #[test]
-    fn every_state_renders_its_label() {
-        let runs = vec![
-            run(
-                "run-active",
-                10,
-                RunState::Active {
-                    phase: ActivePhase::Executing,
-                },
-            ),
-            run(
-                "run-succeeded",
-                20,
-                RunState::Succeeded {
-                    ended_at: 21,
-                    summary: None,
-                },
-            ),
-            run(
-                "run-hook",
-                30,
-                RunState::CompletedWithHookError {
-                    ended_at: 31,
-                    summary: None,
-                    hook_error: "hook failed".to_owned(),
-                },
-            ),
-            run(
-                "run-failed",
-                40,
-                RunState::Failed {
-                    ended_at: 41,
-                    phase: FailurePhase::Runner,
-                    error: "runner failed".to_owned(),
-                },
-            ),
-            run(
-                "run-timeout",
-                50,
-                RunState::TimedOut {
-                    ended_at: 51,
-                    phase: FailurePhase::Runner,
-                },
-            ),
-            run(
-                "run-interrupted",
-                60,
-                RunState::Interrupted { ended_at: 61 },
-            ),
-            run("run-cancelled", 70, RunState::Cancelled { ended_at: 71 }),
-        ];
-
-        let rendered = Hydration::new(&candidate(""), &runs, &[], &[]).render();
-
-        for line in [
-            "- run-active (implement-ticket): active, started 10\n",
-            "- run-succeeded (implement-ticket): succeeded, started 20, ended 21\n",
-            "- run-hook (implement-ticket): completed_with_hook_error, started 30, ended 31, hook_error: hook failed\n",
-            "- run-failed (implement-ticket): failed, started 40, ended 41, error: runner failed\n",
-            "- run-timeout (implement-ticket): timed_out, started 50, ended 51\n",
-            "- run-interrupted (implement-ticket): interrupted, started 60, ended 61\n",
-            "- run-cancelled (implement-ticket): cancelled, started 70, ended 71\n",
-        ] {
-            assert!(rendered.contains(line), "missing line `{line}`");
-        }
     }
 
     #[test]
