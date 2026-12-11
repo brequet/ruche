@@ -14,8 +14,8 @@ use thiserror::Error;
 use super::hydration::Hydration;
 use super::ports::{
     CancellationToken, Clock, ExecutionError, ExecutionPort, ExecutionRequest, ExecutionStatus,
-    ShellCommand, ShellOutcome, ShellPort, StoreError, StorePort, Workspace, WorkspaceError,
-    WorkspacePort,
+    ShellCommand, ShellError, ShellOutcome, ShellPort, StoreError, StorePort, Workspace,
+    WorkspaceError, WorkspacePort,
 };
 use crate::domain::{
     ActivePhase, Candidate, CandidateVars, Config, DurationSpec, FailurePhase, Playbook, Run,
@@ -133,54 +133,32 @@ where
         env: &env,
         timeout,
     };
+    let mut context = RunContext {
+        store,
+        shell,
+        clock,
+        request,
+        target,
+    };
 
-    if let Err(error) = shell.prepare(&workspace, request.playbook.workspace_template()) {
-        return end_unprepared(store, shell, clock, &mut run, request, &target, error);
+    if let Err(error) = context
+        .shell
+        .prepare(&workspace, request.playbook.workspace_template())
+    {
+        return end_unprepared(&mut context, &mut run, error);
     }
 
     if let Some(script) = request.playbook.hooks().before() {
-        match shell.run(target.command(script)) {
-            Ok(ShellOutcome::Success { .. }) => {
+        match shell_step(context.shell.run(context.target.command(script))) {
+            Ok(_) => {
                 run.enter_executing()?;
-                store.save_run(&run)?;
-            }
-            Ok(ShellOutcome::Failed { exit_code, stderr }) => {
-                return end_failed(
-                    store,
-                    shell,
-                    clock,
-                    &mut run,
-                    request,
-                    &target,
-                    Failure {
-                        phase: FailurePhase::HookBefore,
-                        error: exit_message(exit_code, &stderr),
-                    },
-                );
-            }
-            Ok(ShellOutcome::TimedOut) => {
-                return end_timed_out(
-                    store,
-                    shell,
-                    clock,
-                    &mut run,
-                    request,
-                    &target,
-                    FailurePhase::HookBefore,
-                );
+                context.store.save_run(&run)?;
             }
             Err(error) => {
-                return end_failed(
-                    store,
-                    shell,
-                    clock,
+                return end_failure(
+                    &mut context,
                     &mut run,
-                    request,
-                    &target,
-                    Failure {
-                        phase: FailurePhase::HookBefore,
-                        error: error.to_string(),
-                    },
+                    error.into_failure(FailurePhase::HookBefore),
                 );
             }
         }
@@ -188,57 +166,21 @@ where
 
     // Only the executing step knows the Runner.
     match request.playbook.runner() {
-        RunnerKind::Shell => match shell.run(target.command(request.playbook.body())) {
-            Ok(ShellOutcome::Success { stdout }) => {
-                let summary = summary_of(&stdout);
-                complete_success(store, shell, clock, &mut run, request, &target, summary)
+        RunnerKind::Shell => {
+            match shell_step(
+                context
+                    .shell
+                    .run(context.target.command(request.playbook.body())),
+            ) {
+                Ok(stdout) => complete_success(&mut context, &mut run, summary_of(&stdout)),
+                Err(error) => end_failure(
+                    &mut context,
+                    &mut run,
+                    error.into_failure(FailurePhase::Runner),
+                ),
             }
-            Ok(ShellOutcome::Failed { exit_code, stderr }) => end_failed(
-                store,
-                shell,
-                clock,
-                &mut run,
-                request,
-                &target,
-                Failure {
-                    phase: FailurePhase::Runner,
-                    error: exit_message(exit_code, &stderr),
-                },
-            ),
-            Ok(ShellOutcome::TimedOut) => end_timed_out(
-                store,
-                shell,
-                clock,
-                &mut run,
-                request,
-                &target,
-                FailurePhase::Runner,
-            ),
-            Err(error) => end_failed(
-                store,
-                shell,
-                clock,
-                &mut run,
-                request,
-                &target,
-                Failure {
-                    phase: FailurePhase::Runner,
-                    error: error.to_string(),
-                },
-            ),
-        },
-        RunnerKind::Opencode => run_harness(
-            store,
-            shell,
-            execution,
-            clock,
-            request,
-            HarnessStep {
-                run: &mut run,
-                related: &related,
-                target: &target,
-            },
-        ),
+        }
+        RunnerKind::Opencode => run_harness(&mut context, execution, &mut run, &related),
     }
 }
 
@@ -348,16 +290,6 @@ where
     })
 }
 
-/// The Run being executed and the per-Run inputs the Harness step needs.
-struct HarnessStep<'a> {
-    /// The active Run to drive to a terminal state.
-    run: &'a mut Run,
-    /// Every past Run of the resource, across Playbooks.
-    related: &'a [Run],
-    /// The shared shell target: Workspace, interpreter, environment, timeout.
-    target: &'a Target<'a>,
-}
-
 /// Execute an `opencode` Playbook through the Harness.
 ///
 /// Reached once the shared lifecycle has prepared the Workspace, run the
@@ -365,12 +297,10 @@ struct HarnessStep<'a> {
 /// saves it, including an invalid usage report, so a Run is never left `Active`
 /// in the store.
 fn run_harness<S, H, E, C>(
-    store: &mut S,
-    shell: &mut H,
+    context: &mut RunContext<'_, '_, S, H, C>,
     execution: &mut E,
-    clock: &C,
-    request: &CycleRequest<'_>,
-    step: HarnessStep<'_>,
+    run: &mut Run,
+    related: &[Run],
 ) -> Result<CycleOutcome, OrchestratorError>
 where
     S: StorePort,
@@ -378,74 +308,50 @@ where
     E: ExecutionPort,
     C: Clock,
 {
-    let HarnessStep {
-        run,
-        related,
-        target,
-    } = step;
-    let correlations = store.list_correlations(&request.candidate.resource_key)?;
-    let prompt = match render_prompt(request, related, &correlations) {
+    let correlations = context
+        .store
+        .list_correlations(&context.request.candidate.resource_key)?;
+    let prompt = match render_prompt(context.request, related, &correlations) {
         Ok(prompt) => prompt,
         Err(error) => {
-            return end_failed(
-                store,
-                shell,
-                clock,
+            return end_failure(
+                context,
                 run,
-                request,
-                target,
-                Failure {
-                    phase: FailurePhase::Runner,
-                    error: error.to_string(),
-                },
+                Failure::failed(FailurePhase::Runner, error.to_string()),
             );
         }
     };
 
-    let timeout = request
+    let timeout = context
+        .request
         .playbook
         .timeout()
-        .unwrap_or(request.config.limits().default_timeout_opencode());
+        .unwrap_or(context.request.config.limits().default_timeout_opencode());
     let handle = match execution.start(ExecutionRequest {
-        run: &request.run_id,
-        workspace: target.workspace,
+        run: &context.request.run_id,
+        workspace: context.target.workspace,
         prompt: &prompt,
-        env: target.env,
+        env: context.target.env,
         timeout,
-        cancel: request.cancel,
+        cancel: context.request.cancel,
     }) {
         Ok(handle) => handle,
         Err(ExecutionError::TimedOut) => {
-            return end_timed_out(
-                store,
-                shell,
-                clock,
-                run,
-                request,
-                target,
-                FailurePhase::Runner,
-            );
+            return end_failure(context, run, Failure::timed_out(FailurePhase::Runner));
         }
-        Err(ExecutionError::Cancelled) => return end_interrupted(store, clock, run),
+        Err(ExecutionError::Cancelled) => return end_interrupted(context, run),
         Err(error) => {
-            return end_failed(
-                store,
-                shell,
-                clock,
+            return end_failure(
+                context,
                 run,
-                request,
-                target,
-                Failure {
-                    phase: FailurePhase::Runner,
-                    error: error.to_string(),
-                },
+                Failure::failed(FailurePhase::Runner, error.to_string()),
             );
         }
     };
 
     // Persist the session before blocking, so an interruption can resume it.
     run.record_harness_session_id(handle.harness_session_id())?;
-    store.save_run(run)?;
+    context.store.save_run(run)?;
 
     match execution.wait(&handle) {
         Ok(outcome) => {
@@ -458,45 +364,21 @@ where
                 run.record_harness_session_id(&outcome.harness_session_id)?;
             }
             match outcome.status {
-                ExecutionStatus::Succeeded => {
-                    complete_success(store, shell, clock, run, request, target, outcome.summary)
+                ExecutionStatus::Succeeded => complete_success(context, run, outcome.summary),
+                ExecutionStatus::Failed(error) => {
+                    end_failure(context, run, Failure::failed(FailurePhase::Runner, error))
                 }
-                ExecutionStatus::Failed(error) => end_failed(
-                    store,
-                    shell,
-                    clock,
-                    run,
-                    request,
-                    target,
-                    Failure {
-                        phase: FailurePhase::Runner,
-                        error,
-                    },
-                ),
-                ExecutionStatus::TimedOut => end_timed_out(
-                    store,
-                    shell,
-                    clock,
-                    run,
-                    request,
-                    target,
-                    FailurePhase::Runner,
-                ),
-                ExecutionStatus::Cancelled => end_interrupted(store, clock, run),
+                ExecutionStatus::TimedOut => {
+                    end_failure(context, run, Failure::timed_out(FailurePhase::Runner))
+                }
+                ExecutionStatus::Cancelled => end_interrupted(context, run),
             }
         }
-        Err(ExecutionError::Cancelled) => end_interrupted(store, clock, run),
-        Err(error) => end_failed(
-            store,
-            shell,
-            clock,
+        Err(ExecutionError::Cancelled) => end_interrupted(context, run),
+        Err(error) => end_failure(
+            context,
             run,
-            request,
-            target,
-            Failure {
-                phase: FailurePhase::Runner,
-                error: error.to_string(),
-            },
+            Failure::failed(FailurePhase::Runner, error.to_string()),
         ),
     }
 }
@@ -568,12 +450,8 @@ fn candidate_key(candidate: &Candidate) -> String {
 
 /// Finish a successful runner by running `after_success` when present.
 fn complete_success<S, H, C>(
-    store: &mut S,
-    shell: &mut H,
-    clock: &C,
+    context: &mut RunContext<'_, '_, S, H, C>,
     run: &mut Run,
-    request: &CycleRequest<'_>,
-    target: &Target<'_>,
     summary: Option<String>,
 ) -> Result<CycleOutcome, OrchestratorError>
 where
@@ -581,38 +459,44 @@ where
     H: ShellPort,
     C: Clock,
 {
-    if let Some(script) = request.playbook.hooks().after_success() {
+    if let Some(script) = context.request.playbook.hooks().after_success() {
         run.enter_hook_after()?;
-        store.save_run(run)?;
-        match shell.run(target.command(script)) {
-            Ok(ShellOutcome::Success { .. }) => run.succeed(clock.now_secs(), summary)?,
-            Ok(ShellOutcome::Failed { exit_code, stderr }) => {
-                run.complete_with_hook_error(
-                    clock.now_secs(),
-                    summary,
-                    exit_message(exit_code, &stderr),
-                )?;
+        context.store.save_run(run)?;
+        match shell_step(context.shell.run(context.target.command(script))) {
+            Ok(_) => run.succeed(context.clock.now_secs(), summary)?,
+            Err(ShellStepError::Failed(error)) => {
+                run.complete_with_hook_error(context.clock.now_secs(), summary, error)?;
             }
-            Ok(ShellOutcome::TimedOut) => run.complete_with_hook_error(
-                clock.now_secs(),
+            Err(ShellStepError::TimedOut) => run.complete_with_hook_error(
+                context.clock.now_secs(),
                 summary,
                 "the after_success hook timed out".to_owned(),
             )?,
-            Err(error) => {
-                run.complete_with_hook_error(clock.now_secs(), summary, error.to_string())?;
-            }
         }
     } else {
-        run.succeed(clock.now_secs(), summary)?;
+        run.succeed(context.clock.now_secs(), summary)?;
     }
-    store.save_run(run)?;
+    context.store.save_run(run)?;
     Ok(CycleOutcome::Finished(Box::new(run.clone())))
 }
 
-/// A terminal failure to record: where it happened and what went wrong.
-struct Failure {
-    phase: FailurePhase,
-    error: String,
+/// A terminal failure to record: how the Run ended, where and why.
+enum Failure {
+    Failed { phase: FailurePhase, error: String },
+    TimedOut { phase: FailurePhase },
+}
+
+impl Failure {
+    fn failed(phase: FailurePhase, error: impl Into<String>) -> Self {
+        Self::Failed {
+            phase,
+            error: error.into(),
+        }
+    }
+
+    const fn timed_out(phase: FailurePhase) -> Self {
+        Self::TimedOut { phase }
+    }
 }
 
 /// A command template: everything but the script, which varies per step.
@@ -637,13 +521,44 @@ impl Target<'_> {
     }
 }
 
-fn end_failed<S, H, C>(
-    store: &mut S,
-    shell: &mut H,
-    clock: &C,
+/// Shared dependencies and immutable inputs for one active Run.
+struct RunContext<'a, 'r, S, H, C> {
+    store: &'a mut S,
+    shell: &'a mut H,
+    clock: &'a C,
+    request: &'a CycleRequest<'r>,
+    target: Target<'a>,
+}
+
+/// A shell step either produced standard output or failed in a uniform way.
+enum ShellStepError {
+    Failed(String),
+    TimedOut,
+}
+
+impl ShellStepError {
+    fn into_failure(self, phase: FailurePhase) -> Failure {
+        match self {
+            Self::Failed(error) => Failure::failed(phase, error),
+            Self::TimedOut => Failure::timed_out(phase),
+        }
+    }
+}
+
+fn shell_step(result: Result<ShellOutcome, ShellError>) -> Result<String, ShellStepError> {
+    match result {
+        Ok(ShellOutcome::Success { stdout }) => Ok(stdout),
+        Ok(ShellOutcome::Failed { exit_code, stderr }) => {
+            Err(ShellStepError::Failed(exit_message(exit_code, &stderr)))
+        }
+        Ok(ShellOutcome::TimedOut) => Err(ShellStepError::TimedOut),
+        Err(error) => Err(ShellStepError::Failed(error.to_string())),
+    }
+}
+
+fn end_failure<S, H, C>(
+    context: &mut RunContext<'_, '_, S, H, C>,
     run: &mut Run,
-    request: &CycleRequest<'_>,
-    target: &Target<'_>,
     failure: Failure,
 ) -> Result<CycleOutcome, OrchestratorError>
 where
@@ -651,29 +566,13 @@ where
     H: ShellPort,
     C: Clock,
 {
-    run.fail(clock.now_secs(), failure.phase, failure.error)?;
-    store.save_run(run)?;
-    run_after_failure(shell, request.playbook, target);
-    Ok(CycleOutcome::Finished(Box::new(run.clone())))
-}
-
-fn end_timed_out<S, H, C>(
-    store: &mut S,
-    shell: &mut H,
-    clock: &C,
-    run: &mut Run,
-    request: &CycleRequest<'_>,
-    target: &Target<'_>,
-    phase: FailurePhase,
-) -> Result<CycleOutcome, OrchestratorError>
-where
-    S: StorePort,
-    H: ShellPort,
-    C: Clock,
-{
-    run.timeout(clock.now_secs(), phase)?;
-    store.save_run(run)?;
-    run_after_failure(shell, request.playbook, target);
+    let now = context.clock.now_secs();
+    match failure {
+        Failure::Failed { phase, error } => run.fail(now, phase, error)?,
+        Failure::TimedOut { phase } => run.timeout(now, phase)?,
+    }
+    context.store.save_run(run)?;
+    run_after_failure(context);
     Ok(CycleOutcome::Finished(Box::new(run.clone())))
 }
 
@@ -684,17 +583,16 @@ where
 /// StateFingerprint may be retried and the interrupted Run consumes neither an
 /// Attempt nor Run budget. A deliberate human cancellation would use
 /// [`Run::cancel`] instead.
-fn end_interrupted<S, C>(
-    store: &mut S,
-    clock: &C,
+fn end_interrupted<S, H, C>(
+    context: &mut RunContext<'_, '_, S, H, C>,
     run: &mut Run,
 ) -> Result<CycleOutcome, OrchestratorError>
 where
     S: StorePort,
     C: Clock,
 {
-    run.interrupt(clock.now_secs())?;
-    store.save_run(run)?;
+    run.interrupt(context.clock.now_secs())?;
+    context.store.save_run(run)?;
     Ok(CycleOutcome::Finished(Box::new(run.clone())))
 }
 
@@ -704,12 +602,8 @@ where
 /// never be refused as a phase mismatch and the Run can never stay `Active` in
 /// the store.
 fn end_unprepared<S, H, C>(
-    store: &mut S,
-    shell: &mut H,
-    clock: &C,
+    context: &mut RunContext<'_, '_, S, H, C>,
     run: &mut Run,
-    request: &CycleRequest<'_>,
-    target: &Target<'_>,
     error: WorkspaceError,
 ) -> Result<CycleOutcome, OrchestratorError>
 where
@@ -721,18 +615,7 @@ where
         Some(ActivePhase::HookBefore) => FailurePhase::HookBefore,
         _ => FailurePhase::Runner,
     };
-    end_failed(
-        store,
-        shell,
-        clock,
-        run,
-        request,
-        target,
-        Failure {
-            phase,
-            error: error.to_string(),
-        },
-    )
+    end_failure(context, run, Failure::failed(phase, error.to_string()))
 }
 
 /// Record Harness usage without letting an invalid cost strand an active Run.
@@ -746,9 +629,12 @@ fn record_usage_lossy(run: &mut Run, tokens: Option<u64>, cost: Option<f64>) {
 }
 
 /// Best-effort `after_failure` hook: its own failure never masks the Run's.
-fn run_after_failure<H: ShellPort>(shell: &mut H, playbook: &Playbook, target: &Target<'_>) {
-    if let Some(script) = playbook.hooks().after_failure() {
-        let _ = shell.run(target.command(script));
+fn run_after_failure<S, H, C>(context: &mut RunContext<'_, '_, S, H, C>)
+where
+    H: ShellPort,
+{
+    if let Some(script) = context.request.playbook.hooks().after_failure() {
+        let _ = context.shell.run(context.target.command(script));
     }
 }
 
@@ -2886,6 +2772,13 @@ mod tests {
             env: &env,
             timeout: DurationSpec::from_secs(30),
         };
+        let mut context = RunContext {
+            store: &mut store,
+            shell: &mut shell,
+            clock: &clock,
+            request: &request,
+            target,
+        };
         let error = || WorkspaceError::Prepare {
             workspace: workspace_path(),
             reason: "missing template".to_owned(),
@@ -2894,16 +2787,7 @@ mod tests {
         // A Playbook with a `before` hook, but a Run already executing: the
         // failure follows the Run, so the transition cannot be a PhaseMismatch.
         let mut executing = started_run(candidate.resource_key.clone(), StartPhase::Executing);
-        let outcome = end_unprepared(
-            &mut store,
-            &mut shell,
-            &clock,
-            &mut executing,
-            &request,
-            &target,
-            error(),
-        )
-        .unwrap();
+        let outcome = end_unprepared(&mut context, &mut executing, error()).unwrap();
         assert!(matches!(
             outcome,
             CycleOutcome::Finished(run)
@@ -2916,23 +2800,15 @@ mod tests {
                 )
         ));
         assert!(
-            store
+            context
+                .store
                 .runs
                 .first()
                 .is_some_and(|stored| !stored.state().is_active())
         );
 
         let mut hook_before = started_run(candidate.resource_key.clone(), StartPhase::HookBefore);
-        let outcome = end_unprepared(
-            &mut store,
-            &mut shell,
-            &clock,
-            &mut hook_before,
-            &request,
-            &target,
-            error(),
-        )
-        .unwrap();
+        let outcome = end_unprepared(&mut context, &mut hook_before, error()).unwrap();
         assert!(matches!(
             outcome,
             CycleOutcome::Finished(run)
