@@ -285,6 +285,38 @@ fn wait_for_succeeded(client: &HttpClient, playbook: &str) -> RunDto {
     }
 }
 
+fn wait_for_run_succeeded(client: &HttpClient, run_id: &str) -> RunDto {
+    let id = ruche::domain::RunId::new(run_id).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(run) = client.get_run(&id)
+            && run.state == "succeeded"
+        {
+            return run;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Run `{run_id}` did not reach a succeeded state"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wait_for_slot_free(client: &HttpClient) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if client
+            .state()
+            .map(|state| !state.active_run)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the execution slot stayed busy");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn manual_run_cancel_and_reload_form_one_vertical_slice() {
     let temp = TempDir::new();
@@ -319,17 +351,8 @@ fn manual_run_cancel_and_reload_form_one_vertical_slice() {
     assert_eq!(started.state, "active");
     assert_eq!(started.state_fingerprint.len(), 64);
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Ok(run) = client.get_run(&ruche::domain::RunId::new(&started.id).unwrap())
-            && run.state == "succeeded"
-        {
-            assert_eq!(run.summary.as_deref(), Some("manual SAM-77"));
-            break;
-        }
-        assert!(Instant::now() < deadline, "the manual Run did not succeed");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let finished = wait_for_run_succeeded(&client, &started.id);
+    assert_eq!(finished.summary.as_deref(), Some("manual SAM-77"));
     let audits = client.list_audits(Some("deploy")).unwrap();
     assert_eq!(audits.len(), 1);
     assert_eq!(audits[0].run_id.as_deref(), Some(started.id.as_str()));
@@ -342,10 +365,16 @@ fn manual_run_cancel_and_reload_form_one_vertical_slice() {
 
     let output = ruche(&["run", "deploy", "--resource", "jira:SAM-78"], &base_url);
     assert!(output.status.success());
-    assert!({
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        stdout.starts_with("started run-") && stdout.contains("deploy")
-    });
+    let second_stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        second_stdout.starts_with("started run-") && second_stdout.contains("deploy"),
+        "unexpected run output: {second_stdout}"
+    );
+    let second_id = second_stdout
+        .split_whitespace()
+        .nth(1)
+        .expect("run output names the Run id");
+    wait_for_run_succeeded(&client, second_id);
 
     let output = ruche(&["run", "missing", "--resource", "jira:SAM-1"], &base_url);
     assert!(!output.status.success());
@@ -450,6 +479,9 @@ fn manual_run_cancel_and_reload_form_one_vertical_slice() {
     assert!(output.status.success());
     let reloaded: ReloadResponse = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(reloaded.playbooks, ["deploy", "hang"]);
+    // A tick of the every-second Playbook may already have started while the
+    // file was removed; let any in-flight Run release the slot.
+    wait_for_slot_free(&client);
 
     // A text-mode cancellation also prints a concise confirmation.
     let output = ruche(
