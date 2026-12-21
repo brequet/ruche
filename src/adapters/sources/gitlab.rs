@@ -5,7 +5,10 @@
 //! StateFingerprint hashes the semantic state that matters for triggering, so a
 //! new head commit, a condition that starts matching or a new human note on an
 //! unresolved thread rotates it, while an `updatedAt` bump or a title edit does
-//! not. A persona-prefixed or self-authored reply settles a thread instead of
+//! not. Labels are deliberately absent from the fingerprint, and the
+//! configured label filter only decides which merge requests surface: removing
+//! and re-adding a label with the same head commit keeps the same fingerprint.
+//! A persona-prefixed or self-authored reply settles a thread instead of
 //! keeping it pending.
 
 use std::sync::Arc;
@@ -57,6 +60,7 @@ const GRAPHQL_QUERY: &str = r#"query($group: ID!, $state: MergeRequestState!, $a
         mergeStatus detailedMergeStatus mergedAt
         author { username }
         project { fullPath }
+        labels { nodes { title } }
         headPipeline { status }
         discussions(first: 100) {
           nodes {
@@ -82,6 +86,7 @@ const GRAPHQL_QUERY_WITHOUT_DISCUSSIONS: &str = r#"query($group: ID!, $state: Me
         mergeStatus detailedMergeStatus mergedAt
         author { username }
         project { fullPath }
+        labels { nodes { title } }
         headPipeline { status }
       }
     }
@@ -154,6 +159,7 @@ where
             state,
             match_persona,
             conditions,
+            labels,
             lookback_window,
         } = trigger
         else {
@@ -180,7 +186,7 @@ where
         let mut candidates = Vec::with_capacity(nodes.len());
         for node in nodes {
             if let Some(candidate) =
-                self.candidate(node, *state, *match_persona, conditions, cutoff)?
+                self.candidate(node, *state, *match_persona, conditions, labels, cutoff)?
             {
                 candidates.push(candidate);
             }
@@ -295,12 +301,19 @@ where
     }
 
     /// Turn one merge request node into a Candidate, or skip it.
+    ///
+    /// When `configured_labels` is non-empty, every listed label must be
+    /// present on the merge request, compared after trimming and
+    /// case-insensitively. Matched labels add `label:<name>` reasons after any
+    /// condition or state reason. Merge request labels never enter the
+    /// StateFingerprint.
     fn candidate(
         &self,
         node: MergeRequestNode,
         state: GitlabMrState,
         match_persona: Option<bool>,
         conditions: &[GitlabMrCondition],
+        configured_labels: &[String],
         cutoff: Option<u64>,
     ) -> Result<Option<Candidate>, SourceError> {
         let full_path = node
@@ -352,6 +365,15 @@ where
             }
         }
 
+        let labels = merge_request_labels(&node);
+        if !configured_labels.is_empty()
+            && !configured_labels
+                .iter()
+                .all(|required| labels.iter().any(|present| same_label(present, required)))
+        {
+            return Ok(None);
+        }
+
         let threads = pending_threads(&node, &self.identity);
         let mut matching = Vec::new();
         for condition in conditions {
@@ -365,7 +387,7 @@ where
             }
         }
 
-        let reasons: Vec<String> = if conditions.is_empty() {
+        let mut reasons: Vec<String> = if conditions.is_empty() {
             vec![state_name(state).to_owned()]
         } else if matching.is_empty() {
             return Ok(None);
@@ -375,6 +397,9 @@ where
                 .map(|condition| condition_name(*condition).to_owned())
                 .collect()
         };
+        for label in configured_labels {
+            reasons.push(format!("label:{}", label.trim()));
+        }
 
         let key = ResourceKey::gitlab_mr(full_path, iid).map_err(|error| {
             SourceError::Invalid(format!(
@@ -409,7 +434,8 @@ where
         payload.insert("url".to_owned(), node.web_url.clone());
         payload.insert("source_branch".to_owned(), node.source_branch.clone());
         payload.insert("target_branch".to_owned(), node.target_branch.clone());
-        let hydrated = hydrate(&node, state, &threads);
+        payload.insert("labels".to_owned(), labels.join(", "));
+        let hydrated = hydrate(&node, state, &labels, &threads);
 
         Ok(Some(Candidate::new(
             key,
@@ -530,6 +556,8 @@ struct MergeRequestNode {
     #[serde(default)]
     project: Option<Project>,
     #[serde(default)]
+    labels: Option<LabelConnection>,
+    #[serde(default)]
     head_pipeline: Option<HeadPipeline>,
     #[serde(default)]
     discussions: Option<Discussions>,
@@ -566,6 +594,18 @@ struct Author {
 #[serde(rename_all = "camelCase")]
 struct Project {
     full_path: String,
+}
+
+#[derive(Deserialize)]
+struct LabelConnection {
+    #[serde(default)]
+    nodes: Option<Vec<LabelNode>>,
+}
+
+#[derive(Deserialize)]
+struct LabelNode {
+    #[serde(default)]
+    title: String,
 }
 
 #[derive(Deserialize)]
@@ -689,6 +729,36 @@ fn note_order(note: &NoteNode) -> (i64, u32, &str) {
     }
 }
 
+/// The merge request's trimmed, non-empty labels, sorted case-insensitively
+/// and deduplicated so payload and Hydration output stay deterministic.
+fn merge_request_labels(node: &MergeRequestNode) -> Vec<String> {
+    let mut labels: Vec<String> = node
+        .labels
+        .as_ref()
+        .and_then(|connection| connection.nodes.as_deref())
+        .map(|nodes| {
+            nodes
+                .iter()
+                .map(|label| label.title.trim())
+                .filter(|title| !title.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    labels.sort_by(|left, right| {
+        left.to_lowercase()
+            .cmp(&right.to_lowercase())
+            .then_with(|| left.cmp(right))
+    });
+    labels.dedup_by(|left, right| same_label(left, right));
+    labels
+}
+
+/// Compare two label titles ignoring surrounding whitespace and case.
+fn same_label(left: &str, right: &str) -> bool {
+    left.trim().to_lowercase() == right.trim().to_lowercase()
+}
+
 fn is_ci_failed(node: &MergeRequestNode) -> bool {
     node.head_pipeline
         .as_ref()
@@ -772,14 +842,18 @@ fn error_snippet(body: &str, token: &str) -> Option<String> {
 /// Hash the semantic state that matters for triggering.
 ///
 /// Deliberately absent: `updatedAt`, the title text, description, discussion
-/// and note ordering. In `match_persona` mode a title-tagged match mixes a
-/// canonical `matched_by_title` field, so losing the tag is an observable
-/// state change instead of being hidden by the excluded title. That field is
-/// absent for author-only and non-persona polls, so their encodings are
-/// unchanged; adding it rotates existing title-tagged candidates once at
-/// upgrade, which may start one extra Run subject to policy. Fields are
-/// length-prefixed in a fixed order so two structurally different observations
-/// can never produce the same byte sequence.
+/// and note ordering, and every merge request label. The configured label
+/// filter is not part of the fingerprint either, so removing and re-adding a
+/// label with the same `diffHeadSha` and threads yields the same fingerprint,
+/// while a new `diffHeadSha` or a condition/thread change rotates it. In
+/// `match_persona` mode a title-tagged match mixes a canonical
+/// `matched_by_title` field, so losing the tag is an observable state change
+/// instead of being hidden by the excluded title. That field is absent for
+/// author-only and non-persona polls, so their encodings are unchanged; adding
+/// it rotates existing title-tagged candidates once at upgrade, which may start
+/// one extra Run subject to policy. Fields are length-prefixed in a fixed order
+/// so two structurally different observations can never produce the same byte
+/// sequence.
 fn fingerprint(
     full_path: &str,
     iid: u64,
@@ -818,21 +892,32 @@ fn fingerprint(
 }
 
 /// Deterministic Markdown handed to the runner.
-fn hydrate(node: &MergeRequestNode, state: GitlabMrState, threads: &[PendingThread<'_>]) -> String {
+fn hydrate(
+    node: &MergeRequestNode,
+    state: GitlabMrState,
+    labels: &[String],
+    threads: &[PendingThread<'_>],
+) -> String {
     let ci = node
         .head_pipeline
         .as_ref()
         .and_then(|pipeline| pipeline.status.as_deref())
         .filter(|status| !status.is_empty())
         .unwrap_or("no pipeline");
+    let labels = if labels.is_empty() {
+        "none".to_owned()
+    } else {
+        labels.join(", ")
+    };
     let mut hydrated = format!(
-        "# {title}\n\n- URL: {url}\n- Branch: {source} -> {target}\n- State: {state}\n- CI: {ci}\n\n## Unresolved threads\n",
+        "# {title}\n\n- URL: {url}\n- Branch: {source} -> {target}\n- State: {state}\n- CI: {ci}\n- Labels: {labels}\n\n## Unresolved threads\n",
         title = node.title,
         url = node.web_url,
         source = node.source_branch,
         target = node.target_branch,
         state = state_name(state),
         ci = ci,
+        labels = labels,
     );
     for thread in threads {
         hydrated.push_str(&format!("\n### {}\n", thread.id));
@@ -1009,11 +1094,22 @@ mod tests {
         conditions: &[GitlabMrCondition],
         lookback: Option<DurationSpec>,
     ) -> TriggerSpec {
+        trigger_with_labels(state, match_persona, conditions, lookback, &[])
+    }
+
+    fn trigger_with_labels(
+        state: GitlabMrState,
+        match_persona: Option<bool>,
+        conditions: &[GitlabMrCondition],
+        lookback: Option<DurationSpec>,
+        labels: &[&str],
+    ) -> TriggerSpec {
         TriggerSpec::GitlabMr {
             group: "group/project".to_owned(),
             state,
             match_persona,
             conditions: conditions.to_vec(),
+            labels: labels.iter().map(|label| (*label).to_owned()).collect(),
             lookback_window: lookback,
         }
     }
@@ -1085,6 +1181,16 @@ mod tests {
             "system": false,
             "author": { "username": author }
         })
+    }
+
+    fn with_labels(mut mr: Value, labels: &[&str]) -> Value {
+        mr["labels"] = json!({
+            "nodes": labels
+                .iter()
+                .map(|title| json!({ "title": title }))
+                .collect::<Vec<_>>()
+        });
+        mr
     }
 
     fn thread(id: &str, resolvable: bool, resolved: bool, notes: Vec<Value>) -> Value {
@@ -1340,6 +1446,142 @@ mod tests {
 
         assert_eq!(candidates.len(), 1);
         assert_eq!(key_of(&candidates[0]), "gitlab:mr:group/project!31");
+    }
+
+    #[test]
+    fn labels_filter_requires_every_configured_label_case_insensitively() {
+        let matching = with_labels(base_mr(100, "alice"), &["Backend", "Needs Review"]);
+        let missing_one = with_labels(base_mr(101, "alice"), &["backend"]);
+        let spaced = with_labels(base_mr(102, "alice"), &["  needs review ", "BACKEND"]);
+        let unlabeled = base_mr(103, "alice");
+
+        let (candidates, _) = poll_ok(
+            vec![Reply::json(response(
+                vec![matching, missing_one, spaced, unlabeled],
+                false,
+                None,
+            ))],
+            &identity("ruche-bot", &[], None),
+            NOW,
+            &trigger_with_labels(
+                GitlabMrState::Opened,
+                None,
+                &[],
+                None,
+                &["backend", "Needs Review"],
+            ),
+        );
+
+        let keys: Vec<String> = candidates.iter().map(key_of).collect();
+        assert_eq!(
+            keys,
+            ["gitlab:mr:group/project!100", "gitlab:mr:group/project!102"]
+        );
+        for candidate in &candidates {
+            assert_eq!(
+                candidate.reasons,
+                ["opened", "label:backend", "label:Needs Review"]
+            );
+        }
+    }
+
+    #[test]
+    fn label_reasons_follow_condition_reasons_and_payload_lists_all_labels() {
+        let mut mr = with_labels(base_mr(104, "alice"), &["zeta", "Alpha", "alpha", " beta "]);
+        mr["headPipeline"]["status"] = json!("FAILED");
+
+        let (candidates, _) = poll_ok(
+            vec![Reply::json(response(vec![mr], false, None))],
+            &identity("ruche-bot", &[], None),
+            NOW,
+            &trigger_with_labels(
+                GitlabMrState::Opened,
+                None,
+                &[GitlabMrCondition::CiFailed],
+                None,
+                &["beta", "zeta"],
+            ),
+        );
+
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(
+            candidates[0].reasons,
+            ["ci_failed", "label:beta", "label:zeta"]
+        );
+        assert_eq!(
+            candidates[0].payload.get("labels").map(String::as_str),
+            Some("Alpha, beta, zeta")
+        );
+        assert!(
+            candidates[0]
+                .hydrated
+                .contains("- Labels: Alpha, beta, zeta"),
+            "hydration must list the labels: {}",
+            candidates[0].hydrated
+        );
+    }
+
+    #[test]
+    fn omitted_labels_filter_nothing_and_keep_reasons_unchanged() {
+        let labeled = with_labels(base_mr(105, "alice"), &["alpha"]);
+        let plain = base_mr(106, "alice");
+
+        let (candidates, _) = poll_ok(
+            vec![Reply::json(response(vec![labeled, plain], false, None))],
+            &identity("ruche-bot", &[], None),
+            NOW,
+            &trigger(GitlabMrState::Opened, None, &[], None),
+        );
+
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(
+            candidate(&candidates, "gitlab:mr:group/project!105").reasons,
+            ["opened"]
+        );
+        assert_eq!(
+            candidate(&candidates, "gitlab:mr:group/project!106").reasons,
+            ["opened"]
+        );
+        assert_eq!(
+            candidate(&candidates, "gitlab:mr:group/project!105")
+                .payload
+                .get("labels")
+                .map(String::as_str),
+            Some("alpha")
+        );
+        assert_eq!(
+            candidate(&candidates, "gitlab:mr:group/project!106")
+                .payload
+                .get("labels")
+                .map(String::as_str),
+            Some("")
+        );
+    }
+
+    #[test]
+    fn a_missing_labels_connection_is_tolerated() {
+        let mut mr = with_labels(base_mr(107, "alice"), &["alpha"]);
+        mr.as_object_mut()
+            .expect("merge request object")
+            .remove("labels");
+        let mut null_nodes = base_mr(108, "alice");
+        null_nodes["labels"] = json!({ "nodes": null });
+
+        let (candidates, _) = poll_ok(
+            vec![Reply::json(response(vec![mr, null_nodes], false, None))],
+            &identity("ruche-bot", &[], None),
+            NOW,
+            &trigger(GitlabMrState::Opened, None, &[], None),
+        );
+
+        assert_eq!(candidates.len(), 2);
+        for candidate in &candidates {
+            assert_eq!(
+                candidate.payload.get("labels").map(String::as_str),
+                Some("")
+            );
+            assert!(candidate.hydrated.contains("- Labels: none"));
+        }
     }
 
     #[test]
@@ -1764,6 +2006,83 @@ mod tests {
     }
 
     #[test]
+    fn the_label_filter_and_label_changes_keep_the_fingerprint() {
+        let conditions = [GitlabMrCondition::PendingThreads];
+        let plain = golden_fingerprint(golden_mr(), &conditions);
+        let labeled = with_labels(golden_mr(), &["ruche::review", "backend"]);
+        assert_eq!(golden_fingerprint(labeled.clone(), &conditions), plain);
+
+        let identity = identity("ruche-bot", &["dependabot"], None);
+        let filter = trigger_with_labels(
+            GitlabMrState::Opened,
+            None,
+            &conditions,
+            None,
+            &["ruche::review"],
+        );
+        let (filtered, _) = poll_ok(
+            vec![Reply::json(response(vec![labeled.clone()], false, None))],
+            &identity,
+            NOW,
+            &filter,
+        );
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].state_fingerprint, plain);
+
+        let mut removed = labeled;
+        removed["labels"] = json!({ "nodes": [] });
+        assert_eq!(golden_fingerprint(removed.clone(), &conditions), plain);
+
+        let mut readded = golden_mr();
+        readded["labels"] = json!({ "nodes": [{ "title": "RUCHE::REVIEW" }] });
+        assert_eq!(golden_fingerprint(readded.clone(), &conditions), plain);
+
+        let (hidden, _) = poll_ok(
+            vec![Reply::json(response(vec![removed], false, None))],
+            &identity,
+            NOW,
+            &filter,
+        );
+        assert!(hidden.is_empty());
+        let (returned, _) = poll_ok(
+            vec![Reply::json(response(vec![readded], false, None))],
+            &identity,
+            NOW,
+            &filter,
+        );
+        assert_eq!(returned.len(), 1);
+        assert_eq!(returned[0].state_fingerprint, filtered[0].state_fingerprint);
+    }
+
+    #[test]
+    fn a_new_head_sha_rotates_the_fingerprint_under_a_label_filter() {
+        let identity = identity("ruche-bot", &[], None);
+        let trigger = trigger_with_labels(
+            GitlabMrState::Opened,
+            None,
+            &[GitlabMrCondition::PendingThreads],
+            None,
+            &["ruche::review"],
+        );
+        let first = with_labels(golden_mr(), &["ruche::review"]);
+        let mut second = first.clone();
+        second["diffHeadSha"] = json!("def5678");
+
+        let poll = |mr: Value| {
+            let (candidates, _) = poll_ok(
+                vec![Reply::json(response(vec![mr], false, None))],
+                &identity,
+                NOW,
+                &trigger,
+            );
+            assert_eq!(candidates.len(), 1);
+            candidates[0].state_fingerprint.clone()
+        };
+
+        assert_ne!(poll(first), poll(second));
+    }
+
+    #[test]
     fn a_new_human_note_or_a_resolved_thread_rotates_the_fingerprint() {
         let conditions = [GitlabMrCondition::PendingThreads];
         // The persona-prefixed reply n3 settles thread-a; a later human note
@@ -1937,6 +2256,48 @@ mod tests {
         assert!(query.contains("includeSubgroups: true"));
         assert!(!query.contains("discussions"));
         assert_eq!(merged[0].body["variables"]["state"], "merged");
+    }
+
+    #[test]
+    fn both_graphql_queries_request_labels() {
+        let identity = identity("ruche-bot", &[], None);
+        let (_, pending) = poll_ok(
+            vec![Reply::json(response(
+                vec![base_mr(110, "alice")],
+                false,
+                None,
+            ))],
+            &identity,
+            NOW,
+            &trigger(
+                GitlabMrState::Opened,
+                None,
+                &[GitlabMrCondition::PendingThreads],
+                None,
+            ),
+        );
+        let query = pending[0].body["query"].as_str().expect("query string");
+        assert!(query.contains("labels { nodes { title } }"));
+        assert!(query.contains("discussions(first: 100)"));
+
+        let (_, ci) = poll_ok(
+            vec![Reply::json(response(
+                vec![base_mr(111, "alice")],
+                false,
+                None,
+            ))],
+            &identity,
+            NOW,
+            &trigger(
+                GitlabMrState::Opened,
+                None,
+                &[GitlabMrCondition::CiFailed],
+                None,
+            ),
+        );
+        let query = ci[0].body["query"].as_str().expect("query string");
+        assert!(query.contains("labels { nodes { title } }"));
+        assert!(!query.contains("discussions"));
     }
 
     #[test]
