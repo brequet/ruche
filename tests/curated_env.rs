@@ -142,6 +142,7 @@ printf '%s\n' '{"type":"text","part":{"text":"curated env ok"}}'
             run: &run,
             workspace: &workspace,
             prompt: "check the curated environment\n",
+            resume_session_id: None,
             env: &trigger,
             env_passthrough: &passthrough,
             harness: &harness,

@@ -80,6 +80,8 @@ pub struct PreparedRun {
     env: BTreeMap<String, String>,
     /// Every past Run of the same resource, across Playbooks, for Hydration.
     related: Vec<Run>,
+    /// Previous Harness session id to resume, when `session_reuse` is enabled.
+    resume_session_id: Option<String>,
 }
 
 impl PreparedRun {
@@ -168,7 +170,17 @@ where
 {
     let prepared = match prepare(store, clock, request)? {
         Preparation::Skipped(reason) => return Ok(CycleOutcome::Skipped(reason)),
-        Preparation::Started { run, env, related } => PreparedRun { run, env, related },
+        Preparation::Started {
+            run,
+            env,
+            related,
+            resume_session_id,
+        } => PreparedRun {
+            run,
+            env,
+            related,
+            resume_session_id,
+        },
     };
     execute_prepared_run(store, shell, execution, clock, request, prepared)
 }
@@ -201,6 +213,8 @@ where
     } else {
         Vec::new()
     };
+    let resume_session_id =
+        resume_session_id(request.playbook, &request.candidate.resource_key, &related);
     let start = if request.playbook.hooks().before().is_some() {
         StartPhase::HookBefore
     } else {
@@ -235,6 +249,7 @@ where
         run: Box::new(run),
         env,
         related,
+        resume_session_id,
     })
 }
 
@@ -259,7 +274,12 @@ where
     E: ExecutionPort,
     C: Clock,
 {
-    let PreparedRun { run, env, related } = prepared;
+    let PreparedRun {
+        run,
+        env,
+        related,
+        resume_session_id,
+    } = prepared;
     let mut run = *run;
 
     // The Workspace is created and seeded once, before any hook, and the same
@@ -370,9 +390,35 @@ where
             if is_human_cancel(request.cancel) {
                 return end_stopped(&mut context, &mut run);
             }
-            run_harness(&mut context, execution, &mut run, &related)
+            run_harness(
+                &mut context,
+                execution,
+                &mut run,
+                &related,
+                resume_session_id.as_deref(),
+            )
         }
     }
+}
+
+/// The most recent non-empty Harness session id of this Playbook and
+/// ResourceKey, when the Playbook opts into session reuse.
+fn resume_session_id(
+    playbook: &Playbook,
+    resource_key: &ResourceKey,
+    history: &[Run],
+) -> Option<String> {
+    if !playbook.session_reuse() {
+        return None;
+    }
+    history
+        .iter()
+        .rev()
+        .filter(|run| run.playbook() == playbook.name() && run.resource_key() == resource_key)
+        .filter_map(Run::harness_session_id)
+        .map(str::trim)
+        .find(|session_id| !session_id.is_empty())
+        .map(str::to_owned)
 }
 
 /// The outcome of deciding on a Candidate before any runner starts.
@@ -386,6 +432,9 @@ enum Preparation {
         /// Every past Run of the same resource, across Playbooks, for
         /// Hydration; empty for a `shell` Playbook.
         related: Vec<Run>,
+        /// Previous Harness session id to resume, when `session_reuse` is
+        /// enabled.
+        resume_session_id: Option<String>,
     },
 }
 
@@ -443,6 +492,8 @@ where
     } else {
         Vec::new()
     };
+    let resume_session_id =
+        resume_session_id(request.playbook, &request.candidate.resource_key, &history);
 
     let start = if request.playbook.hooks().before().is_some() {
         StartPhase::HookBefore
@@ -478,6 +529,7 @@ where
         run: Box::new(run),
         env,
         related,
+        resume_session_id,
     })
 }
 
@@ -492,6 +544,7 @@ fn run_harness<S, H, E, C>(
     execution: &mut E,
     run: &mut Run,
     related: &[Run],
+    resume_session_id: Option<&str>,
 ) -> Result<CycleOutcome, OrchestratorError>
 where
     S: StorePort,
@@ -523,6 +576,7 @@ where
         run: &context.request.run_id,
         workspace: context.target.workspace,
         prompt: &prompt,
+        resume_session_id,
         env: context.target.env,
         env_passthrough: harness.env_passthrough(),
         harness,
@@ -1141,6 +1195,7 @@ mod tests {
         harness: Vec<crate::domain::HarnessConfig>,
         workspaces: Vec<String>,
         timeouts: Vec<u64>,
+        resume_session_ids: Vec<Option<String>>,
     }
 
     impl FakeExecution {
@@ -1172,6 +1227,8 @@ mod tests {
             self.harness.push(request.harness.clone());
             self.workspaces.push(request.workspace.to_string());
             self.timeouts.push(request.timeout.as_secs());
+            self.resume_session_ids
+                .push(request.resume_session_id.map(str::to_owned));
             if let Some(error) = self.start_error.take() {
                 return Err(error);
             }
@@ -1237,6 +1294,43 @@ mod tests {
         markdown.push_str("---\n");
         markdown.push_str(OPENCODE_BODY);
         Playbook::parse(&markdown).unwrap()
+    }
+
+    fn session_reuse_playbook() -> Playbook {
+        Playbook::parse(
+            "---\nname: implement\nrunner: opencode\nsession_reuse: true\n\
+             on:\n  - source: jira\n    jql: \"project = SAM\"\n---\n\
+             # {{event.key}}\n",
+        )
+        .unwrap()
+    }
+
+    fn succeeded_run(
+        id: &str,
+        playbook: &str,
+        resource_key: ResourceKey,
+        fingerprint: &str,
+        session_id: Option<&str>,
+        started_at: u64,
+    ) -> Run {
+        Run::restore(
+            RunSpec {
+                id: RunId::new(id).unwrap(),
+                playbook,
+                runner_kind: RunnerKind::Opencode,
+                harness_session_id: session_id,
+                resource_key,
+                state_fingerprint: StateFingerprint::new(fingerprint).unwrap(),
+                started_at,
+                tokens: None,
+                cost: None,
+            },
+            RunState::Succeeded {
+                ended_at: started_at + 10,
+                summary: None,
+            },
+        )
+        .unwrap()
     }
 
     fn candidate(fingerprint: &str) -> Candidate {
@@ -2275,6 +2369,171 @@ limits:
         assert_eq!(
             store.audits[0].decision,
             TriggerDecision::Fire { attempt: 1 }
+        );
+    }
+
+    #[test]
+    fn session_reuse_is_opt_in_and_never_resumes_by_default() {
+        let playbook = opencode_playbook(&[]);
+        let candidate = candidate("fp-2");
+        let mut store = FakeStore::default();
+        store
+            .save_run(&succeeded_run(
+                "prior",
+                "implement",
+                candidate.resource_key.clone(),
+                "fp-1",
+                Some("ses-prev"),
+                10,
+            ))
+            .unwrap();
+        let mut shell = FakeShell::default();
+        let mut execution = FakeExecution::with_outcomes([Ok(harness_outcome(Some("done")))]);
+        let clock = FakeClock::advancing(100, 5);
+
+        let outcome = evaluate_and_run_playbook(
+            &mut store,
+            &mut shell,
+            &mut execution,
+            &clock,
+            &request(&playbook, &candidate, "run-1"),
+        )
+        .unwrap();
+
+        assert!(matches!(outcome, CycleOutcome::Finished(_)));
+        assert_eq!(execution.resume_session_ids, vec![None]);
+    }
+
+    #[test]
+    fn session_reuse_starts_fresh_then_resumes_the_previous_session() {
+        let playbook = session_reuse_playbook();
+        let first = candidate("fp-1");
+        let second = candidate("fp-2");
+        let mut store = FakeStore::default();
+        // Same resource, different Playbook: its session must not leak in.
+        store
+            .save_run(&succeeded_run(
+                "other-playbook",
+                "other",
+                first.resource_key.clone(),
+                "fp-other",
+                Some("ses-other"),
+                10,
+            ))
+            .unwrap();
+        let mut shell = FakeShell::default();
+        let mut execution = FakeExecution::with_outcomes([
+            Ok(harness_outcome(Some("first"))),
+            Ok(harness_outcome(Some("second"))),
+        ]);
+        let clock = FakeClock::advancing(100, 5);
+
+        evaluate_and_run_playbook(
+            &mut store,
+            &mut shell,
+            &mut execution,
+            &clock,
+            &request(&playbook, &first, "run-1"),
+        )
+        .unwrap();
+        evaluate_and_run_playbook(
+            &mut store,
+            &mut shell,
+            &mut execution,
+            &clock,
+            &request(&playbook, &second, "run-2"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            execution.resume_session_ids,
+            vec![None, Some("session-1".to_owned())]
+        );
+    }
+
+    #[test]
+    fn a_manual_run_with_session_reuse_passes_the_previous_session() {
+        let playbook = session_reuse_playbook();
+        let resource = ResourceKey::jira("SAM-123").unwrap();
+        let run_id = RunId::new("manual-2").unwrap();
+        let candidate = manual_candidate(&playbook, resource.clone(), &run_id);
+        let mut store = FakeStore::default();
+        store
+            .save_run(&succeeded_run(
+                "prior",
+                "implement",
+                resource,
+                "fp-1",
+                Some("ses-prev"),
+                10,
+            ))
+            .unwrap();
+        let mut shell = FakeShell::default();
+        let mut execution = FakeExecution::with_outcomes([Ok(harness_outcome(Some("done")))]);
+        let clock = FakeClock::advancing(200, 5);
+        let cancel = CancellationToken::new();
+        let request = CycleRequest {
+            playbook: &playbook,
+            candidate: &candidate,
+            config: cycle_config(),
+            run_id: run_id.clone(),
+            ruche_url: "http://127.0.0.1:7420",
+            cancel: &cancel,
+        };
+
+        let prepared = prepare_manual_run(&mut store, &clock, &request).unwrap();
+        let outcome = execute_prepared_run(
+            &mut store,
+            &mut shell,
+            &mut execution,
+            &clock,
+            &request,
+            prepared,
+        )
+        .unwrap();
+
+        assert!(matches!(outcome, CycleOutcome::Finished(_)));
+        assert_eq!(
+            execution.resume_session_ids,
+            vec![Some("ses-prev".to_owned())]
+        );
+    }
+
+    #[test]
+    fn resume_session_lookup_skips_missing_sessions_and_other_resources() {
+        let playbook = session_reuse_playbook();
+        let resource = ResourceKey::jira("SAM-123").unwrap();
+        let other = ResourceKey::jira("SAM-999").unwrap();
+        let history = [
+            succeeded_run(
+                "with-session",
+                "implement",
+                resource.clone(),
+                "fp-1",
+                Some("ses-old"),
+                10,
+            ),
+            succeeded_run(
+                "without-session",
+                "implement",
+                resource.clone(),
+                "fp-2",
+                None,
+                20,
+            ),
+            succeeded_run(
+                "other-resource",
+                "implement",
+                other,
+                "fp-3",
+                Some("ses-wrong"),
+                30,
+            ),
+        ];
+
+        assert_eq!(
+            resume_session_id(&playbook, &resource, &history).as_deref(),
+            Some("ses-old")
         );
     }
 

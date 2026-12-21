@@ -5,7 +5,8 @@
 //! `.ruche.prompt.md` and attached as the child's standard input. Keeping the
 //! prompt off argv avoids the Windows command-line length limit and preserves
 //! its text unchanged. `standalone` defaults to true and can be disabled so
-//! the command omits `--standalone`.
+//! the command omits `--standalone`. When a Playbook enables `session_reuse`,
+//! the adapter passes `--session <id>` for the previous Harness session.
 //! When the `harness` configuration sets a model, agent or permission, the
 //! adapter writes a workspace-local `opencode.json` only when the Workspace
 //! does not already contain one: a template-provided file always wins.
@@ -432,6 +433,13 @@ fn harness_command(binary: &Path, request: ExecutionRequest<'_>, workspace: &Pat
         process.arg("--standalone");
     }
     process.arg("--format").arg("json").current_dir(workspace);
+    if let Some(session_id) = request
+        .resume_session_id
+        .map(str::trim)
+        .filter(|session_id| !session_id.is_empty())
+    {
+        process.arg("--session").arg(session_id);
+    }
     configure_child_env(&mut process, request.env_passthrough, request.env);
     process
 }
@@ -976,6 +984,7 @@ mod tests {
             run: run_id(),
             workspace,
             prompt,
+            resume_session_id: None,
             env,
             env_passthrough: &[],
             harness: empty_harness(),
@@ -997,6 +1006,7 @@ mod tests {
             run: run_id(),
             workspace,
             prompt,
+            resume_session_id: None,
             env,
             env_passthrough,
             harness,
@@ -1165,6 +1175,68 @@ echo '{"type":"text","part":{"text":"done"}}'
         assert_eq!(
             args.lines().collect::<Vec<_>>(),
             ["run", "--format", "json"]
+        );
+    }
+
+    #[test]
+    fn passes_the_session_flag_only_when_resuming() {
+        let temp = TempDir::new();
+        let mut adapter = adapter(
+            &temp,
+            r#"#!/bin/sh
+set -eu
+printf '%s\n' "$@" > args.txt
+cat > /dev/null
+echo '{"type":"step_start","sessionID":"session-1"}'
+echo '{"type":"text","part":{"text":"done"}}'
+"#,
+        );
+        let workspace = run_workspace(&temp);
+        let env = env();
+        let harness = empty_harness();
+
+        let first = adapter
+            .start(request_with_harness(
+                &workspace,
+                "first",
+                &env,
+                harness,
+                &[],
+                10,
+            ))
+            .unwrap();
+        adapter.wait(&first).unwrap();
+        let args = fs::read_to_string(workspace.path().join("args.txt")).unwrap();
+        assert_eq!(
+            args.lines().collect::<Vec<_>>(),
+            ["run", "--standalone", "--format", "json"]
+        );
+
+        let mut resume = request_with_harness(&workspace, "second", &env, harness, &[], 10);
+        resume.resume_session_id = Some("ses_prev");
+        let second = adapter.start(resume).unwrap();
+        adapter.wait(&second).unwrap();
+        let args = fs::read_to_string(workspace.path().join("args.txt")).unwrap();
+        assert_eq!(
+            args.lines().collect::<Vec<_>>(),
+            [
+                "run",
+                "--standalone",
+                "--format",
+                "json",
+                "--session",
+                "ses_prev"
+            ]
+        );
+
+        let mut blank = request_with_harness(&workspace, "third", &env, harness, &[], 10);
+        blank.resume_session_id = Some("   ");
+        let third = adapter.start(blank).unwrap();
+        adapter.wait(&third).unwrap();
+        let args = fs::read_to_string(workspace.path().join("args.txt")).unwrap();
+        assert_eq!(
+            args.lines().collect::<Vec<_>>(),
+            ["run", "--standalone", "--format", "json"]
         );
     }
 

@@ -180,6 +180,7 @@ pub struct Playbook {
     name: String,
     runner: RunnerKind,
     shell_interpreter: Option<String>,
+    session_reuse: bool,
     triggers: Vec<TriggerSpec>,
     max_attempts: u32,
     cooldown: Option<DurationSpec>,
@@ -221,6 +222,12 @@ impl Playbook {
     /// Optional shell interpreter override for `runner: shell`.
     pub fn shell_interpreter(&self) -> Option<&str> {
         self.shell_interpreter.as_deref()
+    }
+
+    /// Whether the Harness resumes the most recent session of this Playbook
+    /// and ResourceKey instead of starting a fresh one.
+    pub const fn session_reuse(&self) -> bool {
+        self.session_reuse
     }
 
     /// The declared triggers.
@@ -309,6 +316,9 @@ impl Playbook {
         if let Some(timeout) = raw.timeout {
             ensure_positive("timeout", timeout)?;
         }
+        if raw.session_reuse && raw.runner != RunnerKind::Opencode {
+            return Err(PlaybookParseError::SessionReuseUnsupported);
+        }
         if let Some(template) = &raw.workspace_template {
             ensure_non_empty("workspace_template", template)?;
             ensure_no_template("workspace_template", template)?;
@@ -328,6 +338,7 @@ impl Playbook {
             name: raw.name,
             runner: raw.runner,
             shell_interpreter: raw.shell_interpreter,
+            session_reuse: raw.session_reuse,
             triggers: raw.on,
             max_attempts: raw.max_attempts,
             cooldown: raw.cooldown,
@@ -428,6 +439,10 @@ struct Frontmatter {
     runner: RunnerKind,
     #[serde(default)]
     shell_interpreter: Option<String>,
+    /// Resume the latest Harness session for the same Playbook and
+    /// ResourceKey. Only valid with `runner: opencode`.
+    #[serde(default)]
+    session_reuse: bool,
     on: Vec<TriggerSpec>,
     #[serde(default = "default_max_attempts")]
     max_attempts: u32,
@@ -535,6 +550,9 @@ pub enum PlaybookParseError {
     /// A merged merge request trigger omitted its lookback window.
     #[error("`on.gitlab.mr` with `state: merged` requires a `lookback_window`")]
     MissingLookbackWindow,
+    /// `session_reuse` was enabled on a non-`opencode` Runner.
+    #[error("`session_reuse` is only valid with `runner: opencode`")]
+    SessionReuseUnsupported,
     /// A required string was empty.
     #[error("`{field}` must not be empty")]
     EmptyField {
@@ -696,6 +714,51 @@ echo "deploying $EVENT_KEY from $EVENT_SOURCE_BRANCH"
             }
             other => panic!("unexpected trigger: {other:?}"),
         }
+    }
+
+    #[test]
+    fn session_reuse_defaults_false_and_parses_for_opencode() {
+        assert!(!parse(MAINTAIN_MR).session_reuse());
+        let markdown = r#"---
+name: maintain
+runner: opencode
+session_reuse: true
+on:
+  - source: jira
+    jql: "project = SAM"
+---
+Handle {{event.title}}.
+"#;
+        assert!(parse(markdown).session_reuse());
+        let disabled = r#"---
+name: review
+runner: opencode
+session_reuse: false
+on:
+  - source: jira
+    jql: "project = SAM"
+---
+Review {{event.title}}.
+"#;
+        assert!(!parse(disabled).session_reuse());
+    }
+
+    #[test]
+    fn rejects_session_reuse_on_a_shell_runner() {
+        let markdown = r#"---
+name: deploy
+runner: shell
+session_reuse: true
+on:
+  - source: cron
+    schedule: "0 * * * *"
+---
+echo deploy
+"#;
+        assert_eq!(
+            Playbook::parse(markdown).unwrap_err(),
+            PlaybookParseError::SessionReuseUnsupported
+        );
     }
 
     #[test]
@@ -1479,5 +1542,9 @@ echo tick
                 .as_str()
                 .is_some_and(|description| description.contains("case-insensitively"))
         );
+        let session_reuse =
+            find_property(&json, "session_reuse").expect("schema must expose session_reuse");
+        assert_eq!(session_reuse["type"], "boolean");
+        assert_eq!(session_reuse["default"], false);
     }
 }

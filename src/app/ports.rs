@@ -345,6 +345,9 @@ pub struct ExecutionRequest<'a> {
     pub workspace: &'a Workspace,
     /// The fully rendered agent prompt.
     pub prompt: &'a str,
+    /// Previous Harness session id to resume when the Playbook enables
+    /// `session_reuse`; absent starts a fresh session.
+    pub resume_session_id: Option<&'a str>,
     /// Trigger variables added to the curated child environment.
     pub env: &'a BTreeMap<String, String>,
     /// Daemon environment variables explicitly allowlisted for this execution.
