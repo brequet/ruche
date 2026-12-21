@@ -14,13 +14,13 @@ use thiserror::Error;
 use super::hydration::Hydration;
 use super::ports::{
     CancellationToken, Clock, ExecutionError, ExecutionPort, ExecutionRequest, ExecutionStatus,
-    ShellCommand, ShellError, ShellOutcome, ShellPort, StoreError, StorePort, Workspace,
-    WorkspaceError, WorkspacePort,
+    ShellCommand, ShellError, ShellOutcome, ShellPort, StopReason, StoreError, StorePort,
+    Workspace, WorkspaceError, WorkspacePort,
 };
 use crate::domain::{
-    ActivePhase, Candidate, CandidateVars, Config, DurationSpec, FailurePhase, Playbook, Run,
-    RunError, RunId, RunSpec, RunnerKind, SkipReason, StartPhase, TemplateVars, TriggerAudit,
-    TriggerDecision, TriggerPolicy, decide, render,
+    ActivePhase, Candidate, CandidateVars, Config, DurationSpec, FailurePhase, Playbook,
+    ResourceKey, Run, RunError, RunId, RunSpec, RunnerKind, SkipReason, StartPhase,
+    StateFingerprint, TemplateVars, TriggerAudit, TriggerDecision, TriggerPolicy, decide, render,
 };
 
 /// Everything one orchestration cycle needs.
@@ -64,6 +64,54 @@ pub enum OrchestratorError {
     /// A Run transition was refused; this is a bug in the orchestrator.
     #[error(transparent)]
     Run(#[from] RunError),
+    /// A manual trigger found the single execution slot already occupied.
+    #[error("a Run already holds the execution slot")]
+    SlotBusy,
+}
+
+/// A Run that has been persisted active and audited, ready to execute.
+///
+/// Preparation is separated from execution so a manual trigger can return its
+/// Run identity promptly while the slow runner work continues in the
+/// background.
+#[derive(Debug, Clone)]
+pub struct PreparedRun {
+    run: Box<Run>,
+    env: BTreeMap<String, String>,
+    /// Every past Run of the same resource, across Playbooks, for Hydration.
+    related: Vec<Run>,
+}
+
+impl PreparedRun {
+    /// The active Run this preparation persisted.
+    pub fn run(&self) -> &Run {
+        &self.run
+    }
+}
+
+/// Build the Candidate of a manual trigger.
+///
+/// The StateFingerprint is derived from the Playbook, ResourceKey and Run
+/// identity, so every manual trigger is a fresh fingerprint that cannot
+/// collide with a Source's observation or with another manual Run. The
+/// fingerprint is lowercase SHA-256 hex, exactly like every Source's.
+pub fn manual_candidate(
+    playbook: &Playbook,
+    resource_key: ResourceKey,
+    run_id: &RunId,
+) -> Candidate {
+    let fingerprint = StateFingerprint::builder("manual-v1")
+        .field("playbook", playbook.name())
+        .field("resource_key", &resource_key.to_string())
+        .field("run_id", run_id.as_str())
+        .finish();
+    Candidate::new(
+        resource_key,
+        fingerprint,
+        vec!["manual".to_owned()],
+        BTreeMap::new(),
+        String::new(),
+    )
 }
 
 /// Release Runs left active by a previous process.
@@ -104,10 +152,101 @@ where
     E: ExecutionPort,
     C: Clock,
 {
-    let (mut run, env, related) = match prepare(store, clock, request)? {
+    let prepared = match prepare(store, clock, request)? {
         Preparation::Skipped(reason) => return Ok(CycleOutcome::Skipped(reason)),
-        Preparation::Started { run, env, related } => (*run, env, related),
+        Preparation::Started { run, env, related } => PreparedRun { run, env, related },
     };
+    execute_prepared_run(store, shell, execution, clock, request, prepared)
+}
+
+/// Prepare a manual Run without consulting the trigger policy.
+///
+/// The submission bypasses Source polling and every skip reason (a human
+/// explicitly asked for it), but it still respects the single execution slot
+/// and records a `Fire` audit with the Run id.
+///
+/// # Errors
+///
+/// Returns [`OrchestratorError::SlotBusy`] when a Run already holds the slot,
+/// [`OrchestratorError::Store`] when the Run or audit cannot be persisted.
+pub fn prepare_manual_run<S, C>(
+    store: &mut S,
+    clock: &C,
+    request: &CycleRequest<'_>,
+) -> Result<PreparedRun, OrchestratorError>
+where
+    S: StorePort,
+    C: Clock,
+{
+    if store.has_active_run()? {
+        return Err(OrchestratorError::SlotBusy);
+    }
+    let now = clock.now_secs();
+    let related = if request.playbook.runner() == RunnerKind::Opencode {
+        store.list_runs(None, Some(&request.candidate.resource_key))?
+    } else {
+        Vec::new()
+    };
+    let start = if request.playbook.hooks().before().is_some() {
+        StartPhase::HookBefore
+    } else {
+        StartPhase::Executing
+    };
+    let run = Run::start(
+        RunSpec {
+            id: request.run_id.clone(),
+            playbook: request.playbook.name(),
+            runner_kind: request.playbook.runner(),
+            harness_session_id: None,
+            resource_key: request.candidate.resource_key.clone(),
+            state_fingerprint: request.candidate.state_fingerprint.clone(),
+            started_at: now,
+            tokens: None,
+            cost: None,
+        },
+        start,
+    );
+    store.save_run(&run)?;
+    store.record_audit(&TriggerAudit::new(
+        request.playbook.name(),
+        request.candidate.resource_key.clone(),
+        request.candidate.state_fingerprint.clone(),
+        now,
+        TriggerDecision::Fire { attempt: 1 },
+        Some(request.run_id.clone()),
+    ))?;
+
+    let env = environment(&run, 1, request.candidate, request.ruche_url);
+    Ok(PreparedRun {
+        run: Box::new(run),
+        env,
+        related,
+    })
+}
+
+/// Execute a Run that has already been prepared, persisted and audited.
+///
+/// # Errors
+///
+/// Returns a store or transition error when the Run cannot be persisted or
+/// advanced. A runner-level problem is recorded on the Run instead of being
+/// returned.
+pub fn execute_prepared_run<S, H, E, C>(
+    store: &mut S,
+    shell: &mut H,
+    execution: &mut E,
+    clock: &C,
+    request: &CycleRequest<'_>,
+    prepared: PreparedRun,
+) -> Result<CycleOutcome, OrchestratorError>
+where
+    S: StorePort,
+    H: ShellPort + WorkspacePort,
+    E: ExecutionPort,
+    C: Clock,
+{
+    let PreparedRun { run, env, related } = prepared;
+    let mut run = *run;
 
     // The Workspace is created and seeded once, before any hook, and the same
     // directory is handed to the shell and to the Harness.
@@ -133,6 +272,7 @@ where
         env: &env,
         env_passthrough: request.config.limits().env_passthrough(),
         timeout,
+        cancel: request.cancel,
     };
     let mut context = RunContext {
         store,
@@ -150,7 +290,11 @@ where
     }
 
     if let Some(script) = request.playbook.hooks().before() {
-        match shell_step(context.shell.run(context.target.command(script))) {
+        let result = shell_step(context.shell.run(context.target.command(script)));
+        if is_human_cancel(request.cancel) {
+            return end_stopped(&mut context, &mut run);
+        }
+        match result {
             Ok(_) => {
                 run.enter_executing()?;
                 context.store.save_run(&run)?;
@@ -168,11 +312,15 @@ where
     // Only the executing step knows the Runner.
     match request.playbook.runner() {
         RunnerKind::Shell => {
-            match shell_step(
+            let result = shell_step(
                 context
                     .shell
                     .run(context.target.command(request.playbook.body())),
-            ) {
+            );
+            if is_human_cancel(request.cancel) {
+                return end_stopped(&mut context, &mut run);
+            }
+            match result {
                 Ok(stdout) => complete_success(&mut context, &mut run, summary_of(&stdout)),
                 Err(error) => end_failure(
                     &mut context,
@@ -343,7 +491,7 @@ where
         Err(ExecutionError::TimedOut) => {
             return end_failure(context, run, Failure::timed_out(FailurePhase::Runner));
         }
-        Err(ExecutionError::Cancelled) => return end_interrupted(context, run),
+        Err(ExecutionError::Cancelled) => return end_stopped(context, run),
         Err(error) => {
             return end_failure(
                 context,
@@ -375,10 +523,10 @@ where
                 ExecutionStatus::TimedOut => {
                     end_failure(context, run, Failure::timed_out(FailurePhase::Runner))
                 }
-                ExecutionStatus::Cancelled => end_interrupted(context, run),
+                ExecutionStatus::Cancelled => end_stopped(context, run),
             }
         }
-        Err(ExecutionError::Cancelled) => end_interrupted(context, run),
+        Err(ExecutionError::Cancelled) => end_stopped(context, run),
         Err(error) => end_failure(
             context,
             run,
@@ -463,10 +611,17 @@ where
     H: ShellPort,
     C: Clock,
 {
+    if is_human_cancel(context.request.cancel) {
+        return end_stopped(context, run);
+    }
     if let Some(script) = context.request.playbook.hooks().after_success() {
         run.enter_hook_after()?;
         context.store.save_run(run)?;
-        match shell_step(context.shell.run(context.target.command(script))) {
+        let result = shell_step(context.shell.run(context.target.command(script)));
+        if is_human_cancel(context.request.cancel) {
+            return end_stopped(context, run);
+        }
+        match result {
             Ok(_) => run.succeed(context.clock.now_secs(), summary)?,
             Err(ShellStepError::Failed(error)) => {
                 run.complete_with_hook_error(context.clock.now_secs(), summary, error)?;
@@ -511,6 +666,7 @@ struct Target<'a> {
     env: &'a BTreeMap<String, String>,
     env_passthrough: &'a [String],
     timeout: DurationSpec,
+    cancel: &'a CancellationToken,
 }
 
 impl Target<'_> {
@@ -523,6 +679,7 @@ impl Target<'_> {
             env: self.env,
             env_passthrough: self.env_passthrough,
             timeout: self.timeout,
+            cancel: self.cancel,
         }
     }
 }
@@ -582,14 +739,18 @@ where
     Ok(CycleOutcome::Finished(Box::new(run.clone())))
 }
 
-/// End a Run whose Harness was stopped by Daemon shutdown.
+fn is_human_cancel(cancel: &CancellationToken) -> bool {
+    cancel.stop_reason() == Some(StopReason::HumanCancel)
+}
+
+/// End a Run whose Harness was stopped, preserving why it was stopped.
 ///
-/// This is an interruption, not a human cancellation: the state records that
-/// the Daemon went away while the Run was active, so the same
-/// StateFingerprint may be retried and the interrupted Run consumes neither an
-/// Attempt nor Run budget. A deliberate human cancellation would use
-/// [`Run::cancel`] instead.
-fn end_interrupted<S, H, C>(
+/// A Daemon shutdown records `Interrupted`: the same StateFingerprint may be
+/// retried and the Run consumes neither an Attempt nor Run budget. A human
+/// cancellation records `Cancelled`: that is a decision, not a transient stop,
+/// so the same StateFingerprint is never retried. A token stopped without an
+/// explicit reason keeps the legacy shutdown interpretation.
+fn end_stopped<S, H, C>(
     context: &mut RunContext<'_, '_, S, H, C>,
     run: &mut Run,
 ) -> Result<CycleOutcome, OrchestratorError>
@@ -597,7 +758,11 @@ where
     S: StorePort,
     C: Clock,
 {
-    run.interrupt(context.clock.now_secs())?;
+    let now = context.clock.now_secs();
+    match context.request.cancel.stop_reason() {
+        Some(StopReason::HumanCancel) => run.cancel(now)?,
+        Some(StopReason::Shutdown) | None => run.interrupt(now)?,
+    }
     context.store.save_run(run)?;
     Ok(CycleOutcome::Finished(Box::new(run.clone())))
 }
@@ -2347,6 +2512,261 @@ limits:
     }
 
     #[test]
+    fn a_human_cancelled_execution_records_cancelled_and_runs_no_after_failure() {
+        let playbook = opencode_playbook(&[("after_failure", "./after_failure.sh")]);
+        let candidate = candidate("fp-1");
+        let mut store = FakeStore::default();
+        let mut shell = FakeShell::default();
+        let mut execution =
+            FakeExecution::with_outcomes([Ok(harness_outcome_with(ExecutionStatus::Cancelled))]);
+        let clock = FakeClock::advancing(100, 5);
+        let cancel = CancellationToken::new();
+        cancel.stop(StopReason::HumanCancel);
+        let run_id = RunId::new("run-1").unwrap();
+        let request = CycleRequest {
+            playbook: &playbook,
+            candidate: &candidate,
+            config: cycle_config(),
+            run_id,
+            ruche_url: "http://127.0.0.1:7420",
+            cancel: &cancel,
+        };
+
+        let outcome =
+            evaluate_and_run_playbook(&mut store, &mut shell, &mut execution, &clock, &request)
+                .unwrap();
+
+        let CycleOutcome::Finished(run) = outcome else {
+            panic!("expected a finished run, got {outcome:?}");
+        };
+        assert_eq!(run.state(), &RunState::Cancelled { ended_at: 105 });
+        assert_eq!(store.runs.first().map(Run::state), Some(run.state()));
+        assert!(shell.scripts.is_empty());
+    }
+
+    #[test]
+    fn a_human_cancelled_start_records_cancelled() {
+        let playbook = opencode_playbook(&[]);
+        let candidate = candidate("fp-1");
+        let mut store = FakeStore::default();
+        let mut shell = FakeShell::default();
+        let mut execution = FakeExecution::cancelled_at_start();
+        let clock = FakeClock::advancing(100, 5);
+        let cancel = CancellationToken::new();
+        cancel.stop(StopReason::HumanCancel);
+        let request = CycleRequest {
+            playbook: &playbook,
+            candidate: &candidate,
+            config: cycle_config(),
+            run_id: RunId::new("run-1").unwrap(),
+            ruche_url: "http://127.0.0.1:7420",
+            cancel: &cancel,
+        };
+
+        let outcome =
+            evaluate_and_run_playbook(&mut store, &mut shell, &mut execution, &clock, &request)
+                .unwrap();
+
+        let CycleOutcome::Finished(run) = outcome else {
+            panic!("expected a finished run, got {outcome:?}");
+        };
+        assert_eq!(run.state(), &RunState::Cancelled { ended_at: 105 });
+        assert!(!store.runs.iter().any(|run| run.state().is_active()));
+    }
+
+    #[test]
+    fn a_human_cancelled_shell_run_records_cancelled_and_skips_success_hook() {
+        let playbook = playbook(&[("after_success", "./after_success.sh")]);
+        let candidate = candidate("fp-1");
+        let mut store = FakeStore::default();
+        let mut shell = FakeShell::with_outcomes([success("done")]);
+        let mut execution = FakeExecution::default();
+        let clock = FakeClock::advancing(100, 5);
+        let cancel = CancellationToken::new();
+        cancel.stop(StopReason::HumanCancel);
+        let request = CycleRequest {
+            playbook: &playbook,
+            candidate: &candidate,
+            config: cycle_config(),
+            run_id: RunId::new("run-1").unwrap(),
+            ruche_url: "http://127.0.0.1:7420",
+            cancel: &cancel,
+        };
+
+        let outcome =
+            evaluate_and_run_playbook(&mut store, &mut shell, &mut execution, &clock, &request)
+                .unwrap();
+
+        let CycleOutcome::Finished(run) = outcome else {
+            panic!("expected a finished run, got {outcome:?}");
+        };
+        assert_eq!(run.state(), &RunState::Cancelled { ended_at: 105 });
+        assert_eq!(shell.scripts, vec![BODY]);
+        assert_eq!(store.runs.first().map(Run::state), Some(run.state()));
+    }
+
+    #[test]
+    fn a_human_cancelled_fingerprint_is_not_retried() {
+        let playbook = opencode_playbook(&[]);
+        let candidate = candidate("fp-1");
+        let mut store = FakeStore::default();
+        let mut shell = FakeShell::default();
+        let mut execution =
+            FakeExecution::with_outcomes([Ok(harness_outcome_with(ExecutionStatus::Cancelled))]);
+        let clock = FakeClock::advancing(100, 5);
+        let cancel = CancellationToken::new();
+        cancel.stop(StopReason::HumanCancel);
+        let first = CycleRequest {
+            playbook: &playbook,
+            candidate: &candidate,
+            config: cycle_config(),
+            run_id: RunId::new("run-1").unwrap(),
+            ruche_url: "http://127.0.0.1:7420",
+            cancel: &cancel,
+        };
+        let outcome =
+            evaluate_and_run_playbook(&mut store, &mut shell, &mut execution, &clock, &first)
+                .unwrap();
+        assert!(matches!(
+            outcome,
+            CycleOutcome::Finished(run) if matches!(run.state(), RunState::Cancelled { .. })
+        ));
+
+        let second = CycleRequest {
+            playbook: &playbook,
+            candidate: &candidate,
+            config: cycle_config(),
+            run_id: RunId::new("run-2").unwrap(),
+            ruche_url: "http://127.0.0.1:7420",
+            cancel: &CancellationToken::new(),
+        };
+        let outcome =
+            evaluate_and_run_playbook(&mut store, &mut shell, &mut execution, &clock, &second)
+                .unwrap();
+        assert_eq!(outcome, CycleOutcome::Skipped(SkipReason::Cancelled));
+        assert_eq!(
+            execution.prompts.len(),
+            1,
+            "the cancelled fingerprint must not retry"
+        );
+        assert_eq!(store.runs.len(), 1);
+        assert_eq!(store.audits.len(), 2);
+        assert_eq!(
+            store.audits[1].decision,
+            TriggerDecision::Skip(SkipReason::Cancelled)
+        );
+    }
+
+    #[test]
+    fn a_manual_run_bypasses_the_trigger_policy_and_records_fire() {
+        let playbook = playbook(&[]);
+        let resource = ResourceKey::jira("SAM-123").unwrap();
+        let run_id = RunId::new("manual-1").unwrap();
+        let candidate = manual_candidate(&playbook, resource.clone(), &run_id);
+        assert_eq!(candidate.state_fingerprint.as_str().len(), 64);
+        assert!(
+            candidate
+                .state_fingerprint
+                .as_str()
+                .chars()
+                .all(|character| character.is_ascii_hexdigit())
+        );
+        assert_eq!(
+            candidate,
+            manual_candidate(&playbook, resource.clone(), &run_id)
+        );
+        assert_ne!(
+            candidate.state_fingerprint,
+            manual_candidate(
+                &playbook,
+                resource.clone(),
+                &RunId::new("manual-2").unwrap()
+            )
+            .state_fingerprint
+        );
+
+        let mut store = FakeStore::default();
+        // A prior success on the resource must not skip a manual trigger.
+        let mut prior = started_run(ResourceKey::jira("SAM-123").unwrap(), StartPhase::Executing);
+        prior.succeed(101, None).unwrap();
+        store.save_run(&prior).unwrap();
+        let mut shell = FakeShell::with_outcomes([success("manual done")]);
+        let clock = FakeClock::advancing(200, 5);
+        let cancel = CancellationToken::new();
+        let request = CycleRequest {
+            playbook: &playbook,
+            candidate: &candidate,
+            config: cycle_config(),
+            run_id: run_id.clone(),
+            ruche_url: "http://127.0.0.1:7420",
+            cancel: &cancel,
+        };
+        let prepared = prepare_manual_run(&mut store, &clock, &request).unwrap();
+        assert_eq!(prepared.run().id(), &run_id);
+        assert!(matches!(
+            prepared.run().state(),
+            RunState::Active {
+                phase: ActivePhase::Executing
+            }
+        ));
+        let mut execution = FakeExecution::default();
+        let outcome = execute_prepared_run(
+            &mut store,
+            &mut shell,
+            &mut execution,
+            &clock,
+            &request,
+            prepared,
+        )
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            CycleOutcome::Finished(run)
+                if matches!(run.state(), RunState::Succeeded { .. })
+        ));
+        let audit = store
+            .audits
+            .iter()
+            .rev()
+            .find(|audit| audit.run_id.as_ref() == Some(&run_id))
+            .expect("manual audit");
+        assert_eq!(audit.decision, TriggerDecision::Fire { attempt: 1 });
+        assert_eq!(audit.resource_key, resource);
+        assert_eq!(audit.state_fingerprint, candidate.state_fingerprint);
+    }
+
+    #[test]
+    fn preparing_a_manual_run_refuses_a_busy_slot() {
+        let playbook = playbook(&[]);
+        let resource = ResourceKey::jira("SAM-9").unwrap();
+        let run_id = RunId::new("manual-1").unwrap();
+        let candidate = manual_candidate(&playbook, resource, &run_id);
+        let mut store = FakeStore::default();
+        store
+            .save_run(&started_run(
+                ResourceKey::jira("SAM-1").unwrap(),
+                StartPhase::Executing,
+            ))
+            .unwrap();
+        let clock = FakeClock::advancing(200, 5);
+        let cancel = CancellationToken::new();
+        let request = CycleRequest {
+            playbook: &playbook,
+            candidate: &candidate,
+            config: cycle_config(),
+            run_id,
+            ruche_url: "http://127.0.0.1:7420",
+            cancel: &cancel,
+        };
+
+        assert!(matches!(
+            prepare_manual_run(&mut store, &clock, &request),
+            Err(OrchestratorError::SlotBusy)
+        ));
+        assert_eq!(store.runs.len(), 1);
+    }
+
+    #[test]
     fn a_cancelled_execution_interrupts_the_run_without_after_failure() {
         let playbook = opencode_playbook(&[("after_failure", "./after_failure.sh")]);
         let candidate = candidate("fp-1");
@@ -2669,6 +3089,7 @@ limits:
             env: &env,
             env_passthrough: &[],
             timeout: DurationSpec::from_secs(30),
+            cancel: request.cancel,
         };
         let mut context = RunContext {
             store: &mut store,

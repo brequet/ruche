@@ -42,6 +42,15 @@ pub const RUN_BY_ID_PATH: &str = "/api/runs/:id";
 /// Route pattern for fetching one Run's transcript by id.
 pub const RUN_TRANSCRIPT_PATH: &str = "/api/runs/:id/transcript";
 
+/// Route pattern for cancelling one active Run by id.
+pub const RUN_CANCEL_PATH: &str = "/api/runs/:id/cancel";
+
+/// Route pattern for manually starting a Playbook against one ResourceKey.
+pub const PLAYBOOK_RUN_PATH: &str = "/api/playbooks/:name/run";
+
+/// Route for reloading Playbooks from the Daemon's directory.
+pub const RELOAD_PATH: &str = "/api/reload";
+
 /// Route for creating and listing Correlations.
 pub const CORRELATIONS_PATH: &str = "/api/correlations";
 
@@ -51,6 +60,16 @@ pub const AUDITS_PATH: &str = "/api/audits";
 /// Default Daemon base URL when `$RUCHE_URL` is not set.
 pub fn default_ruche_url() -> String {
     format!("http://{DEFAULT_HOST}:{DEFAULT_PORT}")
+}
+
+/// The route path cancelling one Run by id.
+pub fn run_cancel_path(id: &RunId) -> String {
+    format!("{RUNS_PATH}/{id}/cancel")
+}
+
+/// The route path manually running one Playbook by name.
+pub fn playbook_run_path(name: &str) -> String {
+    format!("/api/playbooks/{name}/run")
 }
 
 /// Response body of `GET /health`.
@@ -382,6 +401,38 @@ impl TryFrom<&CorrelationDto> for Correlation {
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("invalid daemon payload: {0}")]
 pub struct DtoError(String);
+
+/// Request body of `POST /api/playbooks/:name/run`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriggerRunRequest {
+    /// Canonical ResourceKey the manual Run works on.
+    pub resource_key: String,
+}
+
+/// Response body of `POST /api/reload`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReloadResponse {
+    /// Names of the Playbooks now active, in sorted path order.
+    pub playbooks: Vec<String>,
+}
+
+/// One Playbook file error in a rejected reload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReloadFileErrorDto {
+    /// Offending file (or directory).
+    pub path: String,
+    /// Why loading that file failed.
+    pub error: String,
+}
+
+/// Response body of a rejected `POST /api/reload` (422).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReloadErrorResponse {
+    /// Human-readable summary.
+    pub error: String,
+    /// Per-file validation errors.
+    pub errors: Vec<ReloadFileErrorDto>,
+}
 
 /// Standard JSON error envelope returned by the HTTP API on 4xx/5xx responses.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -5,6 +5,7 @@
 pub mod api;
 pub mod api_store;
 pub mod cli;
+pub(crate) mod control;
 pub mod daemon;
 pub mod http;
 pub mod http_client;

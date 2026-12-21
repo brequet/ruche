@@ -4,25 +4,23 @@ use std::collections::BTreeMap;
 #[cfg(test)]
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use thiserror::Error;
 
 use crate::adapters::api::{DEFAULT_HOST, DEFAULT_PORT};
-use crate::adapters::http::SharedStore;
-use crate::adapters::loader::{self, LoadError, SystemClock};
-use crate::adapters::lockfile::RucheLock;
-use crate::adapters::opencode::OpenCodeAdapter;
-use crate::adapters::shell::ShellRunner;
-use crate::adapters::sources::{SourceRegistry, configured_registry};
-use crate::adapters::sqlite::SqliteStore;
-use crate::app::{
-    CancellationToken, Clock, CycleRequest, ExecutionError, ExecutionHandle, ExecutionOutcome,
-    ExecutionPort, ExecutionRequest, evaluate_and_run_playbook, recover_on_startup,
+use crate::adapters::control::{
+    ControlDeps, DaemonControl, ExecutionFactory, SharedClock, opencode_execution,
+    report_unsupported_playbooks,
 };
-use crate::domain::{Candidate, Config, DurationSpec, Playbook, RunId, TriggerSpec};
+use crate::adapters::http::SharedStore;
+use crate::adapters::loader::{self, LoadError, PlaybookFileError, SystemClock};
+use crate::adapters::lockfile::RucheLock;
+use crate::adapters::sources::configured_registry;
+use crate::adapters::sqlite::SqliteStore;
+use crate::app::{Clock, recover_on_startup};
+use crate::domain::{Candidate, Config, DurationSpec, Playbook, TriggerSpec};
 
 /// How often the Daemon's polling loop wakes.
 ///
@@ -56,121 +54,6 @@ impl Default for ServeOptions {
     }
 }
 
-/// Builds the Harness adapter one cycle executes through.
-///
-/// Production builds [`OpenCodeAdapter`]; a unit test injects a fake that
-/// observes the cycle's [`CancellationToken`].
-type ExecutionFactory = Arc<dyn Fn() -> CycleExecution + Send + Sync>;
-
-/// The Harness one cycle executes through.
-enum CycleExecution {
-    /// The production `opencode` adapter.
-    OpenCode(OpenCodeAdapter),
-    /// A test double replacing the Harness.
-    #[cfg(test)]
-    Fake(Box<dyn ExecutionPort + Send>),
-}
-
-impl ExecutionPort for CycleExecution {
-    fn start(&mut self, request: ExecutionRequest<'_>) -> Result<ExecutionHandle, ExecutionError> {
-        match self {
-            Self::OpenCode(adapter) => adapter.start(request),
-            #[cfg(test)]
-            Self::Fake(fake) => fake.start(request),
-        }
-    }
-
-    fn wait(&mut self, handle: &ExecutionHandle) -> Result<ExecutionOutcome, ExecutionError> {
-        match self {
-            Self::OpenCode(adapter) => adapter.wait(handle),
-            #[cfg(test)]
-            Self::Fake(fake) => fake.wait(handle),
-        }
-    }
-
-    fn cancel(&mut self, handle: &ExecutionHandle) -> Result<(), ExecutionError> {
-        match self {
-            Self::OpenCode(adapter) => adapter.cancel(handle),
-            #[cfg(test)]
-            Self::Fake(fake) => fake.cancel(handle),
-        }
-    }
-}
-
-/// The `opencode` adapter the Daemon uses in production.
-fn opencode_execution() -> CycleExecution {
-    CycleExecution::OpenCode(OpenCodeAdapter::new("opencode"))
-}
-
-/// The cycle currently owning the single execution slot, if any.
-///
-/// `RunningDaemon` and its poller share one slot. Each cycle installs a fresh
-/// [`CancellationToken`] before its blocking work starts, and shutdown cancels
-/// whatever token is installed so no `spawn_blocking` Harness outlives it.
-#[derive(Debug, Default)]
-struct ActiveCycle {
-    /// Set by shutdown; a token installed afterwards is cancelled at once.
-    stopped: AtomicBool,
-    next_sequence: AtomicU64,
-    current: Mutex<Option<InstalledToken>>,
-}
-
-#[derive(Debug)]
-struct InstalledToken {
-    sequence: u64,
-    token: CancellationToken,
-}
-
-impl ActiveCycle {
-    /// Install a fresh token for one cycle and return it with its sequence.
-    ///
-    /// A cycle that starts after shutdown raced it gets an already-cancelled
-    /// token, so it cannot reach its Harness.
-    fn install(&self) -> (u64, CancellationToken) {
-        let token = CancellationToken::new();
-        let sequence = self.next_sequence.fetch_add(1, Ordering::SeqCst);
-        // The stop check and the installation share the slot lock. Shutdown
-        // sets `stopped` before taking that lock, so either it observes this
-        // token and cancels it, or this branch observes `stopped` and cancels
-        // it before installing: a cycle can never race into an uncancelled
-        // slot after shutdown.
-        match self.current.lock() {
-            Ok(mut current) => {
-                if self.stopped.load(Ordering::SeqCst) {
-                    token.cancel();
-                }
-                *current = Some(InstalledToken {
-                    sequence,
-                    token: token.clone(),
-                });
-            }
-            Err(_) => token.cancel(),
-        }
-        (sequence, token)
-    }
-
-    /// Clear the slot only when `sequence` still owns it.
-    fn clear(&self, sequence: u64) {
-        if let Ok(mut current) = self.current.lock()
-            && current
-                .as_ref()
-                .is_some_and(|installed| installed.sequence == sequence)
-        {
-            *current = None;
-        }
-    }
-
-    /// Cancel the active token and refuse any token installed afterwards.
-    fn cancel(&self) {
-        self.stopped.store(true, Ordering::SeqCst);
-        if let Ok(current) = self.current.lock()
-            && let Some(installed) = current.as_ref()
-        {
-            installed.token.cancel();
-        }
-    }
-}
-
 /// A started Daemon, controllable in process.
 ///
 /// [`RunningDaemon::start`] is synchronous: it takes the `.ruche/` lock, opens
@@ -184,9 +67,8 @@ pub struct RunningDaemon {
     base_url: String,
     port: u16,
     state_dir: PathBuf,
-    store: SharedStore<SqliteStore>,
     config: Config,
-    playbooks: Vec<Playbook>,
+    control: Arc<DaemonControl>,
     /// Proof of `.ruche/` ownership, held until the thread has joined.
     ///
     /// Keeping it here, rather than inside the serving future, closes the
@@ -196,7 +78,6 @@ pub struct RunningDaemon {
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     join: Option<std::thread::JoinHandle<()>>,
     failure: Arc<Mutex<Option<DaemonError>>>,
-    active: Arc<ActiveCycle>,
 }
 
 impl RunningDaemon {
@@ -211,8 +92,7 @@ impl RunningDaemon {
     /// another Daemon holds the `.ruche/` lock, if SQLite cannot be opened or
     /// recovered, or if the listener cannot be bound.
     pub fn start(options: ServeOptions) -> Result<Self, DaemonError> {
-        let execution_factory: ExecutionFactory = Arc::new(opencode_execution);
-        Self::start_with(options, execution_factory)
+        Self::start_with(options, Arc::new(opencode_execution))
     }
 
     /// [`Self::start`] with an injected Harness factory, for tests.
@@ -257,25 +137,22 @@ impl RunningDaemon {
 
         let clock = Arc::new(SystemClock);
         let registry = configured_registry(&config, Arc::clone(&clock))?;
-        let polled: Vec<Playbook> = playbooks
-            .iter()
-            .filter(|playbook| registry.supports(playbook))
-            .cloned()
-            .collect();
         report_unsupported_playbooks(&playbooks, &registry);
         let registry = Arc::new(registry);
-        let active = Arc::new(ActiveCycle::default());
-
-        let poller = Poller {
-            clock: Arc::clone(&clock),
-            registry: Arc::clone(&registry),
-            playbooks: polled,
+        let control = Arc::new(DaemonControl::new(ControlDeps {
+            clock: SharedClock::new(clock),
+            registry,
             store: Arc::clone(&store),
             config: config.clone(),
             state_dir: state_dir.clone(),
             ruche_url: base_url.clone(),
-            active: Arc::clone(&active),
+            playbooks_dir: options.playbooks_dir.clone(),
+            playbooks: playbooks.clone(),
             execution_factory,
+        }));
+
+        let poller = Poller {
+            control: Arc::clone(&control),
         };
 
         let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
@@ -283,7 +160,7 @@ impl RunningDaemon {
         let failure: Arc<Mutex<Option<DaemonError>>> = Arc::new(Mutex::new(None));
         let thread_failure = Arc::clone(&failure);
         let router_store = Arc::clone(&store);
-        let router_state_dir = state_dir.clone();
+        let router_control = Arc::clone(&control);
 
         let join = std::thread::Builder::new()
             .name("ruche-daemon".to_owned())
@@ -321,7 +198,7 @@ impl RunningDaemon {
                     let poller = tokio::spawn(poller.run(stop_rx.clone()));
                     let http = axum::serve(
                         listener,
-                        crate::adapters::http::router(router_store, router_state_dir),
+                        crate::adapters::http::router(router_store, router_control),
                     )
                     .with_graceful_shutdown(wait_for_stop(stop_rx));
                     let result = http
@@ -352,14 +229,12 @@ impl RunningDaemon {
             base_url,
             port: bound_port,
             state_dir,
-            store,
             config,
-            playbooks,
+            control,
             _lock: lock,
             shutdown: Some(shutdown),
             join: Some(join),
             failure,
-            active,
         })
     }
 
@@ -380,7 +255,7 @@ impl RunningDaemon {
 
     /// A handle to the Daemon's SQLite store.
     pub fn store(&self) -> SharedStore<SqliteStore> {
-        Arc::clone(&self.store)
+        self.control.store()
     }
 
     /// The resolved configuration the Daemon loaded.
@@ -388,9 +263,12 @@ impl RunningDaemon {
         &self.config
     }
 
-    /// The resolved Playbooks the Daemon loaded.
-    pub fn playbooks(&self) -> &[Playbook] {
-        &self.playbooks
+    /// The Playbooks currently active for the Daemon.
+    ///
+    /// Reloading swaps this set atomically; an in-flight cycle keeps the
+    /// Playbook it started with.
+    pub fn playbooks(&self) -> Vec<Playbook> {
+        self.control.playbooks()
     }
 
     /// Stop the Daemon gracefully, join its thread and release the lock.
@@ -406,8 +284,8 @@ impl RunningDaemon {
     fn stop_and_join(&mut self) -> Result<(), DaemonError> {
         // Cancel the in-flight Harness before joining: a graceful shutdown must
         // not wait for an agent execution whose budget is an hour. The slot
-        // also refuses any cycle installed after this point.
-        self.active.cancel();
+        // also refuses any cycle claimed after this point.
+        self.control.shutdown();
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }
@@ -436,7 +314,8 @@ impl Drop for RunningDaemon {
 }
 
 /// Run the Daemon until a shutdown signal arrives: `SIGINT` or `SIGTERM` on
-/// Unix, `Ctrl+C` elsewhere.
+/// Unix, `Ctrl+C` elsewhere. On Unix, `SIGHUP` reloads Playbooks without
+/// stopping the Daemon; a failed reload keeps the previous set and is logged.
 ///
 /// # Errors
 ///
@@ -448,50 +327,72 @@ pub fn serve(options: ServeOptions) -> Result<(), DaemonError> {
         .enable_all()
         .build()
         .map_err(|error| daemon_error("cannot build the signal runtime", error))?;
-    runtime.block_on(wait_for_shutdown_signal())?;
+    runtime.block_on(wait_for_signals(&daemon))?;
     daemon.shutdown()
 }
 
-/// Resolve once the process receives `SIGINT` or `SIGTERM`.
-#[cfg(unix)]
-async fn wait_for_shutdown_signal() -> Result<(), DaemonError> {
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .map_err(|error| daemon_error("cannot listen for SIGTERM", error))?;
+impl RunningDaemon {
+    fn reload_playbooks(&self) -> Result<Vec<String>, Vec<PlaybookFileError>> {
+        self.control.reload()
+    }
 
-    tokio::select! {
-        result = tokio::signal::ctrl_c() => {
-            result.map_err(|error| daemon_error("cannot listen for SIGINT", error))
+    fn report_reload(&self) {
+        match self.reload_playbooks() {
+            Ok(names) => {
+                eprintln!(
+                    "ruche: reloaded {} Playbook(s): {}",
+                    names.len(),
+                    names.join(", ")
+                );
+            }
+            Err(errors) => {
+                for error in errors {
+                    eprintln!(
+                        "ruche: reload failed for `{}`: {}",
+                        error.path.display(),
+                        error.error
+                    );
+                }
+            }
         }
-        _ = terminate.recv() => Ok(()),
+    }
+}
+
+/// Resolve when the Daemon receives `SIGINT` or `SIGTERM`; reload on `SIGHUP`.
+#[cfg(unix)]
+async fn wait_for_signals(daemon: &RunningDaemon) -> Result<(), DaemonError> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut interrupt = signal(SignalKind::interrupt())
+        .map_err(|error| daemon_error("cannot listen for SIGINT", error))?;
+    let mut terminate = signal(SignalKind::terminate())
+        .map_err(|error| daemon_error("cannot listen for SIGTERM", error))?;
+    let mut hangup = signal(SignalKind::hangup())
+        .map_err(|error| daemon_error("cannot listen for SIGHUP", error))?;
+
+    loop {
+        tokio::select! {
+            _ = interrupt.recv() => return Ok(()),
+            _ = terminate.recv() => return Ok(()),
+            _ = hangup.recv() => daemon.report_reload(),
+        }
     }
 }
 
 /// Resolve once the process receives `Ctrl+C`.
 #[cfg(not(unix))]
-async fn wait_for_shutdown_signal() -> Result<(), DaemonError> {
+async fn wait_for_signals(_daemon: &RunningDaemon) -> Result<(), DaemonError> {
     tokio::signal::ctrl_c()
         .await
         .map_err(|error| daemon_error("cannot listen for SIGINT", error))
 }
 
 /// Everything the Source poll loop needs for the Daemon's lifetime.
-struct Poller<C> {
-    clock: Arc<C>,
-    registry: Arc<SourceRegistry>,
-    playbooks: Vec<Playbook>,
-    store: SharedStore<SqliteStore>,
-    config: Config,
-    state_dir: PathBuf,
-    ruche_url: String,
-    /// The single execution slot's active cycle, shared with the Daemon.
-    active: Arc<ActiveCycle>,
-    execution_factory: ExecutionFactory,
+struct Poller {
+    control: Arc<DaemonControl>,
 }
 
-impl<C> Poller<C>
-where
-    C: Clock + Send + Sync + 'static,
-{
+impl Poller {
     /// Poll the triggers that are due and run what their Sources surface.
     ///
     /// The loop wakes on a fixed tick, asks [`PollSchedule`] which triggers are
@@ -516,7 +417,7 @@ where
                 break;
             }
 
-            let now = self.clock.now_secs();
+            let now = self.control.now_secs();
             if !self.poll_due(&mut schedule, now, &stop).await {
                 return;
             }
@@ -540,12 +441,13 @@ where
         now: u64,
         stop: &tokio::sync::watch::Receiver<bool>,
     ) -> bool {
-        let plan: Vec<(Playbook, Vec<TriggerSpec>)> = self
-            .playbooks
+        let playbooks = self.control.polled_playbooks();
+        let registry = self.control.registry();
+        let plan: Vec<(Playbook, Vec<TriggerSpec>)> = playbooks
             .iter()
             .map(|playbook| {
                 let due = schedule
-                    .due_triggers(playbook, now, |source| self.registry.poll_interval(source))
+                    .due_triggers(playbook, now, |source| registry.poll_interval(source))
                     .into_iter()
                     .cloned()
                     .collect();
@@ -562,10 +464,10 @@ where
                 let source = trigger.source();
                 // The interval starts when the call is actually dispatched: a
                 // long Run of an earlier trigger may have delayed it.
-                schedule.mark_polled(source, self.clock.now_secs());
+                schedule.mark_polled(source, self.control.now_secs());
 
                 let candidates = {
-                    let registry = Arc::clone(&self.registry);
+                    let registry = Arc::clone(&registry);
                     let playbook = playbook.clone();
                     let trigger = trigger.clone();
                     match tokio::task::spawn_blocking(move || {
@@ -595,7 +497,7 @@ where
                     }
                     if position == 0 {
                         // The batch was just observed: this Candidate is fresh.
-                        self.run_cycle(&playbook, candidate, &name).await;
+                        self.control.run_cycle(&playbook, candidate, &name).await;
                         continue;
                     }
                     // Everything after the first Candidate may have waited
@@ -606,7 +508,7 @@ where
                         .await
                     {
                         RefreshedCandidate::Present(fresh) => {
-                            self.run_cycle(&playbook, fresh, &name).await;
+                            self.control.run_cycle(&playbook, fresh, &name).await;
                         }
                         RefreshedCandidate::Absent => {
                             eprintln!(
@@ -620,73 +522,6 @@ where
             }
         }
         true
-    }
-
-    /// Feed one Candidate to the orchestrator on a blocking thread.
-    ///
-    /// A Candidate whose Run id cannot be allocated is logged and skipped
-    /// rather than ending the loop. The cycle installs its cancellation token
-    /// before the blocking work starts, so shutdown can interrupt its Harness.
-    async fn run_cycle(&self, playbook: &Playbook, candidate: Candidate, name: &str) {
-        let run_id = match next_run_id() {
-            Ok(run_id) => run_id,
-            Err(error) => {
-                eprintln!("ruche: {error}");
-                return;
-            }
-        };
-
-        let resource_key = candidate.resource_key.to_string();
-        let mut store = Arc::clone(&self.store);
-        let mut shell = ShellRunner::under(&self.state_dir);
-        let execution_factory = Arc::clone(&self.execution_factory);
-        let clock = Arc::clone(&self.clock);
-        let config = self.config.clone();
-        let playbook = playbook.clone();
-        let ruche_url = self.ruche_url.clone();
-        let (sequence, cancel) = self.active.install();
-        if cancel.is_cancelled() {
-            // Shutdown raced this cycle: do not create a Run, a Workspace or
-            // an audit row that would only be discarded.
-            self.active.clear(sequence);
-            return;
-        }
-
-        let result = tokio::task::spawn_blocking(move || {
-            let mut execution = execution_factory();
-            let request = CycleRequest {
-                playbook: &playbook,
-                candidate: &candidate,
-                config: &config,
-                run_id,
-                ruche_url: &ruche_url,
-                cancel: &cancel,
-            };
-            evaluate_and_run_playbook(
-                &mut store,
-                &mut shell,
-                &mut execution,
-                clock.as_ref(),
-                &request,
-            )
-        })
-        .await;
-
-        // Only this cycle may clear its own slot: a later one may already have
-        // installed a fresher token.
-        self.active.clear(sequence);
-
-        match result {
-            Ok(Ok(_)) => {}
-            Ok(Err(error)) => {
-                eprintln!("ruche: Playbook `{name}` failed on {resource_key}: {error}");
-            }
-            Err(error) => {
-                eprintln!(
-                    "ruche: the cycle for Playbook `{name}` on {resource_key} failed: {error}"
-                );
-            }
-        }
     }
 
     /// Re-observe a Candidate that waited behind another Run in the same batch.
@@ -708,7 +543,7 @@ where
         name: &str,
         source: &'static str,
     ) -> RefreshedCandidate {
-        let registry = Arc::clone(&self.registry);
+        let registry = self.control.registry();
         let playbook = playbook.clone();
         let trigger = trigger.clone();
         let result =
@@ -812,35 +647,6 @@ impl PollSchedule {
     fn mark_polled(&mut self, source: &'static str, now: u64) {
         self.last_polled.insert(source, now);
     }
-}
-
-/// Report each Playbook the registry cannot poll, once at startup.
-fn report_unsupported_playbooks(playbooks: &[Playbook], registry: &SourceRegistry) {
-    for playbook in playbooks {
-        let missing = registry.missing_sources(playbook);
-        if missing.is_empty() {
-            continue;
-        }
-        eprintln!(
-            "ruche: not polling Playbook `{}`: no Source for {}",
-            playbook.name(),
-            missing.join(", ")
-        );
-    }
-}
-
-/// Process-wide sequence keeping Run ids unique within one millisecond.
-static RUN_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
-/// Allocate a Run id unique within this process and across restarts.
-fn next_run_id() -> Result<RunId, DaemonError> {
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    let sequence = RUN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    RunId::new(format!("run-{millis}-{sequence}"))
-        .map_err(|error| daemon_error("cannot allocate a Run id", error))
 }
 
 /// Resolve when the Daemon has been asked to stop.
@@ -947,15 +753,19 @@ impl From<LoadError> for DaemonError {
 mod tests {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
     use std::time::Instant;
 
     use super::*;
     use crate::adapters::api::DEFAULT_HOST;
+    use crate::adapters::control::{ActiveCycle, ClaimError, CycleExecution};
+    use crate::adapters::http_client::{HttpClient, HttpClientError};
     use crate::adapters::lockfile::{LOCK_FILE, LockError, RucheLock};
+    use crate::adapters::sources::SourceRegistry;
     use crate::adapters::sources::cron::{CATCH_UP_WINDOW_SECS, CRON_POLL_INTERVAL, CronSource};
     use crate::app::{
-        ExecutionOutcome, ExecutionPort, ExecutionStatus, SourceError, SourcePort, StorePort,
+        CancellationToken, ExecutionError, ExecutionHandle, ExecutionOutcome, ExecutionPort,
+        ExecutionRequest, ExecutionStatus, SourceError, SourcePort, StopReason, StorePort,
     };
     use crate::domain::{
         ActivePhase, ResourceKey, Run, RunId, RunSpec, RunState, RunnerKind, SkipReason,
@@ -1455,24 +1265,46 @@ echo tick
     }
 
     #[test]
-    fn shutdown_cancels_both_the_installed_and_any_later_cycle_token() {
+    fn shutdown_cancels_the_claimed_cycle_and_refuses_later_claims() {
         let active = ActiveCycle::default();
-        let (sequence, installed) = active.install();
-        assert!(!installed.is_cancelled());
+        let first = RunId::new("run-1").unwrap();
+        let (sequence, claimed) = active.claim(first.clone()).unwrap();
+        assert!(!claimed.is_cancelled());
+        assert_eq!(claimed.stop_reason(), None);
+        assert!(matches!(
+            active.claim(RunId::new("run-2").unwrap()),
+            Err(ClaimError::Busy)
+        ));
 
-        active.cancel();
+        active.shutdown();
         assert!(
-            installed.is_cancelled(),
-            "shutdown must cancel the active cycle"
+            claimed.is_cancelled(),
+            "shutdown must stop the active cycle"
         );
+        assert_eq!(claimed.stop_reason(), Some(StopReason::Shutdown));
         active.clear(sequence);
 
-        let (later_sequence, later) = active.install();
+        assert!(matches!(
+            active.claim(RunId::new("run-3").unwrap()),
+            Err(ClaimError::Stopped)
+        ));
+    }
+
+    #[test]
+    fn a_human_cancel_stops_only_the_matching_run_and_keeps_the_slot_usable() {
+        let active = ActiveCycle::default();
+        let first = RunId::new("run-1").unwrap();
+        let (sequence, claimed) = active.claim(first.clone()).unwrap();
+
+        assert!(!active.cancel_run(&RunId::new("run-other").unwrap()));
+        assert!(!claimed.is_cancelled());
+        assert!(active.cancel_run(&first));
+        assert_eq!(claimed.stop_reason(), Some(StopReason::HumanCancel));
+        active.clear(sequence);
         assert!(
-            later.is_cancelled(),
-            "a cycle installed after shutdown must not reach its Harness"
+            active.claim(RunId::new("run-2").unwrap()).is_ok(),
+            "a human cancel must not stop the Daemon"
         );
-        active.clear(later_sequence);
     }
 
     #[test]
@@ -1520,6 +1352,376 @@ echo tick
         // The `.ruche/` lock is released once the Daemon thread has joined.
         let lock = RucheLock::acquire(&options.state_dir).unwrap();
         drop(lock);
+    }
+
+    #[test]
+    fn cancelling_an_active_run_stops_its_harness_and_records_cancelled() {
+        let directory = TempDir::new();
+        write_config(&directory, CONFIG);
+        write_playbook(&directory, "triage.md", OPENCODE_JIRA_PLAYBOOK);
+        let options = directory.options();
+        let state = Arc::new(SlowHarness::default());
+        let factory_state = Arc::clone(&state);
+        let factory: ExecutionFactory = Arc::new(move || {
+            CycleExecution::Fake(Box::new(SlowExecution::new(Arc::clone(&factory_state))))
+        });
+        let daemon = RunningDaemon::start_with(options, factory).unwrap();
+        let client = HttpClient::new(daemon.base_url()).unwrap();
+        let key = ResourceKey::jira("SAM-7").unwrap();
+
+        let started = client.trigger_run("triage", &key).unwrap();
+        assert_eq!(started.state, "active");
+        let run_id = RunId::new(&started.id).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !state.waiting.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the fake Harness never waited");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(client.state().unwrap().active_run);
+
+        let audits = client.list_audits(Some("triage")).unwrap();
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0].decision, TriggerDecision::Fire { attempt: 1 });
+        assert_eq!(audits[0].run_id.as_deref(), Some(started.id.as_str()));
+        assert_eq!(audits[0].state_fingerprint.len(), 64);
+
+        let cancelled = client.cancel_run(&run_id).unwrap();
+        assert_eq!(cancelled.id, started.id);
+        assert_eq!(cancelled.state, "cancelled");
+        assert!(cancelled.ended_at.is_some());
+        assert!(!client.state().unwrap().active_run);
+
+        let stored = daemon
+            .store()
+            .lock()
+            .unwrap()
+            .get_run(&run_id)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(stored.state(), RunState::Cancelled { .. }));
+
+        match client.cancel_run(&RunId::new("run-missing").unwrap()) {
+            Err(HttpClientError::NotFound { id }) => assert_eq!(id, "run-missing"),
+            other => panic!("expected NotFound, got {other:?}"),
+        }
+        match client.cancel_run(&run_id) {
+            Err(HttpClientError::Api { status, .. }) => assert_eq!(status, 409),
+            other => panic!("expected a 409 conflict, got {other:?}"),
+        }
+
+        daemon.shutdown().unwrap();
+    }
+
+    #[test]
+    fn a_manual_trigger_runs_even_after_the_resource_has_history() {
+        let directory = TempDir::new();
+        write_config(&directory, CONFIG);
+        write_playbook(&directory, "triage.md", JIRA_PLAYBOOK);
+        let daemon = RunningDaemon::start(directory.options()).unwrap();
+        let client = HttpClient::new(daemon.base_url()).unwrap();
+        let key = ResourceKey::jira("SAM-7").unwrap();
+
+        let seeded = Run::restore(
+            RunSpec {
+                id: RunId::new("seed-1").unwrap(),
+                playbook: "triage",
+                runner_kind: RunnerKind::Shell,
+                harness_session_id: None,
+                resource_key: key.clone(),
+                state_fingerprint: StateFingerprint::new("seed-fp").unwrap(),
+                started_at: 1,
+                tokens: None,
+                cost: None,
+            },
+            RunState::Succeeded {
+                ended_at: 2,
+                summary: None,
+            },
+        )
+        .unwrap();
+        daemon.store().lock().unwrap().save_run(&seeded).unwrap();
+
+        let started = client.trigger_run("triage", &key).unwrap();
+        assert_eq!(started.playbook, "triage");
+        assert_eq!(started.resource_key, "jira:SAM-7");
+        assert_eq!(started.state, "active");
+        assert_eq!(started.state_fingerprint.len(), 64);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let finished = loop {
+            let runs = daemon
+                .store()
+                .lock()
+                .unwrap()
+                .list_runs(None, None)
+                .unwrap();
+            if let Some(run) = runs
+                .iter()
+                .find(|run| run.id().as_str() == started.id && run.is_terminal())
+            {
+                break run.clone();
+            }
+            assert!(Instant::now() < deadline, "the manual Run did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(matches!(finished.state(), RunState::Succeeded { .. }));
+
+        let audits = client.list_audits(Some("triage")).unwrap();
+        let audit = audits
+            .iter()
+            .find(|audit| audit.run_id.as_deref() == Some(started.id.as_str()))
+            .expect("Fire audit for the manual Run");
+        assert_eq!(audit.decision, TriggerDecision::Fire { attempt: 1 });
+        assert_eq!(audit.resource_key, "jira:SAM-7");
+        assert_eq!(audit.state_fingerprint, started.state_fingerprint);
+
+        match client.trigger_run("missing", &key) {
+            Err(HttpClientError::Api { status, message }) => {
+                assert_eq!(status, 404);
+                assert!(message.contains("missing"), "unexpected message: {message}");
+            }
+            other => panic!("expected a 404, got {other:?}"),
+        }
+
+        daemon.shutdown().unwrap();
+    }
+
+    #[test]
+    fn a_busy_execution_slot_rejects_a_manual_trigger() {
+        let directory = TempDir::new();
+        write_config(&directory, CONFIG);
+        write_playbook(&directory, "triage.md", OPENCODE_JIRA_PLAYBOOK);
+        let state = Arc::new(SlowHarness::default());
+        let factory_state = Arc::clone(&state);
+        let factory: ExecutionFactory = Arc::new(move || {
+            CycleExecution::Fake(Box::new(SlowExecution::new(Arc::clone(&factory_state))))
+        });
+        let daemon = RunningDaemon::start_with(directory.options(), factory).unwrap();
+        let client = HttpClient::new(daemon.base_url()).unwrap();
+        let key = ResourceKey::jira("SAM-1").unwrap();
+
+        let started = client.trigger_run("triage", &key).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !state.waiting.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the fake Harness never waited");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        match client.trigger_run("triage", &ResourceKey::jira("SAM-2").unwrap()) {
+            Err(HttpClientError::Api { status, message }) => {
+                assert_eq!(status, 409);
+                assert!(message.contains("execution slot"), "{message}");
+            }
+            other => panic!("expected a 409, got {other:?}"),
+        }
+
+        let cancelled = client
+            .cancel_run(&RunId::new(&started.id).unwrap())
+            .unwrap();
+        assert_eq!(cancelled.state, "cancelled");
+        daemon.shutdown().unwrap();
+    }
+
+    #[derive(Debug, Default)]
+    struct ReleasableHarness {
+        waiting: AtomicBool,
+        release: AtomicBool,
+    }
+
+    #[derive(Debug)]
+    struct ReleasableExecution {
+        state: Arc<ReleasableHarness>,
+        cancel: Option<CancellationToken>,
+    }
+
+    impl ExecutionPort for ReleasableExecution {
+        fn start(
+            &mut self,
+            request: ExecutionRequest<'_>,
+        ) -> Result<ExecutionHandle, ExecutionError> {
+            self.cancel = Some(request.cancel.clone());
+            ExecutionHandle::new(request.run.clone(), "releasable-session")
+        }
+
+        fn wait(&mut self, handle: &ExecutionHandle) -> Result<ExecutionOutcome, ExecutionError> {
+            self.state.waiting.store(true, Ordering::SeqCst);
+            let Some(cancel) = &self.cancel else {
+                return Err(ExecutionError::Transport(
+                    "the fake Harness was never started".to_owned(),
+                ));
+            };
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while Instant::now() < deadline {
+                if cancel.is_cancelled() {
+                    return Ok(ExecutionOutcome {
+                        harness_session_id: handle.harness_session_id().to_owned(),
+                        status: ExecutionStatus::Cancelled,
+                        summary: None,
+                        tokens: None,
+                        cost: None,
+                    });
+                }
+                if self.state.release.load(Ordering::SeqCst) {
+                    return Ok(ExecutionOutcome {
+                        harness_session_id: handle.harness_session_id().to_owned(),
+                        status: ExecutionStatus::Succeeded,
+                        summary: Some("released".to_owned()),
+                        tokens: None,
+                        cost: None,
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(ExecutionOutcome {
+                harness_session_id: handle.harness_session_id().to_owned(),
+                status: ExecutionStatus::Succeeded,
+                summary: None,
+                tokens: None,
+                cost: None,
+            })
+        }
+
+        fn cancel(&mut self, _handle: &ExecutionHandle) -> Result<(), ExecutionError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn reload_swaps_playbooks_and_keeps_an_in_flight_run_alive() {
+        let directory = TempDir::new();
+        write_config(&directory, CONFIG);
+        write_playbook(&directory, "triage.md", OPENCODE_JIRA_PLAYBOOK);
+        let state = Arc::new(ReleasableHarness::default());
+        let factory_state = Arc::clone(&state);
+        let factory: ExecutionFactory = Arc::new(move || {
+            CycleExecution::Fake(Box::new(ReleasableExecution {
+                state: Arc::clone(&factory_state),
+                cancel: None,
+            }))
+        });
+        let daemon = RunningDaemon::start_with(directory.options(), factory).unwrap();
+        let client = HttpClient::new(daemon.base_url()).unwrap();
+        let key = ResourceKey::jira("SAM-7").unwrap();
+
+        let started = client.trigger_run("triage", &key).unwrap();
+        let run_id = RunId::new(&started.id).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !state.waiting.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the fake Harness never waited");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        write_playbook(&directory, "deploy.md", PLAYBOOK);
+        let reloaded = client.reload().unwrap();
+        assert_eq!(reloaded.playbooks, ["deploy", "triage"]);
+        let active_names: Vec<String> = daemon
+            .playbooks()
+            .iter()
+            .map(|playbook| playbook.name().to_owned())
+            .collect();
+        assert_eq!(active_names, ["deploy", "triage"]);
+
+        let still_active = client.get_run(&run_id).unwrap();
+        assert_eq!(still_active.state, "active");
+        assert_eq!(still_active.id, started.id);
+        assert!(
+            client.state().unwrap().active_run,
+            "the in-flight Run must keep the execution slot"
+        );
+
+        state.release.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let run = client.get_run(&run_id).unwrap();
+            if run.state == "succeeded" {
+                assert_eq!(run.summary.as_deref(), Some("released"));
+                break;
+            }
+            assert_eq!(run.state, "active", "reload must not end the Run");
+            assert!(
+                Instant::now() < deadline,
+                "the in-flight Run never finished"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        write_playbook(&directory, "broken.md", "# not a Playbook\n");
+        write_playbook(&directory, "duplicate.md", PLAYBOOK);
+        match client.reload() {
+            Err(HttpClientError::ReloadRejected { status, errors, .. }) => {
+                assert_eq!(status, 422);
+                assert_eq!(errors.len(), 2, "unexpected errors: {errors:?}");
+                assert!(
+                    errors.iter().any(|error| error.path.ends_with("broken.md")),
+                    "missing broken.md: {errors:?}"
+                );
+                assert!(
+                    errors.iter().any(|error| {
+                        error.path.ends_with("duplicate.md")
+                            && error.error.contains("duplicate Playbook name `deploy`")
+                    }),
+                    "missing duplicate error: {errors:?}"
+                );
+            }
+            other => panic!("expected ReloadRejected, got {other:?}"),
+        }
+        let names_after_failure: Vec<String> = daemon
+            .playbooks()
+            .iter()
+            .map(|playbook| playbook.name().to_owned())
+            .collect();
+        assert_eq!(
+            names_after_failure,
+            ["deploy", "triage"],
+            "a rejected reload must keep the previous set"
+        );
+
+        daemon.shutdown().unwrap();
+    }
+
+    #[test]
+    fn reloading_swaps_the_set_the_poller_reads() {
+        let directory = TempDir::new();
+        write_config(&directory, CONFIG);
+        write_playbook(&directory, "deploy.md", PLAYBOOK);
+        let daemon = RunningDaemon::start(directory.options()).unwrap();
+        let store = daemon.store();
+        let client = HttpClient::new(daemon.base_url()).unwrap();
+
+        let fresh = r#"---
+name: fresh
+runner: shell
+on:
+  - source: cron
+    schedule: "* * * * * *"
+---
+echo fresh
+"#;
+        write_playbook(&directory, "fresh.md", fresh);
+        let reloaded = client.reload().unwrap();
+        assert_eq!(reloaded.playbooks, ["deploy", "fresh"]);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let runs = store
+                .lock()
+                .unwrap()
+                .list_runs(Some("fresh"), None)
+                .unwrap();
+            if runs
+                .iter()
+                .any(|run| matches!(run.state(), RunState::Succeeded { .. }))
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the poller never ran the reloaded Playbook"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        daemon.shutdown().unwrap();
     }
 
     // --- poll schedule ----------------------------------------------------
@@ -1747,7 +1949,7 @@ echo tick
         clock: Arc<C>,
         registry: SourceRegistry,
         playbooks: Vec<Playbook>,
-    ) -> Poller<C>
+    ) -> Poller
     where
         C: Clock + Send + Sync + 'static,
     {
@@ -1768,23 +1970,24 @@ echo tick
         playbooks: Vec<Playbook>,
         config: Config,
         execution_factory: ExecutionFactory,
-    ) -> Poller<C>
+    ) -> Poller
     where
         C: Clock + Send + Sync + 'static,
     {
         let store: SharedStore<SqliteStore> =
             Arc::new(Mutex::new(SqliteStore::open(&directory.path).unwrap()));
-        Poller {
-            clock,
+        let control = Arc::new(DaemonControl::new(ControlDeps {
+            clock: SharedClock::new(clock),
             registry: Arc::new(registry),
-            playbooks,
             store,
             config,
             state_dir: directory.path.join(".ruche"),
             ruche_url: "http://127.0.0.1:1".to_owned(),
-            active: Arc::new(ActiveCycle::default()),
+            playbooks_dir: directory.path.join("playbooks"),
+            playbooks,
             execution_factory,
-        }
+        }));
+        Poller { control }
     }
 
     fn named_cron_playbook(name: &str) -> Playbook {
@@ -2148,7 +2351,13 @@ echo tick
             2,
             "the waited Candidate is re-observed exactly once"
         );
-        let runs = poller.store.lock().unwrap().list_runs(None, None).unwrap();
+        let runs = poller
+            .control
+            .store()
+            .lock()
+            .unwrap()
+            .list_runs(None, None)
+            .unwrap();
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].resource_key(), &sam_1);
     }
@@ -2213,7 +2422,8 @@ echo tick
 
         assert_eq!(starts.load(Ordering::SeqCst), 2);
         let runs = poller
-            .store
+            .control
+            .store()
             .lock()
             .unwrap()
             .list_runs(Some("triage"), Some(&sam_2))
@@ -2267,7 +2477,13 @@ echo tick
             2,
             "the refresh fails once instead of spinning"
         );
-        let runs = poller.store.lock().unwrap().list_runs(None, None).unwrap();
+        let runs = poller
+            .control
+            .store()
+            .lock()
+            .unwrap()
+            .list_runs(None, None)
+            .unwrap();
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].resource_key(), &sam_1);
     }
@@ -2368,7 +2584,8 @@ echo tick
         }
 
         let runs = poller
-            .store
+            .control
+            .store()
             .lock()
             .unwrap()
             .list_runs(Some("hourly"), None)
@@ -2407,7 +2624,8 @@ echo tick
             recording_factory(Arc::clone(&starts), envs, Arc::new(|| {})),
         );
         {
-            let mut store = poller.store.lock().unwrap();
+            let store = poller.control.store();
+            let mut store = store.lock().unwrap();
             store.save_run(&busy_run()).unwrap();
         }
         let (_stop_tx, stop) = tokio::sync::watch::channel(false);
@@ -2420,7 +2638,8 @@ echo tick
             "the occurrence waits while the slot is busy"
         );
         let audits = poller
-            .store
+            .control
+            .store()
             .lock()
             .unwrap()
             .list_audits(Some("hourly"))
@@ -2432,7 +2651,8 @@ echo tick
 
         // The busy Run ends after ten minutes; the slot is free again.
         {
-            let mut store = poller.store.lock().unwrap();
+            let store = poller.control.store();
+            let mut store = store.lock().unwrap();
             let mut run = store
                 .get_run(&RunId::new("run-busy").unwrap())
                 .unwrap()
@@ -2453,7 +2673,8 @@ echo tick
             "the occurrence still fires from catch-up"
         );
         let runs = poller
-            .store
+            .control
+            .store()
             .lock()
             .unwrap()
             .list_runs(Some("hourly"), None)
@@ -2508,7 +2729,8 @@ echo tick
         );
         assert_eq!(
             poller
-                .store
+                .control
+                .store()
                 .lock()
                 .unwrap()
                 .list_runs(Some("hourly"), None)
@@ -2544,7 +2766,8 @@ echo tick
         assert_eq!(starts.load(Ordering::SeqCst), 1);
         assert_eq!(
             poller
-                .store
+                .control
+                .store()
                 .lock()
                 .unwrap()
                 .list_runs(Some("hourly"), None)
@@ -2578,7 +2801,8 @@ echo tick
         assert_eq!(starts.load(Ordering::SeqCst), 0);
         assert!(
             poller
-                .store
+                .control
+                .store()
                 .lock()
                 .unwrap()
                 .list_runs(None, None)

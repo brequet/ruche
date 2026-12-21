@@ -13,11 +13,12 @@ use std::process::{Command, ExitStatus};
 use std::time::{Duration, Instant};
 
 use crate::app::{
-    ShellCommand, ShellError, ShellOutcome, ShellPort, Workspace, WorkspaceError, WorkspacePort,
+    ShellCommand, ShellError, ShellOutcome, ShellPort, StopReason, Workspace, WorkspaceError,
+    WorkspacePort,
 };
 use crate::domain::RunId;
 
-use super::subprocess::{Completion, Process, configure_child_env, deadline_after};
+use super::subprocess::{Process, WaitOutcome, configure_child_env, deadline_after};
 use super::transcript::{self, RUNNER_SHELL};
 
 /// Directory of per-Run Workspaces inside `.ruche/`.
@@ -96,8 +97,12 @@ impl ShellPort for ShellRunner {
         let timeout = Duration::from_secs(command.timeout.as_secs());
         let started = Instant::now();
         let deadline = deadline_after(started, timeout);
-        match process.wait_until(deadline) {
-            Ok(Completion::Exited(status)) => {
+        // A human cancellation stops a running shell step; a Daemon shutdown
+        // still lets the deterministic command finish or reach its timeout.
+        match process.wait_until_cancelled(deadline, || {
+            command.cancel.stop_reason() == Some(StopReason::HumanCancel)
+        }) {
+            Ok(WaitOutcome::Exited(status)) => {
                 let stdout = process.stdout();
                 let stderr = process.stderr();
                 let status_text = exit_status_text(status);
@@ -111,14 +116,23 @@ impl ShellPort for ShellRunner {
                 process.remove_spools();
                 Ok(outcome(status, stdout, stderr))
             }
-            Ok(Completion::TimedOut) => {
-                process.stop();
+            Ok(WaitOutcome::TimedOut) => {
                 let stdout = process.stdout();
                 let stderr = process.stderr();
                 let _ =
                     transcript::record_step(workspace, RUNNER_SHELL, &stdout, &stderr, "timed out");
                 process.remove_spools();
                 Ok(ShellOutcome::TimedOut)
+            }
+            Ok(WaitOutcome::Cancelled) => {
+                let stdout = process.stdout();
+                let stderr = process.stderr();
+                let _ =
+                    transcript::record_step(workspace, RUNNER_SHELL, &stdout, &stderr, "cancelled");
+                process.remove_spools();
+                Err(ShellError::Execution(
+                    "the shell command was cancelled".to_owned(),
+                ))
             }
             Err(error) => {
                 process.stop();
@@ -177,6 +191,7 @@ mod tests {
 
     use super::*;
     use crate::adapters::test_support::serialize_processes;
+    use crate::app::CancellationToken;
     use crate::domain::DurationSpec;
 
     /// A test directory that also serializes tests starting child processes.
@@ -215,6 +230,11 @@ mod tests {
         RUN.get_or_init(|| RunId::new("run-1").unwrap())
     }
 
+    fn cancel_token() -> &'static CancellationToken {
+        static CANCEL: std::sync::OnceLock<CancellationToken> = std::sync::OnceLock::new();
+        CANCEL.get_or_init(CancellationToken::new)
+    }
+
     fn runner(temp: &TempDir) -> (ShellRunner, Workspace) {
         let runner = ShellRunner::under(&temp.path.join(".ruche"));
         let workspace = runner.workspace(run_id());
@@ -242,6 +262,7 @@ mod tests {
             env,
             env_passthrough: &[],
             timeout: DurationSpec::from_secs(10),
+            cancel: cancel_token(),
         }
     }
 
@@ -417,6 +438,7 @@ mod tests {
                 env: &env,
                 env_passthrough: &[],
                 timeout: DurationSpec::from_secs(1),
+                cancel: cancel_token(),
             })
             .unwrap();
 
@@ -427,6 +449,46 @@ mod tests {
         assert!(reading.exists);
         assert!(reading.entries.iter().any(|entry| {
             entry.stream == transcript::STREAM_STATUS && entry.text == "timed out"
+        }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_human_cancel_stops_a_running_shell_command() {
+        let temp = TempDir::new();
+        let (mut runner, workspace) = runner(&temp);
+        let env = env();
+        let cancel = CancellationToken::new();
+        let canceller = cancel.clone();
+        let cancelling = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            canceller.stop(StopReason::HumanCancel);
+        });
+        let started = Instant::now();
+
+        let error = runner
+            .run(ShellCommand {
+                run: run_id(),
+                workspace: &workspace,
+                interpreter: "sh",
+                script: "sleep 5",
+                env: &env,
+                env_passthrough: &[],
+                timeout: DurationSpec::from_secs(10),
+                cancel: &cancel,
+            })
+            .unwrap_err();
+        cancelling.join().unwrap();
+
+        assert!(matches!(error, ShellError::Execution(_)));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "human cancellation waited {:?} for the shell",
+            started.elapsed()
+        );
+        let reading = transcript::read(workspace.path()).unwrap();
+        assert!(reading.entries.iter().any(|entry| {
+            entry.stream == transcript::STREAM_STATUS && entry.text == "cancelled"
         }));
     }
 
@@ -446,6 +508,7 @@ mod tests {
                 env: &env,
                 env_passthrough: &[],
                 timeout: DurationSpec::from_secs(1),
+                cancel: cancel_token(),
             })
             .unwrap();
 
@@ -483,6 +546,7 @@ mod tests {
                 env: &env,
                 env_passthrough: &[],
                 timeout: DurationSpec::from_secs(10),
+                cancel: cancel_token(),
             })
             .unwrap_err();
 
@@ -514,6 +578,7 @@ mod tests {
                 env,
                 env_passthrough: &[],
                 timeout: DurationSpec::from_secs(10),
+                cancel: cancel_token(),
             }
         }
 
@@ -606,6 +671,7 @@ mod tests {
                     env: &env,
                     env_passthrough: &[],
                     timeout: DurationSpec::from_secs(1),
+                    cancel: cancel_token(),
                 })
                 .unwrap();
 

@@ -1,8 +1,8 @@
 //! The `ruche` command-line interface.
 //!
 //! `schema` and `validate` are offline. `serve` starts the Daemon; `link`,
-//! `runs` and `run-summary` are short-lived clients that call the Daemon HTTP
-//! API through `$RUCHE_URL`.
+//! `runs`, `run-summary`, `run`, `cancel` and `reload` are short-lived CLI
+//! clients that call the Daemon HTTP API through `$RUCHE_URL`.
 
 use std::path::PathBuf;
 
@@ -11,9 +11,9 @@ use serde::Serialize;
 use thiserror::Error;
 
 use crate::adapters::LoadError;
-use crate::adapters::api::{RunDto, TranscriptDto};
+use crate::adapters::api::{ReloadErrorResponse, RunDto, TranscriptDto};
 use crate::adapters::daemon::{self, ServeOptions};
-use crate::adapters::http_client::HttpClient;
+use crate::adapters::http_client::{HttpClient, HttpClientError};
 use crate::adapters::loader;
 use crate::adapters::preview::{self, PreviewOptions};
 use crate::domain::{Config, Playbook, ResourceKey, RunId};
@@ -113,6 +113,37 @@ enum Command {
         #[arg(long)]
         transcript: bool,
     },
+    /// Manually start a Run of a Playbook against one ResourceKey.
+    ///
+    /// With `--json`, prints the started RunDto as JSON.
+    Run {
+        /// Playbook name.
+        playbook: String,
+        /// Canonical ResourceKey the Run works on.
+        #[arg(long)]
+        resource: String,
+        /// Print JSON on standard output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cancel an active Run.
+    ///
+    /// With `--json`, prints the updated RunDto as JSON.
+    Cancel {
+        /// Run identifier.
+        run_id: String,
+        /// Print JSON on standard output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reload Playbooks from the Daemon's Playbooks directory.
+    ///
+    /// With `--json`, prints the active Playbook names as JSON.
+    Reload {
+        /// Print JSON on standard output.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -174,6 +205,13 @@ pub fn run() -> Result<(), CliError> {
             json,
             transcript,
         } => run_summary(&run_id, json, transcript),
+        Command::Run {
+            playbook,
+            resource,
+            json,
+        } => trigger_run(&playbook, &resource, json),
+        Command::Cancel { run_id, json } => cancel(&run_id, json),
+        Command::Reload { json } => reload(json),
     }
 }
 
@@ -279,6 +317,73 @@ fn run_summary(run_id: &str, json: bool, with_transcript: bool) -> Result<(), Cl
             print!("{}", format_transcript_tail(transcript));
         }
         Ok(())
+    }
+}
+
+fn trigger_run(playbook: &str, resource: &str, json: bool) -> Result<(), CliError> {
+    let resource_key = parse_resource_key(resource)?;
+    let run = HttpClient::from_env()?.trigger_run(playbook, &resource_key)?;
+    if json {
+        print_json(&run)
+    } else {
+        println!(
+            "started {} for {} on {} (state: {})",
+            run.id, run.playbook, run.resource_key, run.state
+        );
+        Ok(())
+    }
+}
+
+fn cancel(run_id: &str, json: bool) -> Result<(), CliError> {
+    let id = RunId::new(run_id).map_err(|source| CliError::InvalidRunId {
+        value: run_id.to_owned(),
+        source,
+    })?;
+    let run = HttpClient::from_env()?.cancel_run(&id)?;
+    if json {
+        print_json(&run)
+    } else {
+        if run.state == "cancelled" {
+            println!("cancelled {}", run.id);
+        } else {
+            println!("cancel requested for {} (state: {})", run.id, run.state);
+        }
+        Ok(())
+    }
+}
+
+fn reload(json: bool) -> Result<(), CliError> {
+    let client = HttpClient::from_env()?;
+    match client.reload() {
+        Ok(response) => {
+            if json {
+                print_json(&response)
+            } else {
+                println!(
+                    "reloaded {} Playbook(s): {}",
+                    response.playbooks.len(),
+                    response.playbooks.join(", ")
+                );
+                Ok(())
+            }
+        }
+        Err(HttpClientError::ReloadRejected {
+            message, errors, ..
+        }) => {
+            let failures = errors.len();
+            if json {
+                print_json(&ReloadErrorResponse {
+                    error: message,
+                    errors,
+                })?;
+            } else {
+                for error in &errors {
+                    eprintln!("fail  {}: {}", error.path, error.error);
+                }
+            }
+            Err(CliError::ReloadRejected { failures })
+        }
+        Err(error) => Err(CliError::Daemon(error)),
     }
 }
 
@@ -453,6 +558,12 @@ pub enum CliError {
     /// `link` received both `--from` and two positional keys.
     #[error("link takes either `--from` or two positional keys, not both")]
     ConflictingLinkSource,
+    /// `reload` was rejected with at least one Playbook file error.
+    #[error("reload rejected: {failures} Playbook file(s) have errors")]
+    ReloadRejected {
+        /// How many files failed.
+        failures: usize,
+    },
 }
 
 #[cfg(test)]
@@ -664,6 +775,53 @@ mod tests {
                 assert!(transcript);
             }
             other => panic!("expected RunSummary, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_run_with_resource_and_json() {
+        let cli = Cli::try_parse_from([
+            "ruche",
+            "run",
+            "implement-ticket",
+            "--resource",
+            "jira:SAM-123",
+            "--json",
+        ])
+        .expect("parse run");
+        match cli.command {
+            Command::Run {
+                playbook,
+                resource,
+                json,
+            } => {
+                assert_eq!(playbook, "implement-ticket");
+                assert_eq!(resource, "jira:SAM-123");
+                assert!(json);
+            }
+            other => panic!("expected Run, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_cancel_with_json() {
+        let cli =
+            Cli::try_parse_from(["ruche", "cancel", "run-1", "--json"]).expect("parse cancel");
+        match cli.command {
+            Command::Cancel { run_id, json } => {
+                assert_eq!(run_id, "run-1");
+                assert!(json);
+            }
+            other => panic!("expected Cancel, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_reload_with_json() {
+        let cli = Cli::try_parse_from(["ruche", "reload", "--json"]).expect("parse reload");
+        match cli.command {
+            Command::Reload { json } => assert!(json),
+            other => panic!("expected Reload, got {other:?}"),
         }
     }
 
