@@ -48,6 +48,8 @@ sources:
 limits:
   # v1 owns a single execution slot; this must stay 1.
   max_concurrent_runs: 1
+  # Lifetime Run budget per resource for Jira and GitLab. A human can reset
+  # one resource's budget with `ruche reset-budget <PLAYBOOK> --resource <KEY>`.
   max_runs_per_resource: 10
   default_timeout_opencode: 1h
   default_timeout_shell: 5m

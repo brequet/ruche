@@ -453,7 +453,16 @@ where
     let history =
         store.list_runs_for_resource(request.playbook.name(), &request.candidate.resource_key)?;
     let policy = TriggerPolicy::for_playbook(request.playbook, request.config);
-    let decision = decide(request.candidate, policy, now, has_active_run, &history);
+    let budget_reset_at =
+        store.latest_budget_reset(request.playbook.name(), &request.candidate.resource_key)?;
+    let decision = decide(
+        request.candidate,
+        policy,
+        now,
+        has_active_run,
+        &history,
+        budget_reset_at,
+    );
 
     let attempt = match &decision {
         TriggerDecision::Fire { attempt } => *attempt,
@@ -1010,6 +1019,7 @@ mod tests {
         history: Vec<RunState>,
         audits: Vec<TriggerAudit>,
         correlations: Vec<Correlation>,
+        budget_resets: BTreeMap<(String, ResourceKey), u64>,
     }
 
     impl StorePort for FakeStore {
@@ -1078,6 +1088,33 @@ mod tests {
                 .filter(|audit| playbook.is_none_or(|name| audit.playbook == name))
                 .cloned()
                 .collect())
+        }
+
+        fn record_budget_reset(
+            &mut self,
+            playbook: &str,
+            key: &ResourceKey,
+            reset_at: u64,
+        ) -> Result<(), StoreError> {
+            let entry = self
+                .budget_resets
+                .entry((playbook.to_owned(), key.clone()))
+                .or_insert(reset_at);
+            if reset_at > *entry {
+                *entry = reset_at;
+            }
+            Ok(())
+        }
+
+        fn latest_budget_reset(
+            &self,
+            playbook: &str,
+            key: &ResourceKey,
+        ) -> Result<Option<u64>, StoreError> {
+            Ok(self
+                .budget_resets
+                .get(&(playbook.to_owned(), key.clone()))
+                .copied())
         }
 
         fn save_correlation(&mut self, correlation: &Correlation) -> Result<(), StoreError> {
@@ -1988,6 +2025,64 @@ limits:
             store.audits[1].state_fingerprint
         );
         assert_eq!(store.audits[1].decision, store.audits[0].decision);
+    }
+
+    #[test]
+    fn a_budget_reset_marker_unblocks_the_next_cycle() {
+        let playbook = playbook(&[]);
+        let candidate = candidate("fp-2");
+        let mut store = FakeStore::default();
+        store
+            .save_run(
+                &Run::restore(
+                    RunSpec {
+                        id: RunId::new("run-old").unwrap(),
+                        playbook: "deploy",
+                        runner_kind: RunnerKind::Shell,
+                        harness_session_id: None,
+                        resource_key: candidate.resource_key.clone(),
+                        state_fingerprint: StateFingerprint::new("fp-0").unwrap(),
+                        started_at: 10,
+                        tokens: None,
+                        cost: None,
+                    },
+                    RunState::Succeeded {
+                        ended_at: 20,
+                        summary: None,
+                    },
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let mut shell = FakeShell::default();
+
+        let skipped = run_shell(
+            &mut store,
+            &mut shell,
+            &FakeClock::starting_at(100),
+            &request_with_config(&playbook, &candidate, "run-1", one_run_config()),
+        )
+        .unwrap();
+        assert_eq!(
+            skipped,
+            CycleOutcome::Skipped(SkipReason::ResourceBudgetExhausted {
+                total_runs: 1,
+                max_runs_per_resource: 1
+            })
+        );
+
+        store
+            .record_budget_reset("deploy", &candidate.resource_key, 50)
+            .unwrap();
+        shell = FakeShell::with_outcomes([success("done")]);
+        let finished = run_shell(
+            &mut store,
+            &mut shell,
+            &FakeClock::advancing(100, 5),
+            &request_with_config(&playbook, &candidate, "run-2", one_run_config()),
+        )
+        .unwrap();
+        assert!(matches!(finished, CycleOutcome::Finished(_)));
     }
 
     #[test]

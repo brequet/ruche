@@ -48,6 +48,9 @@ pub const RUN_CANCEL_PATH: &str = "/api/runs/:id/cancel";
 /// Route pattern for manually starting a Playbook against one ResourceKey.
 pub const PLAYBOOK_RUN_PATH: &str = "/api/playbooks/:name/run";
 
+/// Route pattern for resetting one Playbook and ResourceKey's Run budget.
+pub const PLAYBOOK_RESET_BUDGET_PATH: &str = "/api/playbooks/:name/reset-budget";
+
 /// Route for reloading Playbooks from the Daemon's directory.
 pub const RELOAD_PATH: &str = "/api/reload";
 
@@ -70,6 +73,11 @@ pub fn run_cancel_path(id: &RunId) -> String {
 /// The route path manually running one Playbook by name.
 pub fn playbook_run_path(name: &str) -> String {
     format!("/api/playbooks/{name}/run")
+}
+
+/// The route path resetting one Playbook and ResourceKey's Run budget.
+pub fn playbook_reset_budget_path(name: &str) -> String {
+    format!("/api/playbooks/{name}/reset-budget")
 }
 
 /// Response body of `GET /health`.
@@ -407,6 +415,31 @@ pub struct DtoError(String);
 pub struct TriggerRunRequest {
     /// Canonical ResourceKey the manual Run works on.
     pub resource_key: String,
+}
+
+/// Request body of `POST /api/playbooks/:name/reset-budget`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResetBudgetRequest {
+    /// Canonical ResourceKey whose Run budget is reset.
+    pub resource_key: String,
+}
+
+/// Query parameters of `GET /api/playbooks/:name/reset-budget`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BudgetResetQuery {
+    /// Canonical ResourceKey to look up.
+    pub resource_key: String,
+}
+
+/// JSON representation of a Playbook/ResourceKey budget reset marker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BudgetResetDto {
+    /// Playbook name.
+    pub playbook: String,
+    /// Canonical ResourceKey.
+    pub resource_key: String,
+    /// Newest reset instant in seconds since the Unix epoch, when one exists.
+    pub reset_at: Option<u64>,
 }
 
 /// Response body of `POST /api/reload`.

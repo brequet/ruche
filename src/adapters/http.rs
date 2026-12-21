@@ -8,12 +8,12 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 
 use crate::adapters::api::{
-    AUDITS_PATH, ApiErrorResponse, AuditDto, AuditsQuery, CORRELATIONS_PATH, CorrelationDto,
-    CorrelationsQuery, CreateCorrelationRequest, HEALTH_PATH, HealthResponse, PLAYBOOK_RUN_PATH,
-    RELOAD_PATH, RUN_BY_ID_PATH, RUN_CANCEL_PATH, RUN_TRANSCRIPT_PATH, RUNS_PATH,
-    ReloadErrorResponse, ReloadFileErrorDto, ReloadResponse, RunDto, RunsQuery, SCHEMA_PATH,
-    STATE_PATH, SchemasResponse, StateResponse, TranscriptDto, TranscriptEntryDto,
-    TriggerRunRequest,
+    AUDITS_PATH, ApiErrorResponse, AuditDto, AuditsQuery, BudgetResetDto, BudgetResetQuery,
+    CORRELATIONS_PATH, CorrelationDto, CorrelationsQuery, CreateCorrelationRequest, HEALTH_PATH,
+    HealthResponse, PLAYBOOK_RESET_BUDGET_PATH, PLAYBOOK_RUN_PATH, RELOAD_PATH, RUN_BY_ID_PATH,
+    RUN_CANCEL_PATH, RUN_TRANSCRIPT_PATH, RUNS_PATH, ReloadErrorResponse, ReloadFileErrorDto,
+    ReloadResponse, ResetBudgetRequest, RunDto, RunsQuery, SCHEMA_PATH, STATE_PATH,
+    SchemasResponse, StateResponse, TranscriptDto, TranscriptEntryDto, TriggerRunRequest,
 };
 use crate::adapters::control::{CancelError, DaemonControl, TriggerError};
 use crate::adapters::sqlite::SqliteStore;
@@ -140,6 +140,33 @@ where
         result
     }
 
+    fn record_budget_reset(
+        &mut self,
+        playbook: &str,
+        key: &ResourceKey,
+        reset_at: u64,
+    ) -> Result<(), StoreError> {
+        let mut store = self
+            .lock()
+            .map_err(|_| StoreError::backend("store lock poisoned"))?;
+        let result = store.record_budget_reset(playbook, key, reset_at);
+        drop(store);
+        result
+    }
+
+    fn latest_budget_reset(
+        &self,
+        playbook: &str,
+        key: &ResourceKey,
+    ) -> Result<Option<u64>, StoreError> {
+        let store = self
+            .lock()
+            .map_err(|_| StoreError::backend("store lock poisoned"))?;
+        let result = store.latest_budget_reset(playbook, key);
+        drop(store);
+        result
+    }
+
     fn save_correlation(&mut self, correlation: &Correlation) -> Result<(), StoreError> {
         let mut store = self
             .lock()
@@ -171,6 +198,10 @@ pub(crate) fn router(store: SharedStore<SqliteStore>, control: Arc<DaemonControl
         .route(RUN_CANCEL_PATH, post(cancel_run))
         .route(RUN_TRANSCRIPT_PATH, get(get_run_transcript))
         .route(PLAYBOOK_RUN_PATH, post(trigger_run))
+        .route(
+            PLAYBOOK_RESET_BUDGET_PATH,
+            get(get_budget_reset).post(reset_budget),
+        )
         .route(
             CORRELATIONS_PATH,
             get(list_correlations).post(create_correlation),
@@ -385,6 +416,56 @@ async fn trigger_run(
             error.to_string(),
         )),
     }
+}
+
+async fn reset_budget(
+    Extension(control): Extension<Arc<DaemonControl>>,
+    State(mut store): State<SharedStore<SqliteStore>>,
+    Path(name): Path<String>,
+    Json(payload): Json<ResetBudgetRequest>,
+) -> Result<Json<BudgetResetDto>, ApiError> {
+    let resource_key = payload
+        .resource_key
+        .parse::<ResourceKey>()
+        .map_err(|error| failure(StatusCode::BAD_REQUEST, error.to_string()))?;
+    if !control
+        .playbooks()
+        .iter()
+        .any(|playbook| playbook.name() == name)
+    {
+        return Err(failure(
+            StatusCode::NOT_FOUND,
+            format!("Playbook `{name}` was not found"),
+        ));
+    }
+    let reset_at = control.now_secs();
+    store
+        .record_budget_reset(&name, &resource_key, reset_at)
+        .map_err(store_failure)?;
+    Ok(Json(BudgetResetDto {
+        playbook: name,
+        resource_key: resource_key.to_string(),
+        reset_at: Some(reset_at),
+    }))
+}
+
+async fn get_budget_reset(
+    State(store): State<SharedStore<SqliteStore>>,
+    Path(name): Path<String>,
+    Query(query): Query<BudgetResetQuery>,
+) -> Result<Json<BudgetResetDto>, ApiError> {
+    let resource_key = query
+        .resource_key
+        .parse::<ResourceKey>()
+        .map_err(|error| failure(StatusCode::BAD_REQUEST, error.to_string()))?;
+    let reset_at = store
+        .latest_budget_reset(&name, &resource_key)
+        .map_err(store_failure)?;
+    Ok(Json(BudgetResetDto {
+        playbook: name,
+        resource_key: resource_key.to_string(),
+        reset_at,
+    }))
 }
 
 async fn reload(
@@ -1174,6 +1255,86 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn reset_budget_records_and_reads_a_durable_marker() {
+        let store = store();
+        let playbook = Playbook::parse(
+            "---\nname: deploy\nrunner: shell\non:\n  - source: cron\n    schedule: \"0 * * * *\"\n---\necho deploy\n",
+        )
+        .unwrap();
+        let control = control_with(
+            store.clone(),
+            PathBuf::from("/tmp/ruche-state"),
+            PathBuf::from("/tmp/ruche-playbooks"),
+            vec![playbook],
+        );
+        let app = router(store.clone(), control);
+
+        let response = app
+            .clone()
+            .oneshot(get(
+                "/api/playbooks/deploy/reset-budget?resource_key=jira:SAM-7",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: BudgetResetDto = json(response).await;
+        assert_eq!(body.playbook, "deploy");
+        assert_eq!(body.resource_key, "jira:SAM-7");
+        assert_eq!(body.reset_at, None);
+
+        let response = app
+            .clone()
+            .oneshot(post_json(
+                "/api/playbooks/deploy/reset-budget",
+                &serde_json::json!({ "resource_key": "jira:SAM-7" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let reset: BudgetResetDto = json(response).await;
+        assert_eq!(reset.playbook, "deploy");
+        assert_eq!(reset.resource_key, "jira:SAM-7");
+        let reset_at = reset.reset_at.expect("a reset must carry its instant");
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .latest_budget_reset("deploy", &ResourceKey::jira("SAM-7").unwrap())
+                .unwrap(),
+            Some(reset_at)
+        );
+
+        let response = app
+            .clone()
+            .oneshot(get(
+                "/api/playbooks/deploy/reset-budget?resource_key=jira:SAM-7",
+            ))
+            .await
+            .unwrap();
+        let body: BudgetResetDto = json(response).await;
+        assert_eq!(body.reset_at, Some(reset_at));
+
+        let response = app
+            .clone()
+            .oneshot(post_json(
+                "/api/playbooks/deploy/reset-budget",
+                &serde_json::json!({ "resource_key": "not-a-key" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let response = app
+            .oneshot(post_json(
+                "/api/playbooks/missing/reset-budget",
+                &serde_json::json!({ "resource_key": "jira:SAM-7" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

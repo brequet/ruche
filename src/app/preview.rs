@@ -54,7 +54,16 @@ where
 
     for candidate in candidates {
         let history = store.list_runs_for_resource(playbook.name(), &candidate.resource_key)?;
-        let decision = decide(candidate, policy, now, has_active_run, &history);
+        let budget_reset_at =
+            store.latest_budget_reset(playbook.name(), &candidate.resource_key)?;
+        let decision = decide(
+            candidate,
+            policy,
+            now,
+            has_active_run,
+            &history,
+            budget_reset_at,
+        );
 
         let prompt = if show_prompt && playbook.runner() == RunnerKind::Opencode {
             let prompt_runs = store.list_runs(None, Some(&candidate.resource_key))?;
@@ -90,6 +99,7 @@ mod tests {
         runs: Vec<Run>,
         correlations: Vec<Correlation>,
         active: bool,
+        budget_reset_at: Option<u64>,
     }
 
     impl StorePort for FakeStore {
@@ -142,6 +152,23 @@ mod tests {
 
         fn list_audits(&self, _playbook: Option<&str>) -> Result<Vec<TriggerAudit>, StoreError> {
             Ok(Vec::new())
+        }
+
+        fn record_budget_reset(
+            &mut self,
+            _playbook: &str,
+            _key: &ResourceKey,
+            _reset_at: u64,
+        ) -> Result<(), StoreError> {
+            Err(StoreError::backend("preview is read-only"))
+        }
+
+        fn latest_budget_reset(
+            &self,
+            _playbook: &str,
+            _key: &ResourceKey,
+        ) -> Result<Option<u64>, StoreError> {
+            Ok(self.budget_reset_at)
         }
 
         fn save_correlation(&mut self, _correlation: &Correlation) -> Result<(), StoreError> {
@@ -254,6 +281,50 @@ mod tests {
             previews[0].decision,
             TriggerDecision::Skip(crate::domain::SkipReason::AlreadySucceeded)
         );
+    }
+
+    #[test]
+    fn a_budget_reset_marker_unblocks_the_preview_decision() {
+        let fresh = candidate("fp-new");
+        let runs: Vec<Run> = (0..4)
+            .map(|index| succeeded(&candidate(&format!("fp-old-{index}"))))
+            .collect();
+        let exhausted = FakeStore {
+            runs: runs.clone(),
+            ..FakeStore::default()
+        };
+        let previews = preview_candidates(
+            &exhausted,
+            &FixedClock(1_000),
+            &playbook(),
+            std::slice::from_ref(&fresh),
+            &config(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            previews[0].decision,
+            TriggerDecision::Skip(crate::domain::SkipReason::ResourceBudgetExhausted {
+                total_runs: 4,
+                max_runs_per_resource: 4
+            })
+        );
+
+        let reset = FakeStore {
+            runs,
+            budget_reset_at: Some(101),
+            ..FakeStore::default()
+        };
+        let previews = preview_candidates(
+            &reset,
+            &FixedClock(1_000),
+            &playbook(),
+            &[fresh],
+            &config(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(previews[0].decision, TriggerDecision::Fire { attempt: 1 });
     }
 
     #[test]

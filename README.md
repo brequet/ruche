@@ -129,9 +129,11 @@ in-flight Harness Run is recorded as `Interrupted`.
 | `ruche run-summary [--json] [--transcript] <RUN_ID>` | Print one Run in detail, including its Harness session and usage; `--transcript` adds the bounded Run transcript. |
 | `ruche run <PLAYBOOK> --resource <RESOURCE_KEY> [--json]` | Start a Run of one Playbook against one ResourceKey on demand. |
 | `ruche cancel <RUN_ID> [--json]` | Cancel an active Run; it ends `Cancelled` and is not retried. |
+| `ruche reset-budget <PLAYBOOK> --resource <RESOURCE_KEY> [--json]` | Reset one resource's Run budget and consecutive-interruption streak for a Playbook. |
 | `ruche reload [--json]` | Re-read and validate Playbooks from the Daemon's Playbooks directory. |
 
-`link`, `runs`, `run-summary`, `run`, `cancel` and `reload` are CLI clients:
+`link`, `runs`, `run-summary`, `run`, `cancel`, `reset-budget` and `reload` are
+CLI clients:
 they call the Daemon HTTP API through `$RUCHE_URL` (default
 `http://127.0.0.1:7420`) and fail fast when the Daemon is down. On Unix,
 `SIGHUP` makes the running Daemon reload its Playbooks without stopping.

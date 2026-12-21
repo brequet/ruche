@@ -11,10 +11,11 @@ use serde::de::DeserializeOwned;
 use thiserror::Error;
 
 use crate::adapters::api::{
-    ApiErrorResponse, AuditDto, AuditsQuery, CORRELATIONS_PATH, CorrelationDto,
+    ApiErrorResponse, AuditDto, AuditsQuery, BudgetResetDto, CORRELATIONS_PATH, CorrelationDto,
     CreateCorrelationRequest, HEALTH_PATH, HealthResponse, RELOAD_PATH, RUCHE_URL_ENV, RUNS_PATH,
-    ReloadErrorResponse, ReloadFileErrorDto, ReloadResponse, RunDto, STATE_PATH, StateResponse,
-    TranscriptDto, TriggerRunRequest, default_ruche_url, playbook_run_path, run_cancel_path,
+    ReloadErrorResponse, ReloadFileErrorDto, ReloadResponse, ResetBudgetRequest, RunDto,
+    STATE_PATH, StateResponse, TranscriptDto, TriggerRunRequest, default_ruche_url,
+    playbook_reset_budget_path, playbook_run_path, run_cancel_path,
 };
 use crate::domain::{ResourceKey, RunId};
 
@@ -237,6 +238,51 @@ impl HttpClient {
                 .json(&body),
         )?;
         self.decode(response)
+    }
+
+    /// Reset one Playbook and ResourceKey's Run budget
+    /// (`POST /api/playbooks/:name/reset-budget`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HttpClientError`] when the Daemon is unreachable, the
+    /// Playbook is unknown (404), the ResourceKey is invalid (400) or the
+    /// store fails.
+    pub fn reset_budget(
+        &self,
+        playbook: &str,
+        resource_key: &ResourceKey,
+    ) -> Result<BudgetResetDto, HttpClientError> {
+        let body = ResetBudgetRequest {
+            resource_key: resource_key.to_string(),
+        };
+        let response = self.send(
+            self.client
+                .post(self.route(&playbook_reset_budget_path(playbook)))
+                .json(&body),
+        )?;
+        self.decode(response)
+    }
+
+    /// Read the newest budget reset marker for one Playbook and ResourceKey
+    /// (`GET /api/playbooks/:name/reset-budget`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HttpClientError`] when the Daemon is unreachable, the
+    /// ResourceKey is invalid (400) or the response cannot be decoded.
+    pub fn latest_budget_reset(
+        &self,
+        playbook: &str,
+        resource_key: &ResourceKey,
+    ) -> Result<Option<u64>, HttpClientError> {
+        let response = self.send(
+            self.client
+                .get(self.route(&playbook_reset_budget_path(playbook)))
+                .query(&[("resource_key", resource_key.to_string())]),
+        )?;
+        let dto: BudgetResetDto = self.decode(response)?;
+        Ok(dto.reset_at)
     }
 
     /// Reload Playbooks from the Daemon's directory (`POST /api/reload`).
@@ -563,6 +609,33 @@ mod tests {
             }
             other => panic!("expected Api, got {other:?}"),
         }
+        handle.join().expect("join mock Daemon");
+    }
+
+    #[test]
+    fn parses_a_budget_reset_and_a_missing_marker() {
+        let body = r#"{"playbook":"deploy","resource_key":"jira:SAM-1","reset_at":1234}"#;
+        let (url, handle) = mock_daemon("200 OK", body);
+        let client = HttpClient::new(url).expect("build client");
+        let key = ResourceKey::jira("SAM-1").expect("valid key");
+
+        let reset = client
+            .reset_budget("deploy", &key)
+            .expect("budget reset response");
+        assert_eq!(reset.playbook, "deploy");
+        assert_eq!(reset.resource_key, "jira:SAM-1");
+        assert_eq!(reset.reset_at, Some(1234));
+        handle.join().expect("join mock Daemon");
+
+        let body = r#"{"playbook":"deploy","resource_key":"jira:SAM-1","reset_at":null}"#;
+        let (url, handle) = mock_daemon("200 OK", body);
+        let client = HttpClient::new(url).expect("build client");
+        assert_eq!(
+            client
+                .latest_budget_reset("deploy", &key)
+                .expect("latest marker response"),
+            None
+        );
         handle.join().expect("join mock Daemon");
     }
 

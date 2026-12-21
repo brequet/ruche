@@ -1,8 +1,8 @@
 //! The `ruche` command-line interface.
 //!
 //! `schema` and `validate` are offline. `serve` starts the Daemon; `link`,
-//! `runs`, `run-summary`, `run`, `cancel` and `reload` are short-lived CLI
-//! clients that call the Daemon HTTP API through `$RUCHE_URL`.
+//! `runs`, `run-summary`, `run`, `cancel`, `reset-budget` and `reload` are
+//! short-lived CLI clients that call the Daemon HTTP API through `$RUCHE_URL`.
 
 use std::path::PathBuf;
 
@@ -136,6 +136,19 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Reset one resource's Run budget for a Playbook.
+    ///
+    /// With `--json`, prints the applied reset marker as JSON.
+    ResetBudget {
+        /// Playbook name.
+        playbook: String,
+        /// Canonical ResourceKey whose budget is reset.
+        #[arg(long)]
+        resource: String,
+        /// Print JSON on standard output.
+        #[arg(long)]
+        json: bool,
+    },
     /// Reload Playbooks from the Daemon's Playbooks directory.
     ///
     /// With `--json`, prints the active Playbook names as JSON.
@@ -211,6 +224,11 @@ pub fn run() -> Result<(), CliError> {
             json,
         } => trigger_run(&playbook, &resource, json),
         Command::Cancel { run_id, json } => cancel(&run_id, json),
+        Command::ResetBudget {
+            playbook,
+            resource,
+            json,
+        } => reset_budget(&playbook, &resource, json),
         Command::Reload { json } => reload(json),
     }
 }
@@ -348,6 +366,25 @@ fn cancel(run_id: &str, json: bool) -> Result<(), CliError> {
         } else {
             println!("cancel requested for {} (state: {})", run.id, run.state);
         }
+        Ok(())
+    }
+}
+
+fn reset_budget(playbook: &str, resource: &str, json: bool) -> Result<(), CliError> {
+    let resource_key = parse_resource_key(resource)?;
+    let reset = HttpClient::from_env()?.reset_budget(playbook, &resource_key)?;
+    if json {
+        print_json(&reset)
+    } else {
+        println!(
+            "reset budget for Playbook `{}` on {} at {}",
+            reset.playbook,
+            reset.resource_key,
+            reset
+                .reset_at
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "-".to_owned())
+        );
         Ok(())
     }
 }
@@ -814,6 +851,32 @@ mod tests {
             }
             other => panic!("expected Cancel, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_reset_budget_with_resource_and_json() {
+        let cli = Cli::try_parse_from([
+            "ruche",
+            "reset-budget",
+            "deploy",
+            "--resource",
+            "jira:SAM-123",
+            "--json",
+        ])
+        .expect("parse reset-budget");
+        match cli.command {
+            Command::ResetBudget {
+                playbook,
+                resource,
+                json,
+            } => {
+                assert_eq!(playbook, "deploy");
+                assert_eq!(resource, "jira:SAM-123");
+                assert!(json);
+            }
+            other => panic!("expected ResetBudget, got {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["ruche", "reset-budget", "deploy"]).is_err());
     }
 
     #[test]

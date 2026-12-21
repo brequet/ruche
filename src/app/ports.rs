@@ -105,6 +105,24 @@ pub trait StorePort {
             .rfind(|audit| &audit.resource_key == key))
     }
 
+    /// Record a durable Run-budget reset for one Playbook and ResourceKey.
+    ///
+    /// Only Runs started at or after the newest marker count toward
+    /// `max_runs_per_resource` and the consecutive-interruption cap.
+    fn record_budget_reset(
+        &mut self,
+        playbook: &str,
+        key: &ResourceKey,
+        reset_at: u64,
+    ) -> Result<(), StoreError>;
+
+    /// The newest durable Run-budget reset for one Playbook and ResourceKey.
+    fn latest_budget_reset(
+        &self,
+        playbook: &str,
+        key: &ResourceKey,
+    ) -> Result<Option<u64>, StoreError>;
+
     /// Create or replace one Correlation.
     fn save_correlation(&mut self, correlation: &Correlation) -> Result<(), StoreError>;
 
