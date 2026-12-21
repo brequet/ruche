@@ -192,6 +192,13 @@ pub enum SkipReason {
 /// Daemon cannot start forever. Any other terminal Run on that
 /// StateFingerprint resets the streak.
 ///
+/// `budget_reset_at` is the latest durable budget reset marker for this
+/// Playbook and ResourceKey, when one exists. Only Runs started at or after
+/// that instant count toward `max_runs_per_resource`, and only those Runs
+/// contribute to the consecutive-interruption streak. A reset marker does not
+/// clear an already succeeded or cancelled StateFingerprint, consumed
+/// Attempts, or a Cooldown anchored by an older terminal Run.
+///
 /// Cron keeps one stable `cron:<playbook>` ResourceKey across occurrences: its
 /// Run budget is scoped to the Candidate's StateFingerprint, so every
 /// occurrence gets its own `max_runs_per_resource`. Jira and GitLab keep one
@@ -202,6 +209,7 @@ pub fn decide(
     now: u64,
     has_active_run: bool,
     history: &[Run],
+    budget_reset_at: Option<u64>,
 ) -> TriggerDecision {
     let mut scoped: Vec<&Run> = history
         .iter()
@@ -229,7 +237,12 @@ pub fn decide(
         _ => {}
     }
 
-    let interruptions = trailing_interruptions(&same_fingerprint);
+    let interruption_history: Vec<&Run> = same_fingerprint
+        .iter()
+        .copied()
+        .filter(|run| started_at_or_after_reset(run, budget_reset_at))
+        .collect();
+    let interruptions = trailing_interruptions(&interruption_history);
     if interruptions >= policy.max_consecutive_interruptions {
         return TriggerDecision::Skip(SkipReason::InterruptedLoop {
             interruptions,
@@ -256,11 +269,15 @@ pub fn decide(
     // Cron's stable ResourceKey makes every occurrence share one history; the
     // fingerprint is the occurrence identity, so budget each occurrence on its
     // own. Jira and GitLab keep the lifetime budget across all fingerprints.
-    let budgeted: &[&Run] = if candidate.resource_key.namespace() == "cron" {
+    let budgeted: Vec<&Run> = if candidate.resource_key.namespace() == "cron" {
         &same_fingerprint
     } else {
         &scoped
-    };
+    }
+    .iter()
+    .copied()
+    .filter(|run| started_at_or_after_reset(run, budget_reset_at))
+    .collect();
     let total_runs = budgeted
         .iter()
         .filter(|run| !matches!(run.state(), RunState::Interrupted { .. }))
@@ -284,6 +301,15 @@ pub fn decide(
     TriggerDecision::Fire {
         attempt: attempts + 1,
     }
+}
+
+/// Whether a Run is included by an optional budget reset marker.
+///
+/// A marker includes the instant it was recorded: Runs started exactly at
+/// `reset_at` count, while older Runs are excluded from the budget and the
+/// consecutive-interruption streak.
+fn started_at_or_after_reset(run: &Run, reset_at: Option<u64>) -> bool {
+    reset_at.is_none_or(|reset_at| run.started_at() >= reset_at)
 }
 
 fn latest_terminal<'a>(runs: &[&'a Run]) -> Option<&'a Run> {
@@ -465,28 +491,56 @@ mod tests {
 
     #[test]
     fn fires_first_attempt_for_a_new_fingerprint() {
-        let decision = decide(&candidate("fp-a"), policy(3, 10, 0), 1_000, false, &[]);
+        let decision = decide(
+            &candidate("fp-a"),
+            policy(3, 10, 0),
+            1_000,
+            false,
+            &[],
+            None,
+        );
         assert_eq!(decision, TriggerDecision::Fire { attempt: 1 });
     }
 
     #[test]
     fn fires_a_second_attempt_after_one_failure() {
         let history = [failed(1, "fp-a")];
-        let decision = decide(&candidate("fp-a"), policy(3, 10, 0), 1_000, false, &history);
+        let decision = decide(
+            &candidate("fp-a"),
+            policy(3, 10, 0),
+            1_000,
+            false,
+            &history,
+            None,
+        );
         assert_eq!(decision, TriggerDecision::Fire { attempt: 2 });
     }
 
     #[test]
     fn fires_a_third_attempt_after_failure_and_timeout() {
         let history = [failed(1, "fp-a"), timed_out(2, "fp-a")];
-        let decision = decide(&candidate("fp-a"), policy(3, 10, 0), 1_000, false, &history);
+        let decision = decide(
+            &candidate("fp-a"),
+            policy(3, 10, 0),
+            1_000,
+            false,
+            &history,
+            None,
+        );
         assert_eq!(decision, TriggerDecision::Fire { attempt: 3 });
     }
 
     #[test]
     fn skips_when_attempts_are_exhausted() {
         let history = [failed(1, "fp-a"), timed_out(2, "fp-a"), failed(3, "fp-a")];
-        let decision = decide(&candidate("fp-a"), policy(3, 10, 0), 1_000, false, &history);
+        let decision = decide(
+            &candidate("fp-a"),
+            policy(3, 10, 0),
+            1_000,
+            false,
+            &history,
+            None,
+        );
         assert_eq!(
             decision,
             TriggerDecision::Skip(SkipReason::AttemptsExhausted {
@@ -499,7 +553,14 @@ mod tests {
     #[test]
     fn a_single_attempt_budget_is_exhausted_by_one_failure() {
         let history = [failed(1, "fp-a")];
-        let decision = decide(&candidate("fp-a"), policy(1, 10, 0), 1_000, false, &history);
+        let decision = decide(
+            &candidate("fp-a"),
+            policy(1, 10, 0),
+            1_000,
+            false,
+            &history,
+            None,
+        );
         assert_eq!(
             decision,
             TriggerDecision::Skip(SkipReason::AttemptsExhausted {
@@ -512,7 +573,14 @@ mod tests {
     #[test]
     fn skips_an_already_succeeded_fingerprint() {
         let history = [succeeded(1, "fp-a")];
-        let decision = decide(&candidate("fp-a"), policy(3, 10, 0), 1_000, false, &history);
+        let decision = decide(
+            &candidate("fp-a"),
+            policy(3, 10, 0),
+            1_000,
+            false,
+            &history,
+            None,
+        );
         assert_eq!(
             decision,
             TriggerDecision::Skip(SkipReason::AlreadySucceeded)
@@ -530,7 +598,14 @@ mod tests {
                 hook_error: "after_success exited 1".to_owned(),
             },
         )];
-        let decision = decide(&candidate("fp-a"), policy(3, 10, 0), 1_000, false, &history);
+        let decision = decide(
+            &candidate("fp-a"),
+            policy(3, 10, 0),
+            1_000,
+            false,
+            &history,
+            None,
+        );
         assert_eq!(
             decision,
             TriggerDecision::Skip(SkipReason::AlreadySucceeded)
@@ -540,35 +615,70 @@ mod tests {
     #[test]
     fn skips_a_cancelled_fingerprint() {
         let history = [run(1, "fp-a", RunState::Cancelled { ended_at: 200 })];
-        let decision = decide(&candidate("fp-a"), policy(3, 10, 0), 1_000, false, &history);
+        let decision = decide(
+            &candidate("fp-a"),
+            policy(3, 10, 0),
+            1_000,
+            false,
+            &history,
+            None,
+        );
         assert_eq!(decision, TriggerDecision::Skip(SkipReason::Cancelled));
     }
 
     #[test]
     fn a_cancelled_run_does_not_consume_an_attempt_on_another_fingerprint() {
         let history = [run(1, "fp-a", RunState::Cancelled { ended_at: 200 })];
-        let decision = decide(&candidate("fp-b"), policy(3, 10, 0), 1_000, false, &history);
+        let decision = decide(
+            &candidate("fp-b"),
+            policy(3, 10, 0),
+            1_000,
+            false,
+            &history,
+            None,
+        );
         assert_eq!(decision, TriggerDecision::Fire { attempt: 1 });
     }
 
     #[test]
     fn a_new_fingerprint_resets_the_attempt_count() {
         let history = [failed(1, "fp-a"), succeeded(2, "fp-a")];
-        let decision = decide(&candidate("fp-b"), policy(3, 10, 0), 1_000, false, &history);
+        let decision = decide(
+            &candidate("fp-b"),
+            policy(3, 10, 0),
+            1_000,
+            false,
+            &history,
+            None,
+        );
         assert_eq!(decision, TriggerDecision::Fire { attempt: 1 });
     }
 
     #[test]
     fn an_interrupted_run_does_not_consume_an_attempt() {
         let history = [run(1, "fp-a", RunState::Interrupted { ended_at: 200 })];
-        let decision = decide(&candidate("fp-a"), policy(3, 10, 0), 1_000, false, &history);
+        let decision = decide(
+            &candidate("fp-a"),
+            policy(3, 10, 0),
+            1_000,
+            false,
+            &history,
+            None,
+        );
         assert_eq!(decision, TriggerDecision::Fire { attempt: 1 });
     }
 
     #[test]
     fn two_consecutive_interruptions_still_fire_without_consuming_an_attempt() {
         let history = [interrupted(1, "fp-a"), interrupted(2, "fp-a")];
-        let decision = decide(&candidate("fp-a"), policy(3, 10, 0), 1_000, false, &history);
+        let decision = decide(
+            &candidate("fp-a"),
+            policy(3, 10, 0),
+            1_000,
+            false,
+            &history,
+            None,
+        );
         assert_eq!(decision, TriggerDecision::Fire { attempt: 1 });
     }
 
@@ -579,7 +689,14 @@ mod tests {
             interrupted(2, "fp-a"),
             interrupted(3, "fp-a"),
         ];
-        let decision = decide(&candidate("fp-a"), policy(3, 10, 0), 1_000, false, &history);
+        let decision = decide(
+            &candidate("fp-a"),
+            policy(3, 10, 0),
+            1_000,
+            false,
+            &history,
+            None,
+        );
         assert_eq!(
             decision,
             TriggerDecision::Skip(SkipReason::InterruptedLoop {
@@ -597,7 +714,14 @@ mod tests {
             interrupted(3, "fp-a"),
             failed(4, "fp-a"),
         ];
-        let decision = decide(&candidate("fp-a"), policy(3, 10, 0), 1_000, false, &history);
+        let decision = decide(
+            &candidate("fp-a"),
+            policy(3, 10, 0),
+            1_000,
+            false,
+            &history,
+            None,
+        );
         assert_eq!(decision, TriggerDecision::Fire { attempt: 2 });
     }
 
@@ -609,7 +733,14 @@ mod tests {
             interrupted(3, "fp-a"),
             succeeded(4, "fp-a"),
         ];
-        let decision = decide(&candidate("fp-a"), policy(3, 10, 0), 1_000, false, &history);
+        let decision = decide(
+            &candidate("fp-a"),
+            policy(3, 10, 0),
+            1_000,
+            false,
+            &history,
+            None,
+        );
         assert_eq!(
             decision,
             TriggerDecision::Skip(SkipReason::AlreadySucceeded)
@@ -623,14 +754,28 @@ mod tests {
             interrupted(2, "fp-a"),
             interrupted(3, "fp-a"),
         ];
-        let decision = decide(&candidate("fp-b"), policy(3, 10, 0), 1_000, false, &history);
+        let decision = decide(
+            &candidate("fp-b"),
+            policy(3, 10, 0),
+            1_000,
+            false,
+            &history,
+            None,
+        );
         assert_eq!(decision, TriggerDecision::Fire { attempt: 1 });
     }
 
     #[test]
     fn an_interrupted_run_after_a_failure_keeps_the_attempt_count() {
         let history = [failed(1, "fp-a"), interrupted(2, "fp-a")];
-        let decision = decide(&candidate("fp-a"), policy(3, 10, 0), 1_000, false, &history);
+        let decision = decide(
+            &candidate("fp-a"),
+            policy(3, 10, 0),
+            1_000,
+            false,
+            &history,
+            None,
+        );
         assert_eq!(decision, TriggerDecision::Fire { attempt: 2 });
     }
 
@@ -653,6 +798,7 @@ mod tests {
             200,
             false,
             &[failed_run, interrupted_run],
+            None,
         );
         assert_eq!(
             decision,
@@ -668,13 +814,13 @@ mod tests {
 
         let one = [interrupted(1, "fp-a")];
         assert_eq!(
-            decide(&candidate("fp-a"), policy, 1_000, false, &one),
+            decide(&candidate("fp-a"), policy, 1_000, false, &one, None),
             TriggerDecision::Fire { attempt: 1 }
         );
 
         let two = [interrupted(1, "fp-a"), interrupted(2, "fp-a")];
         assert_eq!(
-            decide(&candidate("fp-a"), policy, 1_000, false, &two),
+            decide(&candidate("fp-a"), policy, 1_000, false, &two, None),
             TriggerDecision::Skip(SkipReason::InterruptedLoop {
                 interruptions: 2,
                 max_interruptions: 2,
@@ -705,6 +851,7 @@ mod tests {
             180,
             false,
             &history,
+            None,
         );
         assert_eq!(
             decision,
@@ -717,7 +864,7 @@ mod tests {
 
     #[test]
     fn skips_when_the_execution_slot_is_busy() {
-        let decision = decide(&candidate("fp-a"), policy(3, 10, 0), 1_000, true, &[]);
+        let decision = decide(&candidate("fp-a"), policy(3, 10, 0), 1_000, true, &[], None);
         assert_eq!(decision, TriggerDecision::Skip(SkipReason::SlotBusy));
     }
 
@@ -730,14 +877,28 @@ mod tests {
                 phase: ActivePhase::Executing,
             },
         )];
-        let decision = decide(&candidate("fp-a"), policy(3, 10, 0), 1_000, false, &history);
+        let decision = decide(
+            &candidate("fp-a"),
+            policy(3, 10, 0),
+            1_000,
+            false,
+            &history,
+            None,
+        );
         assert_eq!(decision, TriggerDecision::Skip(SkipReason::SlotBusy));
     }
 
     #[test]
     fn skips_when_the_resource_budget_is_exhausted() {
         let history = [succeeded(1, "fp-a"), succeeded(2, "fp-b")];
-        let decision = decide(&candidate("fp-c"), policy(3, 2, 0), 1_000, false, &history);
+        let decision = decide(
+            &candidate("fp-c"),
+            policy(3, 2, 0),
+            1_000,
+            false,
+            &history,
+            None,
+        );
         assert_eq!(
             decision,
             TriggerDecision::Skip(SkipReason::ResourceBudgetExhausted {
@@ -753,7 +914,14 @@ mod tests {
             run(1, "fp-a", RunState::Interrupted { ended_at: 200 }),
             failed(2, "fp-a"),
         ];
-        let decision = decide(&candidate("fp-a"), policy(3, 2, 0), 1_000, false, &history);
+        let decision = decide(
+            &candidate("fp-a"),
+            policy(3, 2, 0),
+            1_000,
+            false,
+            &history,
+            None,
+        );
         assert_eq!(decision, TriggerDecision::Fire { attempt: 2 });
     }
 
@@ -770,6 +938,7 @@ mod tests {
                 1_000,
                 false,
                 &history,
+                None,
             );
             assert_eq!(
                 decision,
@@ -786,26 +955,54 @@ mod tests {
         let mut history = Vec::new();
 
         assert_eq!(
-            decide(&cron_candidate("cron-fp-1"), policy, 1_000, false, &history),
+            decide(
+                &cron_candidate("cron-fp-1"),
+                policy,
+                1_000,
+                false,
+                &history,
+                None
+            ),
             TriggerDecision::Fire { attempt: 1 }
         );
 
         history.push(cron_failed(1, "cron-fp-1"));
         assert_eq!(
-            decide(&cron_candidate("cron-fp-1"), policy, 1_000, false, &history),
+            decide(
+                &cron_candidate("cron-fp-1"),
+                policy,
+                1_000,
+                false,
+                &history,
+                None
+            ),
             TriggerDecision::Fire { attempt: 2 },
             "a failure on the current occurrence consumes one Attempt"
         );
 
         history.push(cron_succeeded(2, "cron-fp-1"));
         assert_eq!(
-            decide(&cron_candidate("cron-fp-1"), policy, 1_000, false, &history),
+            decide(
+                &cron_candidate("cron-fp-1"),
+                policy,
+                1_000,
+                false,
+                &history,
+                None
+            ),
             TriggerDecision::Skip(SkipReason::AlreadySucceeded),
             "a successful occurrence is not retried"
         );
 
         assert_eq!(
-            decide(&cron_candidate("cron-fp-2"), policy, 1_000, false, &history),
+            decide(
+                &cron_candidate("cron-fp-2"),
+                policy,
+                1_000,
+                false,
+                &history,
+                None
+            ),
             TriggerDecision::Fire { attempt: 1 },
             "the next occurrence starts with a fresh Attempt count"
         );
@@ -837,7 +1034,7 @@ mod tests {
             candidate.resource_key = resource.clone();
 
             assert_eq!(
-                decide(&candidate, policy, 1_000, false, &history),
+                decide(&candidate, policy, 1_000, false, &history, None),
                 TriggerDecision::Skip(SkipReason::ResourceBudgetExhausted {
                     total_runs: 10,
                     max_runs_per_resource: 10
@@ -850,7 +1047,14 @@ mod tests {
     #[test]
     fn skips_during_the_cooldown() {
         let history = [succeeded(1, "fp-a")];
-        let decision = decide(&candidate("fp-b"), policy(3, 10, 60), 250, false, &history);
+        let decision = decide(
+            &candidate("fp-b"),
+            policy(3, 10, 60),
+            250,
+            false,
+            &history,
+            None,
+        );
         assert_eq!(
             decision,
             TriggerDecision::Skip(SkipReason::InCooldown { until: 260 })
@@ -860,7 +1064,14 @@ mod tests {
     #[test]
     fn fires_once_the_cooldown_elapsed() {
         let history = [succeeded(1, "fp-a")];
-        let decision = decide(&candidate("fp-b"), policy(3, 10, 60), 260, false, &history);
+        let decision = decide(
+            &candidate("fp-b"),
+            policy(3, 10, 60),
+            260,
+            false,
+            &history,
+            None,
+        );
         assert_eq!(decision, TriggerDecision::Fire { attempt: 1 });
     }
 
@@ -882,6 +1093,7 @@ mod tests {
             200,
             false,
             &[older, newer],
+            None,
         );
         assert_eq!(
             decision,
@@ -908,6 +1120,7 @@ mod tests {
             200,
             false,
             &[older, newer],
+            None,
         );
         assert_eq!(
             decision,
@@ -936,7 +1149,14 @@ mod tests {
             },
         )
         .unwrap()];
-        let decision = decide(&candidate("fp-a"), policy(3, 10, 0), 1_000, false, &history);
+        let decision = decide(
+            &candidate("fp-a"),
+            policy(3, 10, 0),
+            1_000,
+            false,
+            &history,
+            None,
+        );
         assert_eq!(decision, TriggerDecision::Fire { attempt: 1 });
     }
 
@@ -958,6 +1178,119 @@ mod tests {
         );
         run.enter_executing().unwrap();
         assert_eq!(run.state().phase(), Some(ActivePhase::Executing));
+    }
+
+    #[test]
+    fn a_budget_reset_excludes_runs_started_before_the_marker() {
+        let history = [succeeded(1, "fp-a"), succeeded(2, "fp-b")];
+        let candidate = candidate("fp-c");
+        assert_eq!(
+            decide(
+                &candidate,
+                policy(3, 2, 0),
+                1_000,
+                false,
+                &history,
+                Some(103)
+            ),
+            TriggerDecision::Fire { attempt: 1 }
+        );
+        assert_eq!(
+            decide(
+                &candidate,
+                policy(3, 1, 0),
+                1_000,
+                false,
+                &history,
+                Some(102)
+            ),
+            TriggerDecision::Skip(SkipReason::ResourceBudgetExhausted {
+                total_runs: 1,
+                max_runs_per_resource: 1
+            }),
+            "a Run started at the reset instant still counts"
+        );
+    }
+
+    #[test]
+    fn a_budget_reset_clears_the_interrupted_loop_streak() {
+        let history = [
+            failed(1, "fp-a"),
+            terminal_at(2, "fp-a", 102, RunState::Interrupted { ended_at: 200 }),
+            terminal_at(3, "fp-a", 103, RunState::Interrupted { ended_at: 200 }),
+            terminal_at(4, "fp-a", 104, RunState::Interrupted { ended_at: 200 }),
+        ];
+        let candidate = candidate("fp-a");
+        assert_eq!(
+            decide(&candidate, policy(3, 10, 0), 1_000, false, &history, None),
+            TriggerDecision::Skip(SkipReason::InterruptedLoop {
+                interruptions: 3,
+                max_interruptions: 3
+            })
+        );
+        assert_eq!(
+            decide(
+                &candidate,
+                policy(3, 10, 0),
+                1_000,
+                false,
+                &history,
+                Some(105)
+            ),
+            TriggerDecision::Fire { attempt: 2 },
+            "a reset after the streak clears it while keeping the failed Attempt"
+        );
+
+        let post_reset = [
+            terminal_at(1, "fp-a", 110, RunState::Interrupted { ended_at: 200 }),
+            terminal_at(2, "fp-a", 120, RunState::Interrupted { ended_at: 200 }),
+            terminal_at(3, "fp-a", 130, RunState::Interrupted { ended_at: 200 }),
+        ];
+        assert_eq!(
+            decide(
+                &candidate,
+                policy(3, 10, 0),
+                1_000,
+                false,
+                &post_reset,
+                Some(105)
+            ),
+            TriggerDecision::Skip(SkipReason::InterruptedLoop {
+                interruptions: 3,
+                max_interruptions: 3
+            })
+        );
+    }
+
+    #[test]
+    fn a_budget_reset_keeps_success_dedupe_and_attempt_limits() {
+        let succeeded_history = [succeeded(1, "fp-a")];
+        assert_eq!(
+            decide(
+                &candidate("fp-a"),
+                policy(3, 10, 0),
+                1_000,
+                false,
+                &succeeded_history,
+                Some(500)
+            ),
+            TriggerDecision::Skip(SkipReason::AlreadySucceeded)
+        );
+        let failed_history = [failed(1, "fp-a")];
+        assert_eq!(
+            decide(
+                &candidate("fp-a"),
+                policy(1, 10, 0),
+                1_000,
+                false,
+                &failed_history,
+                Some(500)
+            ),
+            TriggerDecision::Skip(SkipReason::AttemptsExhausted {
+                attempts: 1,
+                max_attempts: 1
+            })
+        );
     }
 
     #[test]

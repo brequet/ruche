@@ -86,6 +86,25 @@ impl StorePort for ApiStore {
             .map_err(dto_error)
     }
 
+    fn record_budget_reset(
+        &mut self,
+        _playbook: &str,
+        _key: &ResourceKey,
+        _reset_at: u64,
+    ) -> Result<(), StoreError> {
+        Err(read_only())
+    }
+
+    fn latest_budget_reset(
+        &self,
+        playbook: &str,
+        key: &ResourceKey,
+    ) -> Result<Option<u64>, StoreError> {
+        self.client
+            .latest_budget_reset(playbook, key)
+            .map_err(request_error)
+    }
+
     fn save_correlation(&mut self, _correlation: &Correlation) -> Result<(), StoreError> {
         Err(read_only())
     }

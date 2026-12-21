@@ -23,13 +23,16 @@ Rust 2024, one Cargo package, three layers.
 - `cargo run -- run <PLAYBOOK> --resource <RESOURCE_KEY> [--json]` — start a
   Run of one Playbook against one ResourceKey on demand.
 - `cargo run -- cancel <RUN_ID> [--json]` — cancel an active Run.
+- `cargo run -- reset-budget <PLAYBOOK> --resource <RESOURCE_KEY> [--json]` —
+  reset one resource's Run budget for a Playbook.
 - `cargo run -- reload [--json]` — reload Playbooks from the Daemon's
   Playbooks directory.
 - `cargo run -- preview [--config config.yaml] [--state-dir .ruche]
   [--show-prompt] <playbooks...>` — poll Sources once and print each
   Candidate's decision read-only, without starting Runs.
 
-`link`, `runs`, `run-summary`, `run`, `cancel` and `reload` are CLI clients:
+`link`, `runs`, `run-summary`, `run`, `cancel`, `reset-budget` and `reload` are
+CLI clients:
 they call the Daemon API through `$RUCHE_URL` and fail fast when it is down.
 `schema` and `validate` run without a Daemon. `preview` asks a reachable
 Daemon for its canonical state directory (`GET /api/state`): it reads history

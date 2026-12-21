@@ -29,6 +29,7 @@ const MIGRATIONS: &[&str] = &[
     MIGRATION_002_RESOURCE_HISTORY,
     MIGRATION_003_AUDIT_BY_RESOURCE,
     MIGRATION_004_INDEXES,
+    MIGRATION_005_BUDGET_RESETS,
 ];
 
 /// The initial schema: Runs, Correlations and trigger audits.
@@ -83,6 +84,16 @@ const MIGRATION_003_AUDIT_BY_RESOURCE: &str =
 const MIGRATION_004_INDEXES: &str = "
 CREATE INDEX correlations_by_to_key ON correlations (to_key);
 CREATE INDEX audit_by_playbook ON trigger_audit (playbook);
+";
+
+/// Durable budget-reset markers, one newest instant per Playbook and resource.
+const MIGRATION_005_BUDGET_RESETS: &str = "
+CREATE TABLE budget_resets (
+    playbook TEXT NOT NULL,
+    resource_key TEXT NOT NULL,
+    reset_at INTEGER NOT NULL,
+    PRIMARY KEY (playbook, resource_key)
+);
 ";
 
 const RUN_COLUMNS: &str = "id, playbook, runner_kind, harness_session_id, state_kind, phase, \
@@ -424,6 +435,50 @@ impl StorePort for SqliteStore {
             Some(row) => decode_audit(row.map_err(store_error)?).map(Some),
             None => Ok(None),
         }
+    }
+
+    fn record_budget_reset(
+        &mut self,
+        playbook: &str,
+        key: &ResourceKey,
+        reset_at: u64,
+    ) -> Result<(), StoreError> {
+        let reset_at = i64::try_from(reset_at)
+            .map_err(|_| StoreError::backend("budget reset time does not fit"))?;
+        self.connection
+            .execute(
+                "INSERT INTO budget_resets (playbook, resource_key, reset_at) \
+                 VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(playbook, resource_key) DO UPDATE SET \
+                 reset_at = CASE WHEN excluded.reset_at > budget_resets.reset_at \
+                 THEN excluded.reset_at ELSE budget_resets.reset_at END",
+                params![playbook, key.to_string(), reset_at],
+            )
+            .map_err(store_error)?;
+        Ok(())
+    }
+
+    fn latest_budget_reset(
+        &self,
+        playbook: &str,
+        key: &ResourceKey,
+    ) -> Result<Option<u64>, StoreError> {
+        let stored: Option<i64> = self
+            .connection
+            .query_row(
+                "SELECT reset_at FROM budget_resets \
+                 WHERE playbook = ?1 AND resource_key = ?2",
+                params![playbook, key.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(store_error)?;
+        stored
+            .map(|value| {
+                u64::try_from(value)
+                    .map_err(|_| StoreError::corrupt("budget reset time is negative"))
+            })
+            .transpose()
     }
 
     fn save_correlation(&mut self, correlation: &Correlation) -> Result<(), StoreError> {
@@ -1377,7 +1432,11 @@ mod tests {
             .connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(user_version, 4, "migration 004 must bump user_version");
+        assert_eq!(
+            user_version,
+            MIGRATIONS.len() as i64,
+            "later migrations must bump user_version"
+        );
 
         for name in ["correlations_by_to_key", "audit_by_playbook"] {
             let index: i64 = store
@@ -1391,6 +1450,97 @@ mod tests {
                 .unwrap();
             assert_eq!(index, 1, "migration 004 must add the `{name}` index");
         }
+        let table: i64 = store
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master \
+                 WHERE type = 'table' AND name = 'budget_resets'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(table, 1, "migration 005 must create `budget_resets`");
+    }
+
+    #[test]
+    fn a_version_four_database_gains_the_budget_resets_table() {
+        let temp = TempDir::new();
+        let ruche_dir = temp.path.join(".ruche");
+        fs::create_dir_all(&ruche_dir).unwrap();
+        let path = ruche_dir.join(DATABASE_FILE);
+        {
+            let connection = Connection::open(&path).unwrap();
+            for migration in &MIGRATIONS[..4] {
+                connection.execute_batch(migration).unwrap();
+            }
+            connection.pragma_update(None, "user_version", 4).unwrap();
+        }
+
+        let mut store = SqliteStore::open(&ruche_dir).unwrap();
+        let user_version: i64 = store
+            .connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(user_version, 5, "migration 005 must bump user_version");
+        store.record_budget_reset("deploy", &key(), 700).unwrap();
+        assert_eq!(
+            store.latest_budget_reset("deploy", &key()).unwrap(),
+            Some(700)
+        );
+    }
+
+    #[test]
+    fn budget_resets_are_scoped_to_playbook_and_resource_and_keep_the_newest() {
+        let mut store = SqliteStore::in_memory().unwrap();
+        let first = key();
+        let second = ResourceKey::jira("SAM-2").unwrap();
+        assert_eq!(store.latest_budget_reset("deploy", &first).unwrap(), None);
+
+        store.record_budget_reset("deploy", &first, 100).unwrap();
+        store.record_budget_reset("deploy", &first, 250).unwrap();
+        store.record_budget_reset("deploy", &first, 150).unwrap();
+        store.record_budget_reset("maintain", &first, 300).unwrap();
+        store.record_budget_reset("deploy", &second, 400).unwrap();
+
+        assert_eq!(
+            store.latest_budget_reset("deploy", &first).unwrap(),
+            Some(250),
+            "an older marker must not move the reset backwards"
+        );
+        assert_eq!(
+            store.latest_budget_reset("maintain", &first).unwrap(),
+            Some(300)
+        );
+        assert_eq!(
+            store.latest_budget_reset("deploy", &second).unwrap(),
+            Some(400)
+        );
+        assert_eq!(
+            store.latest_budget_reset("maintain", &second).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn budget_resets_persist_across_reopen_and_read_only_access() {
+        let temp = TempDir::new();
+        let ruche_dir = temp.path.join(".ruche");
+        {
+            let mut store = SqliteStore::open(&ruche_dir).unwrap();
+            store.record_budget_reset("deploy", &key(), 900).unwrap();
+        }
+        let read_only = SqliteStore::open_read_only(&ruche_dir).unwrap();
+        assert_eq!(
+            read_only.latest_budget_reset("deploy", &key()).unwrap(),
+            Some(900)
+        );
+        drop(read_only);
+
+        let store = SqliteStore::open(&ruche_dir).unwrap();
+        assert_eq!(
+            store.latest_budget_reset("deploy", &key()).unwrap(),
+            Some(900)
+        );
     }
 
     #[test]

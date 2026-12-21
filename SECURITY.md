@@ -75,8 +75,10 @@ endpoints read Runs, trigger audits, state, schema, bounded Run transcripts
 (`GET /api/runs/:id/transcript`) and Correlations (`GET /api/correlations`),
 and they also change local state: `POST /api/playbooks/:name/run` starts a Run
 of a loaded Playbook (running its Hooks, Runner body or Harness),
-`POST /api/runs/:id/cancel` cancels an active Run, `POST /api/reload` re-reads
-the Playbooks directory, and `POST /api/correlations` records a Correlation.
+`POST /api/runs/:id/cancel` cancels an active Run,
+`POST /api/playbooks/:name/reset-budget` resets a resource's Run budget,
+`POST /api/reload` re-reads the Playbooks directory, and
+`POST /api/correlations` records a Correlation.
 Any process or local user that can reach the loopback port can call these
 endpoints, including starting local Playbook execution. Do not port-forward,
 proxy or expose the port; run the Daemon on a host and account you trust.
