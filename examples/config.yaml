@@ -56,3 +56,29 @@ limits:
   # as `powershell.exe` (or `pwsh` for PowerShell 7) and write hooks and
   # `runner: shell` bodies in that interpreter's syntax.
   # default_shell: powershell.exe
+  # Shell hooks and `runner: shell` bodies get a curated child environment:
+  # only platform essentials, the names listed here, and Ruche's trigger
+  # variables. Daemon source tokens (JIRA_API_TOKEN, GITLAB_TOKEN) are never
+  # inherited; list a variable here only when a shell step needs it.
+  # env_passthrough:
+  #   - GIT_SSH_COMMAND
+
+# Optional OpenCode Harness configuration. Ruche writes the settings below to
+# a workspace-local `opencode.json` before starting the Harness. A template
+# that already provides `opencode.json` wins: Ruche only writes the generated
+# file when it is absent and never overwrites an existing one.
+# harness:
+#   # Default model in `provider/model` form.
+#   model: anthropic/claude-sonnet-4-5
+#   # Default primary agent (written to OpenCode's `default_agent`).
+#   agent: build
+#   # Permission profile: an object/action for OpenCode's `permission` shape,
+#   # or a rule array written as `permissions` for the v2 schema.
+#   permission:
+#     edit: deny
+#     bash: ask
+#   # Harness children also get a curated environment. Platform essentials are
+#   # always present; secrets such as ANTHROPIC_API_KEY require explicit
+#   # allowlisting here and are never inherited by default.
+#   env_passthrough:
+#     - ANTHROPIC_API_KEY

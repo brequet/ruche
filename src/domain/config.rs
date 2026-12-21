@@ -78,6 +78,11 @@ impl Config {
         &self.file.limits
     }
 
+    /// The optional Harness configuration.
+    pub fn harness(&self) -> &HarnessConfig {
+        &self.file.harness
+    }
+
     /// Resolve every environment reference using `lookup`.
     ///
     /// The result is validated again, so a resolution that empties a required
@@ -284,6 +289,56 @@ impl RepoEntry {
     }
 }
 
+/// Optional Harness settings written to a workspace-local `opencode.json`.
+///
+/// Any of `model`, `agent` or `permission` marks the section as configured;
+/// Ruche then writes `opencode.json` into the Run's Workspace only when the
+/// template did not already provide one. An existing file always wins.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HarnessConfig {
+    /// Default OpenCode model in `provider/model` form.
+    #[serde(default)]
+    model: Option<String>,
+    /// Default primary agent name.
+    #[serde(default)]
+    agent: Option<String>,
+    /// Permission profile passed to OpenCode.
+    #[serde(default)]
+    permission: Option<serde_json::Value>,
+    /// Daemon environment variables copied into Harness runs in addition to
+    /// platform essentials.
+    #[serde(default)]
+    env_passthrough: Vec<String>,
+}
+
+impl HarnessConfig {
+    /// The configured model, when set.
+    pub fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+
+    /// The configured agent, when set.
+    pub fn agent(&self) -> Option<&str> {
+        self.agent.as_deref()
+    }
+
+    /// The configured permission profile, when set.
+    pub fn permission(&self) -> Option<&serde_json::Value> {
+        self.permission.as_ref()
+    }
+
+    /// Environment variables explicitly allowlisted for Harness runs.
+    pub fn env_passthrough(&self) -> &[String] {
+        &self.env_passthrough
+    }
+
+    /// Whether any OpenCode setting is present, so `opencode.json` is needed.
+    pub fn has_overrides(&self) -> bool {
+        self.model.is_some() || self.agent.is_some() || self.permission.is_some()
+    }
+}
+
 /// Global limits applied to every Playbook.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -301,6 +356,10 @@ pub struct Limits {
     default_timeout_opencode: DurationSpec,
     #[serde(default = "default_timeout_shell")]
     default_timeout_shell: DurationSpec,
+    /// Daemon environment variables copied into shell hooks and `runner: shell`
+    /// bodies in addition to platform essentials.
+    #[serde(default)]
+    env_passthrough: Vec<String>,
 }
 
 impl Limits {
@@ -328,6 +387,11 @@ impl Limits {
     pub const fn default_timeout_shell(&self) -> DurationSpec {
         self.default_timeout_shell
     }
+
+    /// Environment variables explicitly allowlisted for shell steps.
+    pub fn env_passthrough(&self) -> &[String] {
+        &self.env_passthrough
+    }
 }
 
 /// The configuration document as it appears on disk.
@@ -342,6 +406,8 @@ struct ConfigFile {
     repos: Vec<RepoEntry>,
     #[serde(default)]
     limits: Limits,
+    #[serde(default)]
+    harness: HarnessConfig,
 }
 
 fn validate(file: &ConfigFile) -> Result<(), ConfigParseError> {
@@ -374,6 +440,40 @@ fn validate(file: &ConfigFile) -> Result<(), ConfigParseError> {
     }
     ensure_non_empty("limits.default_shell", &file.limits.default_shell)?;
     env::validate(&file.limits.default_shell)?;
+    validate_env_passthrough("limits.env_passthrough", &file.limits.env_passthrough)?;
+    validate_harness(&file.harness)?;
+    Ok(())
+}
+
+fn validate_harness(harness: &HarnessConfig) -> Result<(), ConfigParseError> {
+    if let Some(model) = &harness.model {
+        ensure_non_empty("harness.model", model)?;
+    }
+    if let Some(agent) = &harness.agent {
+        ensure_non_empty("harness.agent", agent)?;
+    }
+    if let Some(permission) = &harness.permission {
+        match permission {
+            serde_json::Value::String(action) => {
+                ensure_non_empty("harness.permission", action)?;
+            }
+            serde_json::Value::Object(_) | serde_json::Value::Array(_) => {}
+            _ => return Err(ConfigParseError::InvalidPermission),
+        }
+    }
+    validate_env_passthrough("harness.env_passthrough", &harness.env_passthrough)?;
+    Ok(())
+}
+
+fn validate_env_passthrough(field: &'static str, names: &[String]) -> Result<(), ConfigParseError> {
+    for name in names {
+        if !env::is_valid_name(name) {
+            return Err(ConfigParseError::InvalidEnvName {
+                field,
+                name: name.clone(),
+            });
+        }
+    }
     Ok(())
 }
 
@@ -431,6 +531,7 @@ impl Default for Limits {
             default_shell: default_shell(),
             default_timeout_opencode: default_timeout_opencode(),
             default_timeout_shell: default_timeout_shell(),
+            env_passthrough: Vec::new(),
         }
     }
 }
@@ -484,6 +585,17 @@ pub enum ConfigParseError {
         /// The offending field path.
         field: &'static str,
     },
+    /// An environment passthrough entry was not a valid variable name.
+    #[error("`{field}` contains an invalid environment variable name `{name}`")]
+    InvalidEnvName {
+        /// The offending field path.
+        field: &'static str,
+        /// The rejected name.
+        name: String,
+    },
+    /// The Harness permission profile was not a string, object or rule list.
+    #[error("`harness.permission` must be an action string, an object or a rule list")]
+    InvalidPermission,
     /// An environment reference was malformed.
     #[error(transparent)]
     Env(#[from] EnvError),
@@ -578,6 +690,134 @@ limits:
         assert_eq!(config.limits().default_shell(), "sh");
         assert_eq!(config.limits().default_timeout_opencode().as_secs(), 3_600);
         assert_eq!(config.limits().default_timeout_shell().as_secs(), 300);
+        assert!(config.limits().env_passthrough().is_empty());
+        assert_eq!(config.harness(), &HarnessConfig::default());
+        assert_eq!(config.harness().model(), None);
+        assert_eq!(config.harness().agent(), None);
+        assert_eq!(config.harness().permission(), None);
+        assert!(config.harness().env_passthrough().is_empty());
+        assert!(!config.harness().has_overrides());
+    }
+
+    #[test]
+    fn parses_harness_settings_and_shell_passthrough() {
+        let yaml = r#"identity:
+  persona: bot
+harness:
+  model: anthropic/claude-sonnet-4-5
+  agent: build
+  permission:
+    edit: deny
+    bash: ask
+  env_passthrough:
+    - ANTHROPIC_API_KEY
+    - OPENCODE_CONFIG
+limits:
+  env_passthrough:
+    - GIT_SSH_COMMAND
+"#;
+        let config = Config::parse(yaml).unwrap();
+        let harness = config.harness();
+        assert_eq!(harness.model(), Some("anthropic/claude-sonnet-4-5"));
+        assert_eq!(harness.agent(), Some("build"));
+        assert_eq!(
+            harness.permission(),
+            Some(&serde_json::json!({"edit": "deny", "bash": "ask"}))
+        );
+        assert_eq!(
+            harness.env_passthrough(),
+            ["ANTHROPIC_API_KEY", "OPENCODE_CONFIG"]
+        );
+        assert!(harness.has_overrides());
+        assert_eq!(config.limits().env_passthrough(), ["GIT_SSH_COMMAND"]);
+    }
+
+    #[test]
+    fn parses_a_harness_rule_list_permission_and_string_action() {
+        let rules = r#"identity:
+  persona: bot
+harness:
+  permission:
+    - action: edit
+      resource: "*"
+      effect: deny
+"#;
+        let config = Config::parse(rules).unwrap();
+        assert!(config.harness().permission().unwrap().is_array());
+
+        let action = "identity:\n  persona: bot\nharness:\n  permission: allow\n";
+        let config = Config::parse(action).unwrap();
+        assert_eq!(
+            config.harness().permission(),
+            Some(&serde_json::json!("allow"))
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_harness_fields() {
+        let cases = [
+            (
+                "identity:\n  persona: bot\nharness:\n  model: \"  \"\n",
+                ConfigParseError::EmptyField {
+                    field: "harness.model",
+                },
+            ),
+            (
+                "identity:\n  persona: bot\nharness:\n  agent: \"\"\n",
+                ConfigParseError::EmptyField {
+                    field: "harness.agent",
+                },
+            ),
+            (
+                "identity:\n  persona: bot\nharness:\n  permission: \"  \"\n",
+                ConfigParseError::EmptyField {
+                    field: "harness.permission",
+                },
+            ),
+            (
+                "identity:\n  persona: bot\nharness:\n  permission: true\n",
+                ConfigParseError::InvalidPermission,
+            ),
+            (
+                "identity:\n  persona: bot\nharness:\n  env_passthrough:\n    - BAD-NAME\n",
+                ConfigParseError::InvalidEnvName {
+                    field: "harness.env_passthrough",
+                    name: "BAD-NAME".to_owned(),
+                },
+            ),
+            (
+                "identity:\n  persona: bot\nharness:\n  env_passthrough:\n    - \"\"\n",
+                ConfigParseError::InvalidEnvName {
+                    field: "harness.env_passthrough",
+                    name: String::new(),
+                },
+            ),
+            (
+                "identity:\n  persona: bot\nlimits:\n  env_passthrough:\n    - 1BAD\n",
+                ConfigParseError::InvalidEnvName {
+                    field: "limits.env_passthrough",
+                    name: "1BAD".to_owned(),
+                },
+            ),
+        ];
+        for (yaml, expected) in cases {
+            assert_eq!(Config::parse(yaml).unwrap_err(), expected, "{yaml}");
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_fields_under_harness() {
+        let yaml = "identity:\n  persona: bot\nharness:\n  model: m\n  extra: true\n";
+        assert!(matches!(
+            Config::parse(yaml),
+            Err(ConfigParseError::Yaml(_))
+        ));
+    }
+
+    #[test]
+    fn harness_is_optional_and_defaults_to_empty() {
+        let config = Config::parse("identity:\n  persona: bot\nharness: {}\n").unwrap();
+        assert_eq!(config.harness(), &HarnessConfig::default());
     }
 
     #[test]
@@ -872,11 +1112,23 @@ sources:
         assert!(json.get("properties").is_some());
         assert!(json["properties"].get("identity").is_some());
         assert!(json["properties"].get("limits").is_some());
+        assert!(json["properties"].get("harness").is_some());
 
         let concurrency = &json["definitions"]["Limits"]["properties"]["max_concurrent_runs"];
         assert_eq!(concurrency["type"], "integer");
         assert_eq!(concurrency["minimum"], serde_json::json!(1.0));
         assert_eq!(concurrency["maximum"], serde_json::json!(1.0));
         assert_eq!(concurrency["default"], 1);
+        assert!(
+            json["definitions"]["Limits"]["properties"]
+                .get("env_passthrough")
+                .is_some()
+        );
+
+        let harness = &json["definitions"]["HarnessConfig"]["properties"];
+        assert!(harness.get("model").is_some());
+        assert!(harness.get("agent").is_some());
+        assert!(harness.get("permission").is_some());
+        assert!(harness.get("env_passthrough").is_some());
     }
 }

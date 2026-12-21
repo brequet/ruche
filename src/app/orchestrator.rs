@@ -131,6 +131,7 @@ where
         workspace: &workspace,
         interpreter,
         env: &env,
+        env_passthrough: request.config.limits().env_passthrough(),
         timeout,
     };
     let mut context = RunContext {
@@ -327,11 +328,14 @@ where
         .playbook
         .timeout()
         .unwrap_or(context.request.config.limits().default_timeout_opencode());
+    let harness = context.request.config.harness();
     let handle = match execution.start(ExecutionRequest {
         run: &context.request.run_id,
         workspace: context.target.workspace,
         prompt: &prompt,
         env: context.target.env,
+        env_passthrough: harness.env_passthrough(),
+        harness,
         timeout,
         cancel: context.request.cancel,
     }) {
@@ -505,6 +509,7 @@ struct Target<'a> {
     workspace: &'a Workspace,
     interpreter: &'a str,
     env: &'a BTreeMap<String, String>,
+    env_passthrough: &'a [String],
     timeout: DurationSpec,
 }
 
@@ -516,6 +521,7 @@ impl Target<'_> {
             interpreter: self.interpreter,
             script,
             env: self.env,
+            env_passthrough: self.env_passthrough,
             timeout: self.timeout,
         }
     }
@@ -848,6 +854,7 @@ mod tests {
         scripts: Vec<String>,
         calls: Vec<String>,
         envs: Vec<BTreeMap<String, String>>,
+        env_passthroughs: Vec<Vec<String>>,
         workspaces: Vec<String>,
         templates: Vec<Option<String>>,
         timeouts: Vec<u64>,
@@ -905,6 +912,7 @@ mod tests {
             self.scripts.push(command.script.to_owned());
             self.calls.push(format!("run:{}", command.script));
             self.envs.push(command.env.clone());
+            self.env_passthroughs.push(command.env_passthrough.to_vec());
             self.workspaces.push(command.workspace.to_string());
             self.timeouts.push(command.timeout.as_secs());
             if let Some(error) = &self.spawn_error {
@@ -922,6 +930,8 @@ mod tests {
         start_error: Option<ExecutionError>,
         prompts: Vec<String>,
         envs: Vec<BTreeMap<String, String>>,
+        env_passthroughs: Vec<Vec<String>>,
+        harness: Vec<crate::domain::HarnessConfig>,
         workspaces: Vec<String>,
         timeouts: Vec<u64>,
     }
@@ -951,6 +961,8 @@ mod tests {
         ) -> Result<ExecutionHandle, ExecutionError> {
             self.prompts.push(request.prompt.to_owned());
             self.envs.push(request.env.clone());
+            self.env_passthroughs.push(request.env_passthrough.to_vec());
+            self.harness.push(request.harness.clone());
             self.workspaces.push(request.workspace.to_string());
             self.timeouts.push(request.timeout.as_secs());
             if let Some(error) = self.start_error.take() {
@@ -1259,6 +1271,71 @@ mod tests {
             assert_eq!(env["EVENT_KEY"], "SAM-123");
             assert_eq!(env["EVENT_TITLE"], "Fix login [SAM-123]");
         }
+    }
+
+    #[test]
+    fn passes_env_passthrough_and_harness_config_to_adapters() {
+        let config = Config::parse(
+            r#"identity:
+  persona: ruche-bot
+harness:
+  model: test/model
+  agent: build
+  permission:
+    edit: deny
+  env_passthrough:
+    - HARNESS_ONLY
+limits:
+  env_passthrough:
+    - SHELL_ONLY
+"#,
+        )
+        .unwrap();
+        let candidate = candidate("fp-1");
+        let clock = FakeClock::starting_at(100);
+
+        let shell_playbook = playbook(&[("before", "./before.sh")]);
+        let mut store = FakeStore::default();
+        let mut shell = FakeShell::with_outcomes([success("prepared"), success("done")]);
+        let outcome = run_shell(
+            &mut store,
+            &mut shell,
+            &clock,
+            &request_with_config(&shell_playbook, &candidate, "run-1", &config),
+        )
+        .unwrap();
+        assert!(matches!(outcome, CycleOutcome::Finished(_)));
+        assert_eq!(shell.env_passthroughs.len(), 2);
+        assert!(
+            shell
+                .env_passthroughs
+                .iter()
+                .all(|names| names == &["SHELL_ONLY".to_owned()])
+        );
+
+        let opencode_playbook = opencode_playbook(&[]);
+        let mut store = FakeStore::default();
+        let mut shell = FakeShell::default();
+        let mut execution = FakeExecution::with_outcomes([Ok(harness_outcome(Some("done")))]);
+        let outcome = evaluate_and_run_playbook(
+            &mut store,
+            &mut shell,
+            &mut execution,
+            &clock,
+            &request_with_config(&opencode_playbook, &candidate, "run-2", &config),
+        )
+        .unwrap();
+        assert!(matches!(outcome, CycleOutcome::Finished(_)));
+        assert_eq!(
+            execution.env_passthroughs,
+            vec![vec!["HARNESS_ONLY".to_owned()]]
+        );
+        assert_eq!(execution.harness[0].model(), Some("test/model"));
+        assert_eq!(execution.harness[0].agent(), Some("build"));
+        assert_eq!(
+            execution.harness[0].permission(),
+            Some(&serde_json::json!({"edit": "deny"}))
+        );
     }
 
     #[test]
@@ -2590,6 +2667,7 @@ mod tests {
             workspace: &workspace,
             interpreter: "sh",
             env: &env,
+            env_passthrough: &[],
             timeout: DurationSpec::from_secs(30),
         };
         let mut context = RunContext {
