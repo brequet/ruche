@@ -7,10 +7,11 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use serde::Serialize;
 use thiserror::Error;
 
 use crate::adapters::LoadError;
-use crate::adapters::api::RunDto;
+use crate::adapters::api::{RunDto, TranscriptDto};
 use crate::adapters::daemon::{self, ServeOptions};
 use crate::adapters::http_client::HttpClient;
 use crate::adapters::loader;
@@ -70,6 +71,8 @@ enum Command {
         port: u16,
     },
     /// Link two resources with a Correlation.
+    ///
+    /// With `--json`, prints the CorrelationDto as JSON.
     Link {
         /// Pointing resource key (defaults to `$RUCHE_RESOURCE_KEY` when omitted).
         #[arg(long)]
@@ -77,8 +80,13 @@ enum Command {
         /// `<FROM> <TO>`, or `<TO>` when `--from` or `$RUCHE_RESOURCE_KEY` is set.
         #[arg(required = true, num_args = 1..=2, value_name = "RESOURCE_KEY")]
         keys: Vec<String>,
+        /// Print the Correlation as JSON instead of a text line.
+        #[arg(long)]
+        json: bool,
     },
     /// List Runs stored by the Daemon, one concise row each.
+    ///
+    /// With `--json`, prints a JSON array of RunDto.
     Runs {
         /// Only Runs for one ResourceKey.
         #[arg(long)]
@@ -86,11 +94,24 @@ enum Command {
         /// Only Runs of one Playbook.
         #[arg(long)]
         playbook: Option<String>,
+        /// Print the Runs as a JSON array instead of rows.
+        #[arg(long)]
+        json: bool,
     },
     /// Print one Run in detail, including its Harness session and usage.
+    ///
+    /// With `--json`, prints the RunDto as JSON. Combined with `--transcript`,
+    /// it prints `{"run": RunDto, "transcript": TranscriptDto}`; without
+    /// `--json`, `--transcript` appends a bounded tail of the Run transcript.
     RunSummary {
         /// Run identifier.
         run_id: String,
+        /// Print JSON on standard output.
+        #[arg(long)]
+        json: bool,
+        /// Fetch and include the Run transcript (a bounded tail in text mode).
+        #[arg(long)]
+        transcript: bool,
     },
 }
 
@@ -142,9 +163,17 @@ pub fn run() -> Result<(), CliError> {
             })?;
             Ok(())
         }
-        Command::Link { from, keys } => link(from.as_deref(), &keys),
-        Command::Runs { resource, playbook } => runs(resource.as_deref(), playbook.as_deref()),
-        Command::RunSummary { run_id } => run_summary(&run_id),
+        Command::Link { from, keys, json } => link(from.as_deref(), &keys, json),
+        Command::Runs {
+            resource,
+            playbook,
+            json,
+        } => runs(resource.as_deref(), playbook.as_deref(), json),
+        Command::RunSummary {
+            run_id,
+            json,
+            transcript,
+        } => run_summary(&run_id, json, transcript),
     }
 }
 
@@ -178,12 +207,16 @@ fn validate(paths: &[PathBuf]) -> Result<(), CliError> {
     }
 }
 
-fn link(from_flag: Option<&str>, keys: &[String]) -> Result<(), CliError> {
+fn link(from_flag: Option<&str>, keys: &[String], json: bool) -> Result<(), CliError> {
     let env_key = std::env::var(crate::adapters::api::RUCHE_RESOURCE_KEY_ENV).ok();
     let (from, to) = resolve_link_keys(from_flag, keys, env_key.as_deref())?;
     let dto = HttpClient::from_env()?.create_correlation(&from, &to)?;
-    println!("linked {} -> {}", dto.from, dto.to);
-    Ok(())
+    if json {
+        print_json(&dto)
+    } else {
+        println!("linked {} -> {}", dto.from, dto.to);
+        Ok(())
+    }
 }
 
 /// Resolve the pointing and linked ResourceKeys of `ruche link`.
@@ -209,21 +242,56 @@ fn resolve_link_keys(
     Ok((parse_resource_key(&from_raw)?, parse_resource_key(&to_raw)?))
 }
 
-fn runs(resource: Option<&str>, playbook: Option<&str>) -> Result<(), CliError> {
+fn runs(resource: Option<&str>, playbook: Option<&str>, json: bool) -> Result<(), CliError> {
     let resource_key = resource.map(parse_resource_key).transpose()?;
     let runs = HttpClient::from_env()?.list_runs(playbook, resource_key.as_ref())?;
-    print!("{}", format_runs(&runs));
-    Ok(())
+    if json {
+        print_json(&runs)
+    } else {
+        print!("{}", format_runs(&runs));
+        Ok(())
+    }
 }
 
-fn run_summary(run_id: &str) -> Result<(), CliError> {
+fn run_summary(run_id: &str, json: bool, with_transcript: bool) -> Result<(), CliError> {
     let id = RunId::new(run_id).map_err(|source| CliError::InvalidRunId {
         value: run_id.to_owned(),
         source,
     })?;
-    let run = HttpClient::from_env()?.get_run(&id)?;
-    print!("{}", format_run_summary(&run));
+    let client = HttpClient::from_env()?;
+    let run = client.get_run(&id)?;
+    let transcript = if with_transcript {
+        Some(client.transcript(&id)?)
+    } else {
+        None
+    };
+    if json {
+        match &transcript {
+            Some(transcript) => print_json(&RunSummaryJson {
+                run: &run,
+                transcript,
+            }),
+            None => print_json(&run),
+        }
+    } else {
+        print!("{}", format_run_summary(&run));
+        if let Some(transcript) = &transcript {
+            print!("{}", format_transcript_tail(transcript));
+        }
+        Ok(())
+    }
+}
+
+fn print_json<T: Serialize>(value: &T) -> Result<(), CliError> {
+    println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
+}
+
+/// JSON shape of `run-summary --json --transcript`.
+#[derive(Debug, Serialize)]
+struct RunSummaryJson<'a> {
+    run: &'a RunDto,
+    transcript: &'a TranscriptDto,
 }
 
 fn parse_resource_key(value: &str) -> Result<ResourceKey, CliError> {
@@ -280,6 +348,60 @@ fn format_run_summary(run: &RunDto) -> String {
     )
 }
 
+/// How many entries `run-summary --transcript` prints at most.
+const TRANSCRIPT_TAIL_ENTRIES: usize = 20;
+
+/// How many lines `run-summary --transcript` prints at most.
+const TRANSCRIPT_TAIL_LINES: usize = 40;
+
+/// Render a bounded tail of a Run transcript for `run-summary --transcript`.
+fn format_transcript_tail(transcript: &TranscriptDto) -> String {
+    if !transcript.exists || transcript.entries.is_empty() {
+        return "transcript: none\n".to_owned();
+    }
+
+    let skipped_entries = transcript
+        .entries
+        .len()
+        .saturating_sub(TRANSCRIPT_TAIL_ENTRIES);
+    let mut lines: Vec<String> = Vec::new();
+    for entry in transcript.entries.iter().skip(skipped_entries) {
+        let label = if entry.truncated {
+            format!("[{}/{}] (truncated)", entry.runner, entry.stream)
+        } else {
+            format!("[{}/{}]", entry.runner, entry.stream)
+        };
+        let mut parts = entry.text.lines();
+        match parts.next() {
+            Some(first) if !first.is_empty() => lines.push(format!("  {label} {first}")),
+            _ => lines.push(format!("  {label}")),
+        }
+        for line in parts {
+            lines.push(format!("    {line}"));
+        }
+    }
+    let skipped_lines = lines.len().saturating_sub(TRANSCRIPT_TAIL_LINES);
+    if skipped_lines > 0 {
+        lines.drain(..skipped_lines);
+    }
+
+    let mut output = format!(
+        "transcript: {} entries (truncated: {})\n",
+        transcript.entries.len(),
+        transcript.truncated
+    );
+    if skipped_entries > 0 || skipped_lines > 0 {
+        output.push_str(&format!(
+            "  ... omitted {skipped_entries} earlier entries and {skipped_lines} earlier lines\n"
+        ));
+    }
+    for line in lines {
+        output.push_str(&line);
+        output.push('\n');
+    }
+    output
+}
+
 /// Why a CLI subcommand failed.
 #[derive(Debug, Error)]
 pub enum CliError {
@@ -292,9 +414,9 @@ pub enum CliError {
         /// How many files failed.
         failures: usize,
     },
-    /// The JSON Schema could not be serialized.
-    #[error("cannot serialize the JSON Schema: {0}")]
-    Schema(#[from] serde_json::Error),
+    /// JSON output could not be serialized.
+    #[error("cannot serialize JSON: {0}")]
+    Json(#[from] serde_json::Error),
     /// The Daemon could not start or stopped with an error.
     #[error(transparent)]
     Serve(#[from] daemon::DaemonError),
@@ -356,6 +478,34 @@ mod tests {
         }
     }
 
+    fn sample_transcript() -> TranscriptDto {
+        TranscriptDto {
+            run_id: "run-1".to_owned(),
+            exists: true,
+            truncated: false,
+            entries: vec![
+                crate::adapters::api::TranscriptEntryDto {
+                    runner: "shell".to_owned(),
+                    stream: "stdout".to_owned(),
+                    text: "before\n".to_owned(),
+                    truncated: false,
+                },
+                crate::adapters::api::TranscriptEntryDto {
+                    runner: "shell".to_owned(),
+                    stream: "stdout".to_owned(),
+                    text: "line one\nline two\n".to_owned(),
+                    truncated: false,
+                },
+                crate::adapters::api::TranscriptEntryDto {
+                    runner: "shell".to_owned(),
+                    stream: "status".to_owned(),
+                    text: "succeeded".to_owned(),
+                    truncated: true,
+                },
+            ],
+        }
+    }
+
     #[test]
     fn preview_requires_at_least_one_playbook() {
         assert!(Cli::try_parse_from(["ruche", "preview"]).is_err());
@@ -371,9 +521,10 @@ mod tests {
         ])
         .expect("parse link");
         match cli.command {
-            Command::Link { from, keys } => {
+            Command::Link { from, keys, json } => {
                 assert_eq!(from, None);
                 assert_eq!(keys, ["jira:SAM-123", "gitlab:mr:group/project!42"]);
+                assert!(!json);
             }
             other => panic!("expected Link, got {other:?}"),
         }
@@ -390,9 +541,10 @@ mod tests {
         ])
         .expect("parse link");
         match cli.command {
-            Command::Link { from, keys } => {
+            Command::Link { from, keys, json } => {
                 assert_eq!(from.as_deref(), Some("jira:SAM-123"));
                 assert_eq!(keys, ["gitlab:mr:group/project!42"]);
+                assert!(!json);
             }
             other => panic!("expected Link, got {other:?}"),
         }
@@ -403,10 +555,27 @@ mod tests {
         let cli = Cli::try_parse_from(["ruche", "link", "gitlab:mr:group/project!42"])
             .expect("parse link");
         match cli.command {
-            Command::Link { from, keys } => {
+            Command::Link { from, keys, json } => {
                 assert_eq!(from, None);
                 assert_eq!(keys, ["gitlab:mr:group/project!42"]);
+                assert!(!json);
             }
+            other => panic!("expected Link, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_link_with_json() {
+        let cli = Cli::try_parse_from([
+            "ruche",
+            "link",
+            "--json",
+            "jira:SAM-123",
+            "gitlab:mr:group/project!42",
+        ])
+        .expect("parse link");
+        match cli.command {
+            Command::Link { json, .. } => assert!(json),
             other => panic!("expected Link, got {other:?}"),
         }
     }
@@ -415,9 +584,14 @@ mod tests {
     fn parses_runs_without_filters() {
         let cli = Cli::try_parse_from(["ruche", "runs"]).expect("parse runs");
         match cli.command {
-            Command::Runs { resource, playbook } => {
+            Command::Runs {
+                resource,
+                playbook,
+                json,
+            } => {
                 assert_eq!(resource, None);
                 assert_eq!(playbook, None);
+                assert!(!json);
             }
             other => panic!("expected Runs, got {other:?}"),
         }
@@ -435,10 +609,24 @@ mod tests {
         ])
         .expect("parse runs");
         match cli.command {
-            Command::Runs { resource, playbook } => {
+            Command::Runs {
+                resource,
+                playbook,
+                json,
+            } => {
                 assert_eq!(resource.as_deref(), Some("jira:SAM-123"));
                 assert_eq!(playbook.as_deref(), Some("implement-ticket"));
+                assert!(!json);
             }
+            other => panic!("expected Runs, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_runs_with_json() {
+        let cli = Cli::try_parse_from(["ruche", "runs", "--json"]).expect("parse runs");
+        match cli.command {
+            Command::Runs { json, .. } => assert!(json),
             other => panic!("expected Runs, got {other:?}"),
         }
     }
@@ -448,7 +636,33 @@ mod tests {
         let cli =
             Cli::try_parse_from(["ruche", "run-summary", "run-1"]).expect("parse run-summary");
         match cli.command {
-            Command::RunSummary { run_id } => assert_eq!(run_id, "run-1"),
+            Command::RunSummary {
+                run_id,
+                json,
+                transcript,
+            } => {
+                assert_eq!(run_id, "run-1");
+                assert!(!json);
+                assert!(!transcript);
+            }
+            other => panic!("expected RunSummary, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_run_summary_with_json_and_transcript() {
+        let cli = Cli::try_parse_from(["ruche", "run-summary", "run-1", "--json", "--transcript"])
+            .expect("parse run-summary");
+        match cli.command {
+            Command::RunSummary {
+                run_id,
+                json,
+                transcript,
+            } => {
+                assert_eq!(run_id, "run-1");
+                assert!(json);
+                assert!(transcript);
+            }
             other => panic!("expected RunSummary, got {other:?}"),
         }
     }
@@ -559,5 +773,54 @@ mod tests {
             format_run_summary(&run),
             "id: run-1\nplaybook: implement-ticket\nrunner: opencode\nharness_session: -\nresource: jira:SAM-123\nfingerprint: deadbeef\nstate: failed\nphase: agent\nstarted_at: 1700000000\nended_at: -\nsummary: -\nerror: boom\ntokens: -\ncost: -\n"
         );
+    }
+
+    #[test]
+    fn formats_an_empty_transcript_tail() {
+        let transcript = TranscriptDto {
+            run_id: "run-1".to_owned(),
+            exists: false,
+            truncated: false,
+            entries: Vec::new(),
+        };
+
+        assert_eq!(format_transcript_tail(&transcript), "transcript: none\n");
+    }
+
+    #[test]
+    fn formats_a_transcript_tail_with_truncated_entries() {
+        let transcript = sample_transcript();
+
+        assert_eq!(
+            format_transcript_tail(&transcript),
+            "transcript: 3 entries (truncated: false)\n  [shell/stdout] before\n  [shell/stdout] line one\n    line two\n  [shell/status] (truncated) succeeded\n"
+        );
+    }
+
+    #[test]
+    fn a_transcript_tail_keeps_only_the_last_entries_and_lines() {
+        let entries: Vec<_> = (0..25)
+            .map(|index| crate::adapters::api::TranscriptEntryDto {
+                runner: "shell".to_owned(),
+                stream: "stdout".to_owned(),
+                text: format!("entry-{index:02}\nline-{index:02}a\nline-{index:02}b"),
+                truncated: false,
+            })
+            .collect();
+        let transcript = TranscriptDto {
+            run_id: "run-1".to_owned(),
+            exists: true,
+            truncated: false,
+            entries,
+        };
+
+        let output = format_transcript_tail(&transcript);
+        assert!(output.starts_with("transcript: 25 entries (truncated: false)\n"));
+        assert!(output.contains("omitted 5 earlier entries and 20 earlier lines"));
+        assert!(output.contains("entry-24"));
+        assert!(output.contains("line-24b"));
+        assert!(!output.contains("entry-04"));
+        assert!(!output.contains("entry-10"));
+        assert!(output.lines().count() <= TRANSCRIPT_TAIL_LINES + 2);
     }
 }

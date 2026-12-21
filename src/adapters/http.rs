@@ -11,8 +11,10 @@ use axum::{Json, Router};
 use crate::adapters::api::{
     AUDITS_PATH, ApiErrorResponse, AuditDto, AuditsQuery, CORRELATIONS_PATH, CorrelationDto,
     CorrelationsQuery, CreateCorrelationRequest, HEALTH_PATH, HealthResponse, RUN_BY_ID_PATH,
-    RUNS_PATH, RunDto, RunsQuery, SCHEMA_PATH, STATE_PATH, SchemasResponse, StateResponse,
+    RUN_TRANSCRIPT_PATH, RUNS_PATH, RunDto, RunsQuery, SCHEMA_PATH, STATE_PATH, SchemasResponse,
+    StateResponse, TranscriptDto, TranscriptEntryDto,
 };
+use crate::adapters::transcript;
 use crate::app::{StoreError, StorePort};
 use crate::domain::{Config, Correlation, Playbook, ResourceKey, Run, RunId, TriggerAudit};
 
@@ -169,6 +171,7 @@ where
         .route(STATE_PATH, get(state))
         .route(RUNS_PATH, get(list_runs))
         .route(RUN_BY_ID_PATH, get(get_run))
+        .route(RUN_TRANSCRIPT_PATH, get(get_run_transcript))
         .route(
             CORRELATIONS_PATH,
             get(list_correlations).post(create_correlation),
@@ -246,6 +249,47 @@ where
     }
 }
 
+async fn get_run_transcript<S>(
+    State(store): State<SharedStore<S>>,
+    Extension(daemon): Extension<DaemonState>,
+    Path(id): Path<String>,
+) -> Result<Json<TranscriptDto>, ApiError>
+where
+    S: StorePort + Send + 'static,
+{
+    let run_id =
+        RunId::new(&id).map_err(|error| failure(StatusCode::BAD_REQUEST, error.to_string()))?;
+
+    if store.get_run(&run_id).map_err(store_failure)?.is_none() {
+        return Err(failure(
+            StatusCode::NOT_FOUND,
+            format!("run `{run_id}` was not found"),
+        ));
+    }
+
+    let reading = transcript::read_for_run(&daemon.state_dir, &run_id).map_err(|error| {
+        failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("cannot read the transcript of run `{run_id}`: {error}"),
+        )
+    })?;
+    Ok(Json(TranscriptDto {
+        run_id: run_id.to_string(),
+        exists: reading.exists,
+        truncated: reading.truncated,
+        entries: reading
+            .entries
+            .into_iter()
+            .map(|entry| TranscriptEntryDto {
+                runner: entry.runner,
+                stream: entry.stream,
+                text: entry.text,
+                truncated: entry.truncated,
+            })
+            .collect(),
+    }))
+}
+
 async fn create_correlation<S>(
     State(mut store): State<SharedStore<S>>,
     Json(payload): Json<CreateCorrelationRequest>,
@@ -305,6 +349,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
 
     use axum::body::Body;
@@ -328,6 +374,35 @@ mod tests {
 
     fn test_app(store: TestStore) -> Router {
         router(store, PathBuf::from("/tmp/ruche-state"))
+    }
+
+    struct TempStateDir {
+        path: PathBuf,
+    }
+
+    static NEXT_STATE: AtomicU32 = AtomicU32::new(0);
+
+    impl TempStateDir {
+        fn new() -> Self {
+            let unique = format!(
+                "ruche-http-transcript-{}-{}",
+                std::process::id(),
+                NEXT_STATE.fetch_add(1, Ordering::Relaxed)
+            );
+            let path = std::env::temp_dir().join(unique);
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TempStateDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn transcript_app(store: TestStore, state: &TempStateDir) -> Router {
+        router(store, state.path.clone())
     }
 
     fn run(id: &str, playbook: &str, resource: &str, started_at: u64, state: RunState) -> Run {
@@ -585,6 +660,154 @@ mod tests {
             let body: ApiErrorResponse = json(response).await;
             assert!(!body.error.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn a_run_transcript_requires_a_valid_run_id() {
+        for uri in [
+            "/api/runs/..%2Fbad/transcript",
+            "/api/runs/bad%20id/transcript",
+            "/api/runs/%2E%2E/transcript",
+            "/api/runs/%2E/transcript",
+        ] {
+            let response = test_app(store()).oneshot(get(uri)).await.unwrap();
+
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "uri `{uri}`");
+            let body: ApiErrorResponse = json(response).await;
+            assert!(!body.error.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_run_transcript_is_a_not_found() {
+        let response = test_app(store())
+            .oneshot(get("/api/runs/run-missing/transcript"))
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body: ApiErrorResponse = json(response).await;
+        assert!(
+            body.error.contains("`run-missing`"),
+            "body did not name the run: {}",
+            body.error
+        );
+    }
+
+    #[tokio::test]
+    async fn a_known_run_without_a_transcript_is_an_empty_ok() {
+        let store = store();
+        save(
+            &store,
+            &run("run-1", "deploy", "SAM-1", 100, succeeded(101)),
+        );
+        let state = TempStateDir::new();
+        let app = transcript_app(store, &state);
+
+        let response = app
+            .clone()
+            .oneshot(get("/api/runs/run-1/transcript"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: TranscriptDto = json(response).await;
+        assert_eq!(body.run_id, "run-1");
+        assert!(!body.exists);
+        assert!(!body.truncated);
+        assert!(body.entries.is_empty());
+
+        let workspace = state.path.join("runs").join("run-1");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join(transcript::TRANSCRIPT_FILE), "").unwrap();
+        let response = app
+            .oneshot(get("/api/runs/run-1/transcript"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: TranscriptDto = json(response).await;
+        assert_eq!(body.run_id, "run-1");
+        assert!(!body.exists);
+        assert!(body.entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_known_run_transcript_is_returned_with_its_entries() {
+        let store = store();
+        save(
+            &store,
+            &run("run-1", "deploy", "SAM-1", 100, succeeded(101)),
+        );
+        let state = TempStateDir::new();
+        let workspace = state.path.join("runs").join("run-1");
+        transcript::record_step(
+            &workspace,
+            transcript::RUNNER_SHELL,
+            "before\n",
+            "",
+            "succeeded",
+        )
+        .unwrap();
+        transcript::record_step(
+            &workspace,
+            transcript::RUNNER_SHELL,
+            "body\n",
+            "warn\n",
+            "failed: exited with code 2",
+        )
+        .unwrap();
+        let app = transcript_app(store, &state);
+
+        let response = app
+            .oneshot(get("/api/runs/run-1/transcript"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: TranscriptDto = json(response).await;
+        assert_eq!(body.run_id, "run-1");
+        assert!(body.exists);
+        assert!(!body.truncated);
+        assert_eq!(body.entries.len(), 5);
+        assert_eq!(body.entries[0].runner, "shell");
+        assert_eq!(body.entries[0].stream, "stdout");
+        assert_eq!(body.entries[0].text, "before\n");
+        assert!(!body.entries[0].truncated);
+        assert_eq!(body.entries[3].stream, "stderr");
+        assert_eq!(body.entries[3].text, "warn\n");
+        assert_eq!(body.entries[4].stream, "status");
+        assert_eq!(body.entries[4].text, "failed: exited with code 2");
+    }
+
+    #[tokio::test]
+    async fn a_truncated_transcript_is_reported_by_the_api() {
+        let store = store();
+        save(
+            &store,
+            &run("run-1", "deploy", "SAM-1", 100, succeeded(101)),
+        );
+        let state = TempStateDir::new();
+        let workspace = state.path.join("runs").join("run-1");
+        let long = format!("{}TAIL", "x".repeat(transcript::MAX_ENTRY_BYTES + 50));
+        transcript::append(
+            &workspace,
+            transcript::RUNNER_OPENCODE,
+            transcript::STREAM_STDOUT,
+            &long,
+        )
+        .unwrap();
+        let app = transcript_app(store, &state);
+
+        let response = app
+            .oneshot(get("/api/runs/run-1/transcript"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: TranscriptDto = json(response).await;
+        assert!(body.exists);
+        assert!(body.truncated);
+        assert_eq!(body.entries.len(), 1);
+        assert!(body.entries[0].truncated);
+        assert_eq!(body.entries[0].text.len(), transcript::MAX_ENTRY_BYTES);
+        assert!(body.entries[0].text.ends_with("TAIL"));
     }
 
     #[tokio::test]

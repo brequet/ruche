@@ -18,6 +18,7 @@ use crate::app::{
 use crate::domain::RunId;
 
 use super::subprocess::{Completion, Process, configure_child_env, deadline_after};
+use super::transcript::{self, RUNNER_SHELL};
 
 /// Directory of per-Run Workspaces inside `.ruche/`.
 pub const RUNS_DIR: &str = "runs";
@@ -78,13 +79,19 @@ impl ShellPort for ShellRunner {
         fs::create_dir_all(workspace)
             .map_err(|error| execution("cannot create the workspace", &error))?;
 
-        let mut process = Process::spawn(
+        let mut process = match Process::spawn(
             command_line(command, workspace),
             workspace,
             STDOUT_FILE,
             STDERR_FILE,
-        )
-        .map_err(|error| execution("cannot start the interpreter", &error))?;
+        ) {
+            Ok(process) => process,
+            Err(error) => {
+                let message = format!("cannot start the interpreter: {error}");
+                let _ = transcript::record_step(workspace, RUNNER_SHELL, "", "", &message);
+                return Err(execution("cannot start the interpreter", &error));
+            }
+        };
 
         let timeout = Duration::from_secs(command.timeout.as_secs());
         let started = Instant::now();
@@ -93,17 +100,47 @@ impl ShellPort for ShellRunner {
             Ok(Completion::Exited(status)) => {
                 let stdout = process.stdout();
                 let stderr = process.stderr();
+                let status_text = exit_status_text(status);
+                let _ = transcript::record_step(
+                    workspace,
+                    RUNNER_SHELL,
+                    &stdout,
+                    &stderr,
+                    &status_text,
+                );
                 process.remove_spools();
                 Ok(outcome(status, stdout, stderr))
             }
             Ok(Completion::TimedOut) => {
+                process.stop();
+                let stdout = process.stdout();
+                let stderr = process.stderr();
+                let _ =
+                    transcript::record_step(workspace, RUNNER_SHELL, &stdout, &stderr, "timed out");
                 process.remove_spools();
                 Ok(ShellOutcome::TimedOut)
             }
             Err(error) => {
+                process.stop();
+                let stdout = process.stdout();
+                let stderr = process.stderr();
+                let message = format!("cannot wait for the command: {error}");
+                let _ =
+                    transcript::record_step(workspace, RUNNER_SHELL, &stdout, &stderr, &message);
                 process.shutdown();
                 Err(execution("cannot wait for the command", &error))
             }
+        }
+    }
+}
+
+fn exit_status_text(status: ExitStatus) -> String {
+    if status.success() {
+        "succeeded".to_owned()
+    } else {
+        match status.code() {
+            Some(code) => format!("failed: exited with code {code}"),
+            None => "failed: terminated by a signal".to_owned(),
         }
     }
 }
@@ -256,6 +293,76 @@ mod tests {
                 stderr: "boom\n".to_owned()
             }
         );
+        let reading = transcript::read(workspace.path()).unwrap();
+        assert!(reading.exists);
+        assert!(reading.entries.iter().any(|entry| {
+            entry.runner == transcript::RUNNER_SHELL
+                && entry.stream == transcript::STREAM_STDERR
+                && entry.text == "boom\n"
+        }));
+        assert!(reading.entries.iter().any(|entry| {
+            entry.runner == transcript::RUNNER_SHELL
+                && entry.stream == transcript::STREAM_STATUS
+                && entry.text == "failed: exited with code 3"
+        }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keeps_every_step_and_truncates_a_long_stream_in_the_transcript() {
+        let temp = TempDir::new();
+        let (mut runner, workspace) = runner(&temp);
+        let env = env();
+
+        runner
+            .run(command(&workspace, &env, "printf 'before\\n'"))
+            .unwrap();
+        runner
+            .run(command(
+                &workspace,
+                &env,
+                "printf 'body\\n'; printf 'warn\\n' >&2; exit 2",
+            ))
+            .unwrap();
+        let long = format!("{}TAIL", "x".repeat(transcript::MAX_ENTRY_BYTES + 1_024));
+        let script = format!("printf '%s' '{long}'");
+        runner.run(command(&workspace, &env, &script)).unwrap();
+
+        let reading = transcript::read(workspace.path()).unwrap();
+        assert!(reading.exists);
+        assert!(reading.truncated);
+        let stdout_entries: Vec<&transcript::TranscriptEntry> = reading
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.runner == transcript::RUNNER_SHELL
+                    && entry.stream == transcript::STREAM_STDOUT
+            })
+            .collect();
+        assert_eq!(stdout_entries.len(), 3);
+        assert_eq!(stdout_entries[0].text, "before\n");
+        assert_eq!(stdout_entries[1].text, "body\n");
+        assert!(stdout_entries[2].truncated);
+        assert_eq!(stdout_entries[2].text.len(), transcript::MAX_ENTRY_BYTES);
+        assert!(stdout_entries[2].text.ends_with("TAIL"));
+        assert!(reading.entries.iter().any(|entry| {
+            entry.runner == transcript::RUNNER_SHELL
+                && entry.stream == transcript::STREAM_STDERR
+                && entry.text == "warn\n"
+        }));
+        assert_eq!(
+            reading
+                .entries
+                .iter()
+                .filter(|entry| entry.stream == transcript::STREAM_STATUS)
+                .count(),
+            3
+        );
+        assert!(reading.entries.iter().any(|entry| {
+            entry.stream == transcript::STREAM_STATUS && entry.text == "failed: exited with code 2"
+        }));
+        assert!(!workspace.path().join(STDOUT_FILE).exists());
+        assert!(!workspace.path().join(STDERR_FILE).exists());
     }
 
     #[cfg(unix)]
@@ -316,6 +423,11 @@ mod tests {
         assert_eq!(outcome, ShellOutcome::TimedOut);
         assert!(!workspace.path().join(STDOUT_FILE).exists());
         assert!(!workspace.path().join(STDERR_FILE).exists());
+        let reading = transcript::read(workspace.path()).unwrap();
+        assert!(reading.exists);
+        assert!(reading.entries.iter().any(|entry| {
+            entry.stream == transcript::STREAM_STATUS && entry.text == "timed out"
+        }));
     }
 
     #[cfg(target_os = "linux")]
@@ -375,6 +487,12 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(error, ShellError::Execution(_)));
+        let reading = transcript::read(workspace.path()).unwrap();
+        assert!(reading.exists);
+        assert!(reading.entries.iter().any(|entry| {
+            entry.stream == transcript::STREAM_STATUS
+                && entry.text.contains("cannot start the interpreter")
+        }));
     }
 
     /// The Windows interpreter is PowerShell: `-c` runs the script as a
