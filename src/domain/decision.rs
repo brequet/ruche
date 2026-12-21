@@ -12,6 +12,9 @@ use super::config::Config;
 use super::playbook::Playbook;
 use super::run::{Run, RunState};
 
+/// Default cap on consecutive `Interrupted` Runs for one StateFingerprint.
+pub const DEFAULT_MAX_CONSECUTIVE_INTERRUPTIONS: u32 = 3;
+
 /// Limits that bound how often a Playbook may fire for one resource.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TriggerPolicy {
@@ -25,6 +28,8 @@ pub struct TriggerPolicy {
     pub max_runs_per_resource: u32,
     /// Minimum delay after the latest terminal Run, in seconds.
     pub cooldown_secs: u64,
+    /// Consecutive `Interrupted` Runs allowed on one StateFingerprint.
+    pub max_consecutive_interruptions: u32,
 }
 
 impl TriggerPolicy {
@@ -44,7 +49,21 @@ impl TriggerPolicy {
             max_attempts,
             max_runs_per_resource,
             cooldown_secs,
+            max_consecutive_interruptions: DEFAULT_MAX_CONSECUTIVE_INTERRUPTIONS,
         })
+    }
+
+    /// Override the cap on consecutive `Interrupted` Runs for one
+    /// StateFingerprint.
+    pub fn with_max_consecutive_interruptions(
+        mut self,
+        max_consecutive_interruptions: u32,
+    ) -> Result<Self, TriggerPolicyError> {
+        if max_consecutive_interruptions == 0 {
+            return Err(TriggerPolicyError::ZeroInterruptionCap);
+        }
+        self.max_consecutive_interruptions = max_consecutive_interruptions;
+        Ok(self)
     }
 
     /// Attempts allowed on one StateFingerprint.
@@ -62,6 +81,11 @@ impl TriggerPolicy {
         self.cooldown_secs
     }
 
+    /// Consecutive `Interrupted` Runs allowed on one StateFingerprint.
+    pub const fn max_consecutive_interruptions(self) -> u32 {
+        self.max_consecutive_interruptions
+    }
+
     /// The policy a Playbook declares under its configuration.
     ///
     /// Infallible by construction: [`Playbook::parse`] rejects a zero
@@ -77,6 +101,7 @@ impl TriggerPolicy {
                 .cooldown()
                 .map(|cooldown| cooldown.as_secs())
                 .unwrap_or(0),
+            max_consecutive_interruptions: DEFAULT_MAX_CONSECUTIVE_INTERRUPTIONS,
         }
     }
 }
@@ -90,6 +115,9 @@ pub enum TriggerPolicyError {
     /// `max_runs_per_resource` was zero.
     #[error("max_runs_per_resource must be at least 1")]
     ZeroRunBudget,
+    /// `max_consecutive_interruptions` was zero.
+    #[error("max_consecutive_interruptions must be at least 1")]
+    ZeroInterruptionCap,
 }
 
 /// What the core decided for one Candidate.
@@ -118,6 +146,13 @@ pub enum SkipReason {
     AlreadySucceeded,
     /// This StateFingerprint was cancelled by a human.
     Cancelled,
+    /// Consecutive `Interrupted` Runs on this StateFingerprint reached the cap.
+    InterruptedLoop {
+        /// Trailing consecutive `Interrupted` Runs for this StateFingerprint.
+        interruptions: u32,
+        /// Consecutive `Interrupted` Runs allowed for this StateFingerprint.
+        max_interruptions: u32,
+    },
     /// Failed and timed-out Attempts on this StateFingerprint reached the cap.
     AttemptsExhausted {
         /// Attempts already consumed.
@@ -143,13 +178,19 @@ pub enum SkipReason {
 ///
 /// 1. the execution slot is free;
 /// 2. the current StateFingerprint did not already succeed or get cancelled;
-/// 3. its failed Attempts are below `max_attempts`;
-/// 4. the resource still has Run budget;
-/// 5. the Cooldown after the latest terminal Run that is not `Interrupted`
+/// 3. its trailing consecutive `Interrupted` Runs are below
+///    `max_consecutive_interruptions`;
+/// 4. its failed Attempts are below `max_attempts`;
+/// 5. the resource still has Run budget;
+/// 6. the Cooldown after the latest terminal Run that is not `Interrupted`
 ///    has elapsed.
 ///
-/// A new StateFingerprint starts a fresh Attempt count. An `Interrupted` Run
-/// consumes neither an Attempt nor Run budget, and never anchors a Cooldown.
+/// A new StateFingerprint starts a fresh Attempt count and an empty
+/// interruption streak. An `Interrupted` Run consumes neither an Attempt nor
+/// Run budget, and never anchors a Cooldown, but consecutive `Interrupted` Runs
+/// on the same StateFingerprint are capped so a Run that reliably crashes the
+/// Daemon cannot start forever. Any other terminal Run on that
+/// StateFingerprint resets the streak.
 ///
 /// Cron keeps one stable `cron:<playbook>` ResourceKey across occurrences: its
 /// Run budget is scoped to the Candidate's StateFingerprint, so every
@@ -186,6 +227,14 @@ pub fn decide(
             return TriggerDecision::Skip(SkipReason::Cancelled);
         }
         _ => {}
+    }
+
+    let interruptions = trailing_interruptions(&same_fingerprint);
+    if interruptions >= policy.max_consecutive_interruptions {
+        return TriggerDecision::Skip(SkipReason::InterruptedLoop {
+            interruptions,
+            max_interruptions: policy.max_consecutive_interruptions,
+        });
     }
 
     let attempts = same_fingerprint
@@ -242,6 +291,15 @@ fn latest_terminal<'a>(runs: &[&'a Run]) -> Option<&'a Run> {
         .rev()
         .copied()
         .find(|run| run.state().is_terminal())
+}
+
+/// How many `Interrupted` Runs trail this StateFingerprint's start-ordered
+/// history without another terminal Run in between.
+fn trailing_interruptions(runs: &[&Run]) -> u32 {
+    runs.iter()
+        .rev()
+        .take_while(|run| matches!(run.state(), RunState::Interrupted { .. }))
+        .count() as u32
 }
 
 /// The latest terminal Run that may anchor a Cooldown.
@@ -365,6 +423,14 @@ mod tests {
                 ended_at: 200,
                 phase: FailurePhase::Runner,
             },
+        )
+    }
+
+    fn interrupted(sequence: usize, fingerprint: &str) -> Run {
+        run(
+            sequence,
+            fingerprint,
+            RunState::Interrupted { ended_at: 200 },
         )
     }
 
@@ -497,6 +563,156 @@ mod tests {
         let history = [run(1, "fp-a", RunState::Interrupted { ended_at: 200 })];
         let decision = decide(&candidate("fp-a"), policy(3, 10, 0), 1_000, false, &history);
         assert_eq!(decision, TriggerDecision::Fire { attempt: 1 });
+    }
+
+    #[test]
+    fn two_consecutive_interruptions_still_fire_without_consuming_an_attempt() {
+        let history = [interrupted(1, "fp-a"), interrupted(2, "fp-a")];
+        let decision = decide(&candidate("fp-a"), policy(3, 10, 0), 1_000, false, &history);
+        assert_eq!(decision, TriggerDecision::Fire { attempt: 1 });
+    }
+
+    #[test]
+    fn three_consecutive_interruptions_reach_the_default_cap() {
+        let history = [
+            interrupted(1, "fp-a"),
+            interrupted(2, "fp-a"),
+            interrupted(3, "fp-a"),
+        ];
+        let decision = decide(&candidate("fp-a"), policy(3, 10, 0), 1_000, false, &history);
+        assert_eq!(
+            decision,
+            TriggerDecision::Skip(SkipReason::InterruptedLoop {
+                interruptions: 3,
+                max_interruptions: DEFAULT_MAX_CONSECUTIVE_INTERRUPTIONS,
+            })
+        );
+    }
+
+    #[test]
+    fn a_failed_run_resets_the_interruption_streak_and_consumes_an_attempt() {
+        let history = [
+            interrupted(1, "fp-a"),
+            interrupted(2, "fp-a"),
+            interrupted(3, "fp-a"),
+            failed(4, "fp-a"),
+        ];
+        let decision = decide(&candidate("fp-a"), policy(3, 10, 0), 1_000, false, &history);
+        assert_eq!(decision, TriggerDecision::Fire { attempt: 2 });
+    }
+
+    #[test]
+    fn success_after_interruptions_returns_already_succeeded() {
+        let history = [
+            interrupted(1, "fp-a"),
+            interrupted(2, "fp-a"),
+            interrupted(3, "fp-a"),
+            succeeded(4, "fp-a"),
+        ];
+        let decision = decide(&candidate("fp-a"), policy(3, 10, 0), 1_000, false, &history);
+        assert_eq!(
+            decision,
+            TriggerDecision::Skip(SkipReason::AlreadySucceeded)
+        );
+    }
+
+    #[test]
+    fn a_new_fingerprint_resets_the_interruption_streak() {
+        let history = [
+            interrupted(1, "fp-a"),
+            interrupted(2, "fp-a"),
+            interrupted(3, "fp-a"),
+        ];
+        let decision = decide(&candidate("fp-b"), policy(3, 10, 0), 1_000, false, &history);
+        assert_eq!(decision, TriggerDecision::Fire { attempt: 1 });
+    }
+
+    #[test]
+    fn an_interrupted_run_after_a_failure_keeps_the_attempt_count() {
+        let history = [failed(1, "fp-a"), interrupted(2, "fp-a")];
+        let decision = decide(&candidate("fp-a"), policy(3, 10, 0), 1_000, false, &history);
+        assert_eq!(decision, TriggerDecision::Fire { attempt: 2 });
+    }
+
+    #[test]
+    fn an_interrupted_run_keeps_a_failed_cooldown_anchor() {
+        let failed_run = terminal_at(
+            1,
+            "fp-a",
+            100,
+            RunState::Failed {
+                ended_at: 150,
+                phase: FailurePhase::Runner,
+                error: "boom".to_owned(),
+            },
+        );
+        let interrupted_run = terminal_at(2, "fp-a", 160, RunState::Interrupted { ended_at: 190 });
+        let decision = decide(
+            &candidate("fp-a"),
+            policy(3, 10, 100),
+            200,
+            false,
+            &[failed_run, interrupted_run],
+        );
+        assert_eq!(
+            decision,
+            TriggerDecision::Skip(SkipReason::InCooldown { until: 250 })
+        );
+    }
+
+    #[test]
+    fn a_custom_interruption_cap_skips_at_the_boundary() {
+        let policy = policy(3, 10, 0)
+            .with_max_consecutive_interruptions(2)
+            .unwrap();
+
+        let one = [interrupted(1, "fp-a")];
+        assert_eq!(
+            decide(&candidate("fp-a"), policy, 1_000, false, &one),
+            TriggerDecision::Fire { attempt: 1 }
+        );
+
+        let two = [interrupted(1, "fp-a"), interrupted(2, "fp-a")];
+        assert_eq!(
+            decide(&candidate("fp-a"), policy, 1_000, false, &two),
+            TriggerDecision::Skip(SkipReason::InterruptedLoop {
+                interruptions: 2,
+                max_interruptions: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn the_interruption_cap_precedes_attempts_and_cooldown() {
+        let history = [
+            terminal_at(
+                1,
+                "fp-a",
+                100,
+                RunState::Failed {
+                    ended_at: 110,
+                    phase: FailurePhase::Runner,
+                    error: "boom".to_owned(),
+                },
+            ),
+            terminal_at(2, "fp-a", 120, RunState::Interrupted { ended_at: 130 }),
+            terminal_at(3, "fp-a", 140, RunState::Interrupted { ended_at: 150 }),
+            terminal_at(4, "fp-a", 160, RunState::Interrupted { ended_at: 170 }),
+        ];
+        let decision = decide(
+            &candidate("fp-a"),
+            policy(1, 10, 1_000),
+            180,
+            false,
+            &history,
+        );
+        assert_eq!(
+            decision,
+            TriggerDecision::Skip(SkipReason::InterruptedLoop {
+                interruptions: 3,
+                max_interruptions: 3,
+            })
+        );
     }
 
     #[test]
@@ -754,6 +970,10 @@ mod tests {
             TriggerPolicy::new(3, 0, 0),
             Err(TriggerPolicyError::ZeroRunBudget)
         );
+        assert_eq!(
+            policy(3, 10, 0).with_max_consecutive_interruptions(0),
+            Err(TriggerPolicyError::ZeroInterruptionCap)
+        );
     }
 
     #[test]
@@ -762,6 +982,10 @@ mod tests {
         assert_eq!(policy.max_attempts(), 2);
         assert_eq!(policy.max_runs_per_resource(), 5);
         assert_eq!(policy.cooldown_secs(), 30);
+        assert_eq!(
+            policy.max_consecutive_interruptions(),
+            DEFAULT_MAX_CONSECUTIVE_INTERRUPTIONS
+        );
     }
 
     #[test]
@@ -781,5 +1005,9 @@ mod tests {
         assert_eq!(policy.max_attempts(), 2);
         assert_eq!(policy.max_runs_per_resource(), 5);
         assert_eq!(policy.cooldown_secs(), 90);
+        assert_eq!(
+            policy.max_consecutive_interruptions(),
+            DEFAULT_MAX_CONSECUTIVE_INTERRUPTIONS
+        );
     }
 }

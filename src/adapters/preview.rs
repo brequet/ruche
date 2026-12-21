@@ -446,6 +446,12 @@ fn skip_description(reason: &SkipReason, now: u64) -> String {
         SkipReason::SlotBusy => "an active Run holds the execution slot".to_owned(),
         SkipReason::AlreadySucceeded => "this StateFingerprint already succeeded".to_owned(),
         SkipReason::Cancelled => "this StateFingerprint was cancelled".to_owned(),
+        SkipReason::InterruptedLoop {
+            interruptions,
+            max_interruptions,
+        } => format!(
+            "{interruptions} consecutive interrupted runs on this StateFingerprint reached the cap of {max_interruptions}"
+        ),
         SkipReason::AttemptsExhausted {
             attempts,
             max_attempts,
@@ -545,6 +551,16 @@ mod tests {
                 1_000
             ),
             "SKIP (cooldown until 1060 (60s remaining))"
+        );
+        assert_eq!(
+            format_decision(
+                &TriggerDecision::Skip(SkipReason::InterruptedLoop {
+                    interruptions: 3,
+                    max_interruptions: 3
+                }),
+                1_000
+            ),
+            "SKIP (3 consecutive interrupted runs on this StateFingerprint reached the cap of 3)"
         );
     }
 
