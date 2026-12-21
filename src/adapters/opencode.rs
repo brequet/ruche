@@ -1,22 +1,24 @@
 //! Harness execution through the `opencode` command-line runner.
 //!
-//! A Run's Harness is started as `opencode run --format json` inside its
-//! Workspace, with the rendered prompt written to `.ruche.prompt.md` and
-//! attached as the child's standard input. Keeping the prompt off argv avoids
-//! the Windows command-line length limit and preserves its text unchanged.
+//! A Run's Harness is started as `opencode run --standalone --format json`
+//! inside its Workspace, with the rendered prompt written to
+//! `.ruche.prompt.md` and attached as the child's standard input. Keeping the
+//! prompt off argv avoids the Windows command-line length limit and preserves
+//! its text unchanged. `standalone` defaults to true and can be disabled so
+//! the command omits `--standalone`.
 //! When the `harness` configuration sets a model, agent or permission, the
 //! adapter writes a workspace-local `opencode.json` only when the Workspace
 //! does not already contain one: a template-provided file always wins.
 //!
 //! The adapter spools standard output and error to files so the Harness can be
 //! chatty without filling a pipe, waits for the first stream line that names
-//! the Harness session, and parses the remaining NDJSON lines once the process
-//! exits. Standard output is deliberately kept away from the caller: only the
-//! Run summary, token count and cost cross the port.
+//! the Harness session, and streams the remaining NDJSON lines once the
+//! process exits. Standard output is deliberately kept away from the caller:
+//! only the Run summary, token count and cost cross the port.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::thread::sleep;
@@ -53,6 +55,18 @@ const SUMMARY_LIMIT: usize = 200;
 
 /// How much of standard error is kept when describing a failure.
 const STDERR_TAIL: usize = 400;
+
+/// Maximum bytes read from the stdout spool at a time while polling.
+const SPOOL_CHUNK_BYTES: usize = 16 * 1024;
+
+/// Maximum bytes kept from an unterminated line while scanning for a session id.
+const SESSION_LINE_LIMIT: usize = 64 * 1024;
+
+/// Maximum bytes kept from one NDJSON line while streaming the final report.
+///
+/// A line longer than this is drained without buffering and ignored, so a
+/// chatty child cannot force an unbounded allocation with one huge line.
+const MAX_REPORT_LINE_BYTES: usize = 256 * 1024;
 
 /// Executes agent prompts through the `opencode` Harness.
 ///
@@ -191,8 +205,9 @@ impl ExecutionPort for OpenCodeAdapter {
             }
         };
 
-        let mut buffer = String::new();
+        let mut scanner = SessionScanner::default();
         let mut offset = 0;
+        let mut chunk = Vec::new();
         loop {
             // A stop that lands before the Harness named its session leaves
             // no handle to store: stop the process group and report a
@@ -206,40 +221,75 @@ impl ExecutionPort for OpenCodeAdapter {
                 return Err(ExecutionError::Cancelled);
             }
 
-            if let Err(error) = process.read_stdout_growth(&mut offset, &mut buffer) {
-                let status = format!("cannot read the harness output: {error}");
-                record_and_stop(workspace, &mut process, &status);
-                return Err(start_error("cannot read the harness output", &error));
-            }
-
-            if let Some(session_id) = session_id_in_complete_lines(&buffer) {
-                return self.register(
-                    request.run,
-                    workspace,
-                    session_id,
-                    process,
-                    deadline,
-                    cancel,
-                );
+            loop {
+                match process.read_stdout_chunk(&mut offset, SPOOL_CHUNK_BYTES, &mut chunk) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        if let Some(session_id) = scanner.push(&chunk[..read]) {
+                            return self.register(
+                                request.run,
+                                workspace,
+                                session_id,
+                                process,
+                                deadline,
+                                cancel,
+                            );
+                        }
+                        if read < SPOOL_CHUNK_BYTES {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        let status = format!("cannot read the harness output: {error}");
+                        record_and_stop(workspace, &mut process, &status);
+                        return Err(start_error("cannot read the harness output", &error));
+                    }
+                }
             }
 
             match process.try_wait() {
                 Ok(Some(status)) => {
                     // The child may have written its session id and exited
-                    // between two polls; read everything before giving up.
-                    let stdout_text = process.stdout();
-                    if let Some(session_id) = session_id_in_lines(&stdout_text) {
-                        return self.register(
-                            request.run,
-                            workspace,
-                            session_id,
-                            process,
-                            deadline,
-                            cancel,
-                        );
+                    // between two polls; drain the spool before giving up.
+                    loop {
+                        match process.read_stdout_chunk(&mut offset, SPOOL_CHUNK_BYTES, &mut chunk)
+                        {
+                            Ok(0) => {
+                                if let Some(session_id) = scanner.finish() {
+                                    return self.register(
+                                        request.run,
+                                        workspace,
+                                        session_id,
+                                        process,
+                                        deadline,
+                                        cancel,
+                                    );
+                                }
+                                break;
+                            }
+                            Ok(read) => {
+                                if let Some(session_id) = scanner.push(&chunk[..read]) {
+                                    return self.register(
+                                        request.run,
+                                        workspace,
+                                        session_id,
+                                        process,
+                                        deadline,
+                                        cancel,
+                                    );
+                                }
+                            }
+                            Err(error) => {
+                                let status = format!("cannot read the harness output: {error}");
+                                record_and_stop(workspace, &mut process, &status);
+                                return Err(start_error("cannot read the harness output", &error));
+                            }
+                        }
                     }
-                    let stderr_text = process.stderr();
-                    let error = exit_without_session(status, &stdout_text, &stderr_text);
+                    let report = parse_report_file(process.stdout_path());
+                    let stdout_text = process.stdout_tail(transcript::MAX_SPOOL_TAIL_BYTES);
+                    let stderr_text = process.stderr_tail(transcript::MAX_SPOOL_TAIL_BYTES);
+                    let error = exit_without_session(status, &report, &stderr_text);
                     let _ = transcript::record_step(
                         workspace,
                         RUNNER_OPENCODE,
@@ -287,9 +337,13 @@ impl ExecutionPort for OpenCodeAdapter {
             }
         };
 
-        let stdout_text = running.process.stdout();
-        let stderr_text = running.process.stderr();
-        let report = parse_report(&stdout_text);
+        let report = parse_report_file(running.process.stdout_path());
+        let stdout_text = running
+            .process
+            .stdout_tail(transcript::MAX_SPOOL_TAIL_BYTES);
+        let stderr_text = running
+            .process
+            .stderr_tail(transcript::MAX_SPOOL_TAIL_BYTES);
         // Only a cancellation observed while the process was still running may
         // rewrite its status. A token cancelled after a successful exit must
         // not turn the work into an interruption.
@@ -373,11 +427,11 @@ struct Report {
 
 fn harness_command(binary: &Path, request: ExecutionRequest<'_>, workspace: &Path) -> Command {
     let mut process = Command::new(binary);
-    process
-        .arg("run")
-        .arg("--format")
-        .arg("json")
-        .current_dir(workspace);
+    process.arg("run");
+    if request.harness.standalone() {
+        process.arg("--standalone");
+    }
+    process.arg("--format").arg("json").current_dir(workspace);
     configure_child_env(&mut process, request.env_passthrough, request.env);
     process
 }
@@ -440,18 +494,73 @@ fn opencode_config(harness: &HarnessConfig) -> Option<Value> {
     Some(Value::Object(object))
 }
 
-/// The first session id among complete lines, ignoring a partially written one.
-fn session_id_in_complete_lines(buffer: &str) -> Option<String> {
-    let complete = match buffer.rfind('\n') {
-        Some(index) => &buffer[..=index],
-        None => return None,
-    };
-    session_id_in_lines(complete)
+/// A bounded scanner that looks for the first session id in complete lines.
+///
+/// It keeps at most one partial line up to [`SESSION_LINE_LIMIT`]. A line that
+/// grows beyond the limit is discarded until its newline, so a chatty Harness
+/// cannot grow memory before the session id appears.
+#[derive(Debug, Default)]
+struct SessionScanner {
+    partial: Vec<u8>,
+    overflowing: bool,
 }
 
-/// The first session id anywhere in an already finished output.
-fn session_id_in_lines(text: &str) -> Option<String> {
-    text.lines().find_map(session_id_of_line)
+impl SessionScanner {
+    /// Consume one chunk and return the first session id in a complete line.
+    fn push(&mut self, chunk: &[u8]) -> Option<String> {
+        let mut start = 0;
+        for (index, &byte) in chunk.iter().enumerate() {
+            if byte == b'\n' {
+                if let Some(session_id) = self.complete_line(&chunk[start..index]) {
+                    return Some(session_id);
+                }
+                start = index + 1;
+            }
+        }
+        self.append(&chunk[start..]);
+        None
+    }
+
+    /// Finish the stream, checking a final line that had no newline.
+    fn finish(&mut self) -> Option<String> {
+        let overflowing = std::mem::replace(&mut self.overflowing, false);
+        let partial = std::mem::take(&mut self.partial);
+        if overflowing {
+            return None;
+        }
+        session_id_of_line(&String::from_utf8_lossy(&partial))
+    }
+
+    fn complete_line(&mut self, bytes: &[u8]) -> Option<String> {
+        let overflowing = std::mem::replace(&mut self.overflowing, false);
+        if overflowing {
+            self.partial.clear();
+            return None;
+        }
+        if self.partial.len().saturating_add(bytes.len()) > SESSION_LINE_LIMIT {
+            self.partial.clear();
+            return None;
+        }
+        if self.partial.is_empty() {
+            return session_id_of_line(&String::from_utf8_lossy(bytes));
+        }
+        self.partial.extend_from_slice(bytes);
+        let found = session_id_of_line(&String::from_utf8_lossy(&self.partial));
+        self.partial.clear();
+        found
+    }
+
+    fn append(&mut self, bytes: &[u8]) {
+        if self.overflowing || bytes.is_empty() {
+            return;
+        }
+        if self.partial.len().saturating_add(bytes.len()) > SESSION_LINE_LIMIT {
+            self.partial.clear();
+            self.overflowing = true;
+        } else {
+            self.partial.extend_from_slice(bytes);
+        }
+    }
 }
 
 fn session_id_of_line(line: &str) -> Option<String> {
@@ -472,56 +581,109 @@ fn session_id_of_value(value: &Value) -> Option<String> {
     }
 }
 
+/// Stream an NDJSON spool file into the outcome fields the Run records.
+fn parse_report_file(path: &Path) -> Report {
+    match File::open(path) {
+        Ok(file) => parse_report(BufReader::new(file)),
+        Err(_) => Report::default(),
+    }
+}
+
 /// Turn the NDJSON stream lines into the outcome fields the Run records.
 ///
 /// Any error event fails the execution; transient `retry` lines do not. The
-/// last resolved error text wins and the Run ends failed.
-fn parse_report(stdout: &str) -> Report {
+/// last resolved error text wins and the Run ends failed. Lines are read one
+/// at a time so a large spool never has to fit in memory at once.
+fn parse_report<R: BufRead>(mut reader: R) -> Report {
     let mut report = Report::default();
 
-    for line in stdout.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-
-        if let Some(session_id) = session_id_of_value(&value) {
-            report.session_id = Some(session_id);
-        }
-        if let Some(error) = fatal_error(&value) {
-            report.error = Some(error);
-        }
-
-        match value.get("type").and_then(Value::as_str) {
-            Some("text") => {
-                if let Some(text) = value.pointer("/part/text").and_then(Value::as_str) {
-                    let line = text
-                        .lines()
-                        .rev()
-                        .map(str::trim)
-                        .find(|line| !line.is_empty());
-                    if let Some(line) = line {
-                        report.summary = Some(line.chars().take(SUMMARY_LIMIT).collect());
-                    }
-                }
-            }
-            Some("step_finish") => {
-                if let Some(tokens) = value.pointer("/part/tokens") {
-                    let step = token_total(tokens);
-                    report.tokens = Some(report.tokens.unwrap_or(0).saturating_add(step));
-                }
-                if let Some(cost) = value.pointer("/part/cost").and_then(Value::as_f64) {
-                    report.cost = Some(report.cost.unwrap_or(0.0) + cost);
-                }
-            }
-            _ => {}
-        }
+    while let Ok(Some(bytes)) = read_bounded_line(&mut reader, MAX_REPORT_LINE_BYTES) {
+        apply_report_line(&mut report, &String::from_utf8_lossy(&bytes));
     }
 
     report
+}
+
+/// Read one newline-terminated line, buffering at most `limit` bytes.
+///
+/// A larger line is drained to its newline without buffering the overflow, so
+/// callers keep bounded memory on a chatty spool.
+fn read_bounded_line<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<Option<Vec<u8>>> {
+    let mut line = Vec::new();
+    let mut read_any = false;
+
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(if read_any { Some(line) } else { None });
+        }
+        read_any = true;
+        let newline = available.iter().position(|&byte| byte == b'\n');
+        let chunk = newline.map_or(available.len(), |index| index + 1);
+        let keep = chunk.min(limit.saturating_sub(line.len()));
+        line.extend_from_slice(&available[..keep]);
+        reader.consume(chunk);
+
+        if newline.is_some() {
+            return Ok(Some(line));
+        }
+        if line.len() >= limit {
+            loop {
+                let available = reader.fill_buf()?;
+                if available.is_empty() {
+                    return Ok(Some(line));
+                }
+                if let Some(index) = available.iter().position(|&byte| byte == b'\n') {
+                    reader.consume(index + 1);
+                    return Ok(Some(line));
+                }
+                let len = available.len();
+                reader.consume(len);
+            }
+        }
+    }
+}
+
+fn apply_report_line(report: &mut Report, line: &str) {
+    let line = line.trim();
+    if line.is_empty() {
+        return;
+    }
+    let Ok(value) = serde_json::from_str::<Value>(line) else {
+        return;
+    };
+
+    if let Some(session_id) = session_id_of_value(&value) {
+        report.session_id = Some(session_id);
+    }
+    if let Some(error) = fatal_error(&value) {
+        report.error = Some(error);
+    }
+
+    match value.get("type").and_then(Value::as_str) {
+        Some("text") => {
+            if let Some(text) = value.pointer("/part/text").and_then(Value::as_str) {
+                let line = text
+                    .lines()
+                    .rev()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty());
+                if let Some(line) = line {
+                    report.summary = Some(line.chars().take(SUMMARY_LIMIT).collect());
+                }
+            }
+        }
+        Some("step_finish") => {
+            if let Some(tokens) = value.pointer("/part/tokens") {
+                let step = token_total(tokens);
+                report.tokens = Some(report.tokens.unwrap_or(0).saturating_add(step));
+            }
+            if let Some(cost) = value.pointer("/part/cost").and_then(Value::as_f64) {
+                report.cost = Some(report.cost.unwrap_or(0.0) + cost);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The text of a fatal error event, if this line is one.
@@ -607,8 +769,7 @@ fn exit_status(status: ExitStatus, stderr: &str, report: &Report) -> ExecutionSt
     ))
 }
 
-fn exit_without_session(status: ExitStatus, stdout: &str, stderr: &str) -> ExecutionError {
-    let report = parse_report(stdout);
+fn exit_without_session(status: ExitStatus, report: &Report, stderr: &str) -> ExecutionError {
     if status.success() {
         let mut message = "the harness exited without a session id".to_owned();
         let stderr = stderr.trim();
@@ -678,8 +839,8 @@ fn start_error(context: &str, error: &io::Error) -> ExecutionError {
 /// Stop a Harness, persist what its spools observed so far, then drop them.
 fn record_and_stop(workspace: &Path, process: &mut Process, status: &str) {
     process.stop();
-    let stdout = process.stdout();
-    let stderr = process.stderr();
+    let stdout = process.stdout_tail(transcript::MAX_SPOOL_TAIL_BYTES);
+    let stderr = process.stderr_tail(transcript::MAX_SPOOL_TAIL_BYTES);
     let _ = transcript::record_step(workspace, RUNNER_OPENCODE, &stdout, &stderr, status);
     process.shutdown();
 }
@@ -896,7 +1057,7 @@ echo '{"type":"step_finish","part":{"tokens":{"total":100},"cost":0.5}}'
         let args = fs::read_to_string(workspace.path().join("args.txt")).unwrap();
         assert_eq!(
             args.lines().collect::<Vec<_>>(),
-            ["run", "--format", "json"]
+            ["run", "--standalone", "--format", "json"]
         );
         assert_eq!(
             fs::read_to_string(workspace.path().join("prompt.txt")).unwrap(),
@@ -966,8 +1127,105 @@ printf '%s\n' '{"type":"text","part":{"text":"large prompt done"}}'
         let args = fs::read_to_string(workspace.path().join("args.txt")).unwrap();
         assert_eq!(
             args.lines().collect::<Vec<_>>(),
+            ["run", "--standalone", "--format", "json"]
+        );
+    }
+
+    #[test]
+    fn omits_standalone_when_the_harness_disables_it() {
+        let temp = TempDir::new();
+        let mut adapter = adapter(
+            &temp,
+            r#"#!/bin/sh
+set -eu
+printf '%s\n' "$@" > args.txt
+cat > /dev/null
+echo '{"type":"step_start","sessionID":"session-1"}'
+echo '{"type":"text","part":{"text":"done"}}'
+"#,
+        );
+        let workspace = run_workspace(&temp);
+        let env = env();
+        let config =
+            Config::parse("identity:\n  persona: bot\nharness:\n  standalone: false\n").unwrap();
+        let harness = config.harness();
+        let handle = adapter
+            .start(request_with_harness(
+                &workspace,
+                "do it",
+                &env,
+                harness,
+                harness.env_passthrough(),
+                10,
+            ))
+            .unwrap();
+        let outcome = adapter.wait(&handle).unwrap();
+        assert_eq!(outcome.status, ExecutionStatus::Succeeded);
+        let args = fs::read_to_string(workspace.path().join("args.txt")).unwrap();
+        assert_eq!(
+            args.lines().collect::<Vec<_>>(),
             ["run", "--format", "json"]
         );
+    }
+
+    #[test]
+    fn streams_a_chatty_harness_spool_and_keeps_the_outcome_bounded() {
+        let temp = TempDir::new();
+        let mut adapter = adapter(
+            &temp,
+            r#"#!/bin/sh
+set -eu
+cat > /dev/null
+echo '{"type":"step_start","sessionID":"session-chatty"}'
+i=0
+while [ "$i" -lt 3000 ]; do
+  echo '{"type":"text","part":{"text":"chatter-0000-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}'
+  i=$((i + 1))
+done
+echo '{"type":"text","part":{"text":"final answer"}}'
+echo '{"type":"step_finish","part":{"tokens":{"total":42},"cost":0.5}}'
+"#,
+        );
+        let workspace = run_workspace(&temp);
+        let env = env();
+
+        let handle = adapter
+            .start(request(&workspace, "do it", &env, 10))
+            .unwrap();
+        let outcome = adapter.wait(&handle).unwrap();
+
+        assert_eq!(outcome.status, ExecutionStatus::Succeeded);
+        assert_eq!(outcome.harness_session_id, "session-chatty");
+        assert_eq!(outcome.summary.as_deref(), Some("final answer"));
+        assert_eq!(outcome.tokens, Some(42));
+        assert_eq!(outcome.cost, Some(0.5));
+        assert!(!workspace.path().join(STDOUT_FILE).exists());
+        assert!(!workspace.path().join(STDERR_FILE).exists());
+        let reading = transcript::read(workspace.path()).unwrap();
+        assert!(reading.truncated);
+        assert!(
+            reading
+                .entries
+                .iter()
+                .any(|entry| entry.stream == transcript::STREAM_STDOUT && entry.truncated)
+        );
+    }
+
+    #[test]
+    fn a_report_line_above_the_cap_is_drained_and_later_lines_still_parse() {
+        let overflow = "x".repeat(MAX_REPORT_LINE_BYTES + 16);
+        let input = format!(
+            "{{\"type\":\"text\",\"part\":{{\"text\":\"{overflow}\"}}}}\n\
+             {{\"type\":\"step_start\",\"sessionID\":\"session-after\"}}\n\
+             {{\"type\":\"text\",\"part\":{{\"text\":\"kept\"}}}}\n\
+             {{\"type\":\"step_finish\",\"part\":{{\"tokens\":{{\"total\":7}},\"cost\":0.25}}}}\n"
+        );
+        let report = parse_report(input.as_bytes());
+
+        assert_eq!(report.session_id.as_deref(), Some("session-after"));
+        assert_eq!(report.summary.as_deref(), Some("kept"));
+        assert_eq!(report.tokens, Some(7));
+        assert_eq!(report.cost, Some(0.25));
     }
 
     #[test]

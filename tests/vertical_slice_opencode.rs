@@ -368,7 +368,7 @@ fn an_opencode_playbook_runs_end_to_end_and_reports_usage() {
     let args = fs::read_to_string(workspace.join("args.txt")).unwrap();
     assert_eq!(
         args.lines().collect::<Vec<_>>(),
-        ["run", "--format", "json"]
+        ["run", "--standalone", "--format", "json"]
     );
     let prompt = fs::read_to_string(workspace.join("prompt.txt")).unwrap();
     assert_eq!(

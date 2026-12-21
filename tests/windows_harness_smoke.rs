@@ -1,7 +1,7 @@
 //! Model-free smoke test for the Windows Harness subprocess path.
 //!
-//! `OpenCodeAdapter` runs `<binary> run --format json` with the prompt on
-//! standard input. On Windows a `.cmd` stub works as that binary, so these
+//! `OpenCodeAdapter` runs `<binary> run --standalone --format json` with the
+//! prompt on standard input. On Windows a `.cmd` stub works as that binary, so these
 //! tests exercise the real adapter and the real Job Object without a model, a
 //! network or credentials. They cover a successful NDJSON stream, a non-zero
 //! exit, a timeout after the session started, and the Job Object reaping a
@@ -169,7 +169,7 @@ fn a_cmd_stub_runs_and_reports_its_session_summary_and_usage() {
     assert_eq!(outcome.cost, Some(0.125));
 
     let args = fs::read_to_string(workspace.path().join("args.txt")).unwrap();
-    assert!(args.contains("run --format json"), "{args}");
+    assert!(args.contains("run --standalone --format json"), "{args}");
     assert!(!args.contains("windows smoke"), "{args}");
     let prompt = fs::read_to_string(workspace.path().join("prompt.txt")).unwrap();
     assert_eq!(prompt, "windows smoke");

@@ -250,6 +250,8 @@ pub enum ShellOutcome {
     },
     /// The command exceeded its timeout and was killed.
     TimedOut,
+    /// A human cancelled the command and it was killed.
+    Cancelled,
 }
 
 /// Deterministic execution of shell scripts and hooks.

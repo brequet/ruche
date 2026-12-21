@@ -105,13 +105,27 @@ pub fn manual_candidate(
         .field("resource_key", &resource_key.to_string())
         .field("run_id", run_id.as_str())
         .finish();
+    let mut payload = BTreeMap::new();
+    payload.insert("key".to_owned(), manual_candidate_key(&resource_key));
     Candidate::new(
         resource_key,
         fingerprint,
         vec!["manual".to_owned()],
-        BTreeMap::new(),
+        payload,
         String::new(),
     )
+}
+
+/// The human-facing identity of a manually triggered ResourceKey.
+///
+/// Jira keys and GitLab merge request references match the Source payload
+/// shape (`SAM-123`, `group/project!42`); every other namespace keeps the
+/// canonical ResourceKey string.
+fn manual_candidate_key(resource_key: &ResourceKey) -> String {
+    match resource_key.namespace() {
+        "jira" | "gitlab:mr" => resource_key.id().to_owned(),
+        _ => resource_key.to_string(),
+    }
 }
 
 /// Release Runs left active by a previous process.
@@ -289,47 +303,75 @@ where
         return end_unprepared(&mut context, &mut run, error);
     }
 
+    // A human cancellation already requested before the first step stops the
+    // Run without starting a command. Daemon shutdown still lets shell steps
+    // finish or reach their timeout.
+    if is_human_cancel(request.cancel) {
+        return end_stopped(&mut context, &mut run);
+    }
+
     if let Some(script) = request.playbook.hooks().before() {
-        let result = shell_step(context.shell.run(context.target.command(script)));
-        if is_human_cancel(request.cancel) {
-            return end_stopped(&mut context, &mut run);
-        }
-        match result {
-            Ok(_) => {
+        match shell_step(context.shell.run(context.target.command(script))) {
+            ShellStepOutcome::Success(_) => {
                 run.enter_executing()?;
                 context.store.save_run(&run)?;
             }
-            Err(error) => {
+            ShellStepOutcome::Cancelled => return end_stopped(&mut context, &mut run),
+            ShellStepOutcome::Failed(error) => {
                 return end_failure(
                     &mut context,
                     &mut run,
-                    error.into_failure(FailurePhase::HookBefore),
+                    Failure::failed(FailurePhase::HookBefore, error),
                 );
             }
+            ShellStepOutcome::TimedOut => {
+                return end_failure(
+                    &mut context,
+                    &mut run,
+                    Failure::timed_out(FailurePhase::HookBefore),
+                );
+            }
+        }
+        // A cancellation observed between the hook and the runner stops the
+        // Run before the next step starts.
+        if is_human_cancel(request.cancel) {
+            return end_stopped(&mut context, &mut run);
         }
     }
 
     // Only the executing step knows the Runner.
     match request.playbook.runner() {
         RunnerKind::Shell => {
-            let result = shell_step(
-                context
-                    .shell
-                    .run(context.target.command(request.playbook.body())),
-            );
             if is_human_cancel(request.cancel) {
                 return end_stopped(&mut context, &mut run);
             }
-            match result {
-                Ok(stdout) => complete_success(&mut context, &mut run, summary_of(&stdout)),
-                Err(error) => end_failure(
+            match shell_step(
+                context
+                    .shell
+                    .run(context.target.command(request.playbook.body())),
+            ) {
+                ShellStepOutcome::Success(stdout) => {
+                    complete_success(&mut context, &mut run, summary_of(&stdout))
+                }
+                ShellStepOutcome::Cancelled => end_stopped(&mut context, &mut run),
+                ShellStepOutcome::Failed(error) => end_failure(
                     &mut context,
                     &mut run,
-                    error.into_failure(FailurePhase::Runner),
+                    Failure::failed(FailurePhase::Runner, error),
+                ),
+                ShellStepOutcome::TimedOut => end_failure(
+                    &mut context,
+                    &mut run,
+                    Failure::timed_out(FailurePhase::Runner),
                 ),
             }
         }
-        RunnerKind::Opencode => run_harness(&mut context, execution, &mut run, &related),
+        RunnerKind::Opencode => {
+            if is_human_cancel(request.cancel) {
+                return end_stopped(&mut context, &mut run);
+            }
+            run_harness(&mut context, execution, &mut run, &related)
+        }
     }
 }
 
@@ -611,22 +653,21 @@ where
     H: ShellPort,
     C: Clock,
 {
-    if is_human_cancel(context.request.cancel) {
-        return end_stopped(context, run);
-    }
     if let Some(script) = context.request.playbook.hooks().after_success() {
-        run.enter_hook_after()?;
-        context.store.save_run(run)?;
-        let result = shell_step(context.shell.run(context.target.command(script)));
+        // Cancellation before the next step skips the hook, but cancellation
+        // observed after a step exits never rewrites that step's outcome.
         if is_human_cancel(context.request.cancel) {
             return end_stopped(context, run);
         }
-        match result {
-            Ok(_) => run.succeed(context.clock.now_secs(), summary)?,
-            Err(ShellStepError::Failed(error)) => {
+        run.enter_hook_after()?;
+        context.store.save_run(run)?;
+        match shell_step(context.shell.run(context.target.command(script))) {
+            ShellStepOutcome::Success(_) => run.succeed(context.clock.now_secs(), summary)?,
+            ShellStepOutcome::Cancelled => return end_stopped(context, run),
+            ShellStepOutcome::Failed(error) => {
                 run.complete_with_hook_error(context.clock.now_secs(), summary, error)?;
             }
-            Err(ShellStepError::TimedOut) => run.complete_with_hook_error(
+            ShellStepOutcome::TimedOut => run.complete_with_hook_error(
                 context.clock.now_secs(),
                 summary,
                 "the after_success hook timed out".to_owned(),
@@ -693,29 +734,23 @@ struct RunContext<'a, 'r, S, H, C> {
     target: Target<'a>,
 }
 
-/// A shell step either produced standard output or failed in a uniform way.
-enum ShellStepError {
+/// How one shell step ended, as observed from its typed outcome.
+enum ShellStepOutcome {
+    Success(String),
     Failed(String),
     TimedOut,
+    Cancelled,
 }
 
-impl ShellStepError {
-    fn into_failure(self, phase: FailurePhase) -> Failure {
-        match self {
-            Self::Failed(error) => Failure::failed(phase, error),
-            Self::TimedOut => Failure::timed_out(phase),
-        }
-    }
-}
-
-fn shell_step(result: Result<ShellOutcome, ShellError>) -> Result<String, ShellStepError> {
+fn shell_step(result: Result<ShellOutcome, ShellError>) -> ShellStepOutcome {
     match result {
-        Ok(ShellOutcome::Success { stdout }) => Ok(stdout),
+        Ok(ShellOutcome::Success { stdout }) => ShellStepOutcome::Success(stdout),
         Ok(ShellOutcome::Failed { exit_code, stderr }) => {
-            Err(ShellStepError::Failed(exit_message(exit_code, &stderr)))
+            ShellStepOutcome::Failed(exit_message(exit_code, &stderr))
         }
-        Ok(ShellOutcome::TimedOut) => Err(ShellStepError::TimedOut),
-        Err(error) => Err(ShellStepError::Failed(error.to_string())),
+        Ok(ShellOutcome::TimedOut) => ShellStepOutcome::TimedOut,
+        Ok(ShellOutcome::Cancelled) => ShellStepOutcome::Cancelled,
+        Err(error) => ShellStepOutcome::Failed(error.to_string()),
     }
 }
 
@@ -1025,6 +1060,9 @@ mod tests {
         timeouts: Vec<u64>,
         spawn_error: Option<ShellError>,
         prepare_error: Option<WorkspaceError>,
+        /// A token stopped as a human cancel while a step runs, simulating a
+        /// cancellation racing a process exit.
+        cancel_during_run: Option<CancellationToken>,
     }
 
     impl FakeShell {
@@ -1083,9 +1121,13 @@ mod tests {
             if let Some(error) = &self.spawn_error {
                 return Err(error.clone());
             }
-            Ok(self.outcomes.pop_front().unwrap_or(ShellOutcome::Success {
+            let outcome = self.outcomes.pop_front().unwrap_or(ShellOutcome::Success {
                 stdout: String::new(),
-            }))
+            });
+            if let Some(cancel) = &self.cancel_during_run {
+                cancel.stop(StopReason::HumanCancel);
+            }
+            Ok(outcome)
         }
     }
 
@@ -2575,7 +2617,7 @@ limits:
     }
 
     #[test]
-    fn a_human_cancelled_shell_run_records_cancelled_and_skips_success_hook() {
+    fn a_human_cancelled_shell_run_is_not_started_and_skips_success_hook() {
         let playbook = playbook(&[("after_success", "./after_success.sh")]);
         let candidate = candidate("fp-1");
         let mut store = FakeStore::default();
@@ -2601,8 +2643,78 @@ limits:
             panic!("expected a finished run, got {outcome:?}");
         };
         assert_eq!(run.state(), &RunState::Cancelled { ended_at: 105 });
+        assert!(
+            shell.scripts.is_empty(),
+            "a cancellation before the first step must not start the runner"
+        );
+        assert_eq!(store.runs.first().map(Run::state), Some(run.state()));
+    }
+
+    #[test]
+    fn a_shell_step_that_returns_cancelled_skips_the_success_hook() {
+        let playbook = playbook(&[("after_success", "./after_success.sh")]);
+        let candidate = candidate("fp-1");
+        let mut store = FakeStore::default();
+        let cancel = CancellationToken::new();
+        let mut shell = FakeShell::with_outcomes([ShellOutcome::Cancelled]);
+        shell.cancel_during_run = Some(cancel.clone());
+        let mut execution = FakeExecution::default();
+        let clock = FakeClock::advancing(100, 5);
+        let request = CycleRequest {
+            playbook: &playbook,
+            candidate: &candidate,
+            config: cycle_config(),
+            run_id: RunId::new("run-1").unwrap(),
+            ruche_url: "http://127.0.0.1:7420",
+            cancel: &cancel,
+        };
+
+        let outcome =
+            evaluate_and_run_playbook(&mut store, &mut shell, &mut execution, &clock, &request)
+                .unwrap();
+
+        let CycleOutcome::Finished(run) = outcome else {
+            panic!("expected a finished run, got {outcome:?}");
+        };
+        assert_eq!(run.state(), &RunState::Cancelled { ended_at: 105 });
         assert_eq!(shell.scripts, vec![BODY]);
         assert_eq!(store.runs.first().map(Run::state), Some(run.state()));
+    }
+
+    #[test]
+    fn a_cancellation_observed_after_a_succeeded_final_step_does_not_rewrite_it() {
+        let playbook = playbook(&[]);
+        let candidate = candidate("fp-1");
+        let mut store = FakeStore::default();
+        let cancel = CancellationToken::new();
+        let mut shell = FakeShell::with_outcomes([success("done")]);
+        shell.cancel_during_run = Some(cancel.clone());
+        let mut execution = FakeExecution::default();
+        let clock = FakeClock::advancing(100, 5);
+        let request = CycleRequest {
+            playbook: &playbook,
+            candidate: &candidate,
+            config: cycle_config(),
+            run_id: RunId::new("run-1").unwrap(),
+            ruche_url: "http://127.0.0.1:7420",
+            cancel: &cancel,
+        };
+
+        let outcome =
+            evaluate_and_run_playbook(&mut store, &mut shell, &mut execution, &clock, &request)
+                .unwrap();
+
+        let CycleOutcome::Finished(run) = outcome else {
+            panic!("expected a finished run, got {outcome:?}");
+        };
+        assert_eq!(
+            run.state(),
+            &RunState::Succeeded {
+                ended_at: 105,
+                summary: Some("done".to_owned()),
+            }
+        );
+        assert_eq!(shell.scripts, vec![BODY]);
     }
 
     #[test]
@@ -2631,6 +2743,10 @@ limits:
             outcome,
             CycleOutcome::Finished(run) if matches!(run.state(), RunState::Cancelled { .. })
         ));
+        assert!(
+            execution.prompts.is_empty(),
+            "a cancellation before the runner must not start the Harness"
+        );
 
         let second = CycleRequest {
             playbook: &playbook,
@@ -2646,7 +2762,7 @@ limits:
         assert_eq!(outcome, CycleOutcome::Skipped(SkipReason::Cancelled));
         assert_eq!(
             execution.prompts.len(),
-            1,
+            0,
             "the cancelled fingerprint must not retry"
         );
         assert_eq!(store.runs.len(), 1);
@@ -2663,6 +2779,28 @@ limits:
         let resource = ResourceKey::jira("SAM-123").unwrap();
         let run_id = RunId::new("manual-1").unwrap();
         let candidate = manual_candidate(&playbook, resource.clone(), &run_id);
+        assert_eq!(
+            candidate.payload.get("key").map(String::as_str),
+            Some("SAM-123")
+        );
+        assert_eq!(
+            manual_candidate(
+                &playbook,
+                ResourceKey::gitlab_mr("group/project", 42).unwrap(),
+                &run_id
+            )
+            .payload
+            .get("key")
+            .map(String::as_str),
+            Some("group/project!42")
+        );
+        assert_eq!(
+            manual_candidate(&playbook, ResourceKey::cron("deploy").unwrap(), &run_id)
+                .payload
+                .get("key")
+                .map(String::as_str),
+            Some("cron:deploy")
+        );
         assert_eq!(candidate.state_fingerprint.as_str().len(), 64);
         assert!(
             candidate
@@ -2724,6 +2862,10 @@ limits:
             CycleOutcome::Finished(run)
                 if matches!(run.state(), RunState::Succeeded { .. })
         ));
+        assert_eq!(
+            shell.envs[0].get("EVENT_KEY").map(String::as_str),
+            Some("SAM-123")
+        );
         let audit = store
             .audits
             .iter()
