@@ -96,6 +96,14 @@ pub enum TriggerSpec {
         /// least one holds, and every matching predicate is collected.
         #[serde(default)]
         conditions: Vec<GitlabMrCondition>,
+        /// Only match merge requests carrying every listed label.
+        ///
+        /// An empty list applies no label filter. When non-empty, each merge
+        /// request must carry all listed labels; matching trims surrounding
+        /// whitespace and compares case-insensitively. Entries are trimmed
+        /// and deduplicated when the Playbook is parsed.
+        #[serde(default)]
+        labels: Vec<String>,
         /// How far back to look for merge requests. Mandatory once `state` is
         /// `merged`.
         #[serde(default)]
@@ -343,12 +351,14 @@ impl TriggerSpec {
             Self::GitlabMr {
                 group,
                 state,
+                labels,
                 lookback_window,
                 ..
             } => {
                 ensure_non_empty("on.gitlab.mr.group", group)?;
                 ensure_no_template("on.gitlab.mr.group", group)?;
                 env::validate(group)?;
+                normalize_labels(labels)?;
                 if let Some(lookback_window) = lookback_window {
                     ensure_positive("on.gitlab.mr.lookback_window", *lookback_window)?;
                 }
@@ -365,6 +375,29 @@ impl TriggerSpec {
             }
         }
     }
+}
+
+/// Trim configured GitLab labels, reject blank or templated entries and drop
+/// case-insensitive duplicates while keeping the first spelling.
+fn normalize_labels(labels: &mut Vec<String>) -> Result<(), PlaybookParseError> {
+    let mut normalized: Vec<String> = Vec::with_capacity(labels.len());
+    for label in labels.drain(..) {
+        let label = label.trim();
+        if label.is_empty() {
+            return Err(PlaybookParseError::EmptyField {
+                field: "on.gitlab.mr.labels",
+            });
+        }
+        ensure_no_template("on.gitlab.mr.labels", label)?;
+        if !normalized
+            .iter()
+            .any(|existing| existing.to_lowercase() == label.to_lowercase())
+        {
+            normalized.push(label.to_owned());
+        }
+    }
+    *labels = normalized;
+    Ok(())
 }
 
 /// Normalize a cron expression to the 6/7-field form the `cron` crate expects.
@@ -644,6 +677,7 @@ echo "deploying $EVENT_KEY from $EVENT_SOURCE_BRANCH"
                 state,
                 match_persona,
                 conditions,
+                labels,
                 lookback_window,
             } => {
                 assert_eq!(group, "my-org/backend");
@@ -657,10 +691,93 @@ echo "deploying $EVENT_KEY from $EVENT_SOURCE_BRANCH"
                         GitlabMrCondition::MergeConflict
                     ]
                 );
+                assert!(labels.is_empty());
                 assert_eq!(lookback_window.map(DurationSpec::as_secs), Some(7_200));
             }
             other => panic!("unexpected trigger: {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_and_normalizes_gitlab_labels() {
+        let markdown = r#"---
+name: review-mr
+runner: opencode
+on:
+  - source: gitlab.mr
+    group: $GITLAB_GROUP
+    state: opened
+    labels:
+      - "  ruche::review  "
+      - Backend
+      - "backend"
+      - " ruche::review "
+---
+Review {{event.title}}.
+"#;
+        let playbook = parse(markdown);
+        match &playbook.triggers()[0] {
+            TriggerSpec::GitlabMr { labels, .. } => {
+                assert_eq!(labels, &["ruche::review", "Backend"]);
+            }
+            other => panic!("unexpected trigger: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn omitted_gitlab_labels_default_to_empty() {
+        let playbook = parse(MAINTAIN_MR);
+        match &playbook.triggers()[0] {
+            TriggerSpec::GitlabMr { labels, .. } => assert!(labels.is_empty()),
+            other => panic!("unexpected trigger: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_blank_gitlab_labels() {
+        for labels in [r#"["  "]"#, r#"["ruche::review", " "]"#] {
+            let markdown = format!(
+                r#"---
+name: review-mr
+runner: opencode
+on:
+  - source: gitlab.mr
+    group: group/project
+    state: opened
+    labels: {labels}
+---
+Review the change.
+"#
+            );
+            assert_eq!(
+                Playbook::parse(&markdown).unwrap_err(),
+                PlaybookParseError::EmptyField {
+                    field: "on.gitlab.mr.labels"
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_templates_in_gitlab_labels() {
+        let markdown = r#"---
+name: review-mr
+runner: opencode
+on:
+  - source: gitlab.mr
+    group: group/project
+    state: opened
+    labels:
+      - "ruche::{{persona}}"
+---
+Review {{event.title}}.
+"#;
+        assert_eq!(
+            Playbook::parse(markdown).unwrap_err(),
+            PlaybookParseError::TemplateForbidden {
+                field: "on.gitlab.mr.labels"
+            }
+        );
     }
 
     #[test]
@@ -1325,6 +1442,29 @@ echo tick
         }
     }
 
+    fn find_property<'a>(
+        value: &'a serde_json::Value,
+        property: &str,
+    ) -> Option<&'a serde_json::Value> {
+        match value {
+            serde_json::Value::Object(map) => {
+                if let Some(found) = map
+                    .get("properties")
+                    .and_then(serde_json::Value::as_object)
+                    .and_then(|properties| properties.get(property))
+                {
+                    return Some(found);
+                }
+                map.values()
+                    .find_map(|value| find_property(value, property))
+            }
+            serde_json::Value::Array(values) => values
+                .iter()
+                .find_map(|value| find_property(value, property)),
+            _ => None,
+        }
+    }
+
     #[test]
     fn schema_is_json_serializable() {
         let schema = Playbook::json_schema();
@@ -1332,5 +1472,12 @@ echo tick
         assert!(json.get("properties").is_some());
         assert!(json["properties"].get("on").is_some());
         assert!(json["properties"].get("max_attempts").is_some());
+        let labels = find_property(&json, "labels").expect("schema must expose the label filter");
+        assert_eq!(labels["type"], "array");
+        assert!(
+            labels["description"]
+                .as_str()
+                .is_some_and(|description| description.contains("case-insensitively"))
+        );
     }
 }
