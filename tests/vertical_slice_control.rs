@@ -324,7 +324,7 @@ fn manual_run_cancel_and_reload_form_one_vertical_slice() {
         if let Ok(run) = client.get_run(&ruche::domain::RunId::new(&started.id).unwrap())
             && run.state == "succeeded"
         {
-            assert_eq!(run.summary.as_deref(), Some("manual jira:SAM-77"));
+            assert_eq!(run.summary.as_deref(), Some("manual SAM-77"));
             break;
         }
         assert!(Instant::now() < deadline, "the manual Run did not succeed");

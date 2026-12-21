@@ -72,11 +72,23 @@ limits:
 #   model: anthropic/claude-sonnet-4-5
 #   # Default primary agent (written to OpenCode's `default_agent`).
 #   agent: build
-#   # Permission profile: an object/action for OpenCode's `permission` shape,
-#   # or a rule array written as `permissions` for the v2 schema.
+#   # Run OpenCode with `--standalone` so it uses a private process instead of
+#   # attaching to a shared background process. Defaults to true; set false
+#   # only for an OpenCode version that does not support the flag.
+#   standalone: true
+#   # Permission profile. An OpenCode v2 rule array is written as `permissions`
+#   # and evaluated in order; each rule names an action, resource and effect:
 #   permission:
-#     edit: deny
-#     bash: ask
+#     - action: edit
+#       resource: "*"
+#       effect: deny
+#     - action: bash
+#       resource: "git *"
+#       effect: allow
+#   # The legacy action/object form is written as `permission` instead:
+#   # permission:
+#   #   edit: deny
+#   #   bash: ask
 #   # Harness children also get a curated environment. Platform essentials are
 #   # always present; secrets such as ANTHROPIC_API_KEY require explicit
 #   # allowlisting here and are never inherited by default.

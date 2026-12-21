@@ -103,8 +103,8 @@ impl ShellPort for ShellRunner {
             command.cancel.stop_reason() == Some(StopReason::HumanCancel)
         }) {
             Ok(WaitOutcome::Exited(status)) => {
-                let stdout = process.stdout();
-                let stderr = process.stderr();
+                let stdout = process.stdout_tail(transcript::MAX_SPOOL_TAIL_BYTES);
+                let stderr = process.stderr_tail(transcript::MAX_SPOOL_TAIL_BYTES);
                 let status_text = exit_status_text(status);
                 let _ = transcript::record_step(
                     workspace,
@@ -117,27 +117,25 @@ impl ShellPort for ShellRunner {
                 Ok(outcome(status, stdout, stderr))
             }
             Ok(WaitOutcome::TimedOut) => {
-                let stdout = process.stdout();
-                let stderr = process.stderr();
+                let stdout = process.stdout_tail(transcript::MAX_SPOOL_TAIL_BYTES);
+                let stderr = process.stderr_tail(transcript::MAX_SPOOL_TAIL_BYTES);
                 let _ =
                     transcript::record_step(workspace, RUNNER_SHELL, &stdout, &stderr, "timed out");
                 process.remove_spools();
                 Ok(ShellOutcome::TimedOut)
             }
             Ok(WaitOutcome::Cancelled) => {
-                let stdout = process.stdout();
-                let stderr = process.stderr();
+                let stdout = process.stdout_tail(transcript::MAX_SPOOL_TAIL_BYTES);
+                let stderr = process.stderr_tail(transcript::MAX_SPOOL_TAIL_BYTES);
                 let _ =
                     transcript::record_step(workspace, RUNNER_SHELL, &stdout, &stderr, "cancelled");
                 process.remove_spools();
-                Err(ShellError::Execution(
-                    "the shell command was cancelled".to_owned(),
-                ))
+                Ok(ShellOutcome::Cancelled)
             }
             Err(error) => {
                 process.stop();
-                let stdout = process.stdout();
-                let stderr = process.stderr();
+                let stdout = process.stdout_tail(transcript::MAX_SPOOL_TAIL_BYTES);
+                let stderr = process.stderr_tail(transcript::MAX_SPOOL_TAIL_BYTES);
                 let message = format!("cannot wait for the command: {error}");
                 let _ =
                     transcript::record_step(workspace, RUNNER_SHELL, &stdout, &stderr, &message);
@@ -466,7 +464,7 @@ mod tests {
         });
         let started = Instant::now();
 
-        let error = runner
+        let outcome = runner
             .run(ShellCommand {
                 run: run_id(),
                 workspace: &workspace,
@@ -477,19 +475,86 @@ mod tests {
                 timeout: DurationSpec::from_secs(10),
                 cancel: &cancel,
             })
-            .unwrap_err();
+            .unwrap();
         cancelling.join().unwrap();
 
-        assert!(matches!(error, ShellError::Execution(_)));
+        assert_eq!(outcome, ShellOutcome::Cancelled);
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "human cancellation waited {:?} for the shell",
             started.elapsed()
         );
+        assert!(!workspace.path().join(STDOUT_FILE).exists());
+        assert!(!workspace.path().join(STDERR_FILE).exists());
         let reading = transcript::read(workspace.path()).unwrap();
         assert!(reading.entries.iter().any(|entry| {
             entry.stream == transcript::STREAM_STATUS && entry.text == "cancelled"
         }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_chatty_command_outcome_is_bounded_and_keeps_its_tail() {
+        let temp = TempDir::new();
+        let (mut runner, workspace) = runner(&temp);
+        let env = env();
+        let script = "i=0; while [ \"$i\" -lt 2000 ]; do \
+            printf 'out-%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' \"$i\"; \
+            i=$((i + 1)); done; printf 'OUT-TAIL\\n'";
+
+        let outcome = runner.run(command(&workspace, &env, script)).unwrap();
+
+        let ShellOutcome::Success { stdout } = outcome else {
+            panic!("expected success, got {outcome:?}");
+        };
+        assert!(
+            stdout.len() <= transcript::MAX_SPOOL_TAIL_BYTES,
+            "outcome grew to {} bytes",
+            stdout.len()
+        );
+        assert!(stdout.ends_with("OUT-TAIL\n"), "{stdout:?}");
+        let reading = transcript::read(workspace.path()).unwrap();
+        let entry = reading
+            .entries
+            .iter()
+            .find(|entry| entry.stream == transcript::STREAM_STDOUT)
+            .expect("stdout entry");
+        assert!(entry.truncated);
+        assert_eq!(entry.text.len(), transcript::MAX_ENTRY_BYTES);
+        assert!(entry.text.ends_with("OUT-TAIL\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_chatty_failing_command_bounds_stderr_and_keeps_its_tail() {
+        let temp = TempDir::new();
+        let (mut runner, workspace) = runner(&temp);
+        let env = env();
+        let script = "i=0; while [ \"$i\" -lt 2000 ]; do \
+            printf 'err-%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' \"$i\" >&2; \
+            i=$((i + 1)); done; printf 'ERR-TAIL\\n' >&2; exit 3";
+
+        let outcome = runner.run(command(&workspace, &env, script)).unwrap();
+
+        let ShellOutcome::Failed { exit_code, stderr } = outcome else {
+            panic!("expected failure, got {outcome:?}");
+        };
+        assert_eq!(exit_code, Some(3));
+        assert!(
+            stderr.len() <= transcript::MAX_SPOOL_TAIL_BYTES,
+            "stderr grew to {} bytes",
+            stderr.len()
+        );
+        assert!(stderr.ends_with("ERR-TAIL\n"), "{stderr:?}");
+        let reading = transcript::read(workspace.path()).unwrap();
+        let entry = reading
+            .entries
+            .iter()
+            .find(|entry| entry.stream == transcript::STREAM_STDERR)
+            .expect("stderr entry");
+        assert!(entry.truncated);
+        assert_eq!(entry.text.len(), transcript::MAX_ENTRY_BYTES);
+        assert!(entry.text.ends_with("ERR-TAIL\n"));
     }
 
     #[cfg(target_os = "linux")]

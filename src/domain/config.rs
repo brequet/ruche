@@ -113,6 +113,12 @@ impl Config {
         for repo in &mut file.repos {
             repo.path = env::resolve(&repo.path, &lookup)?;
         }
+        if let Some(model) = &file.harness.model {
+            file.harness.model = Some(env::resolve(model, &lookup)?);
+        }
+        if let Some(agent) = &file.harness.agent {
+            file.harness.agent = Some(env::resolve(agent, &lookup)?);
+        }
         validate(&file)?;
         Ok(Self { file })
     }
@@ -294,7 +300,10 @@ impl RepoEntry {
 /// Any of `model`, `agent` or `permission` marks the section as configured;
 /// Ruche then writes `opencode.json` into the Run's Workspace only when the
 /// template did not already provide one. An existing file always wins.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, JsonSchema)]
+/// `standalone` is not written to `opencode.json`: it selects whether the
+/// Harness command runs with `--standalone`, isolated from any shared
+/// background process.
+#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HarnessConfig {
     /// Default OpenCode model in `provider/model` form.
@@ -310,6 +319,23 @@ pub struct HarnessConfig {
     /// platform essentials.
     #[serde(default)]
     env_passthrough: Vec<String>,
+    /// Run OpenCode with `--standalone`, isolated from a shared background
+    /// process.
+    #[serde(default = "default_standalone")]
+    #[schemars(default = "default_standalone")]
+    standalone: bool,
+}
+
+impl Default for HarnessConfig {
+    fn default() -> Self {
+        Self {
+            model: None,
+            agent: None,
+            permission: None,
+            env_passthrough: Vec::new(),
+            standalone: default_standalone(),
+        }
+    }
 }
 
 impl HarnessConfig {
@@ -331,6 +357,11 @@ impl HarnessConfig {
     /// Environment variables explicitly allowlisted for Harness runs.
     pub fn env_passthrough(&self) -> &[String] {
         &self.env_passthrough
+    }
+
+    /// Whether the Harness command runs with `--standalone`.
+    pub fn standalone(&self) -> bool {
+        self.standalone
     }
 
     /// Whether any OpenCode setting is present, so `opencode.json` is needed.
@@ -448,9 +479,11 @@ fn validate(file: &ConfigFile) -> Result<(), ConfigParseError> {
 fn validate_harness(harness: &HarnessConfig) -> Result<(), ConfigParseError> {
     if let Some(model) = &harness.model {
         ensure_non_empty("harness.model", model)?;
+        env::validate(model)?;
     }
     if let Some(agent) = &harness.agent {
         ensure_non_empty("harness.agent", agent)?;
+        env::validate(agent)?;
     }
     if let Some(permission) = &harness.permission {
         match permission {
@@ -513,6 +546,10 @@ fn default_max_runs_per_resource() -> u32 {
 
 fn default_shell() -> String {
     DEFAULT_SHELL.to_owned()
+}
+
+fn default_standalone() -> bool {
+    true
 }
 
 fn default_timeout_opencode() -> DurationSpec {
@@ -696,6 +733,7 @@ limits:
         assert_eq!(config.harness().agent(), None);
         assert_eq!(config.harness().permission(), None);
         assert!(config.harness().env_passthrough().is_empty());
+        assert!(config.harness().standalone());
         assert!(!config.harness().has_overrides());
     }
 
@@ -751,6 +789,108 @@ harness:
             config.harness().permission(),
             Some(&serde_json::json!("allow"))
         );
+    }
+
+    #[test]
+    fn parses_the_standalone_harness_setting() {
+        let default = Config::parse("identity:\n  persona: bot\n").unwrap();
+        assert!(default.harness().standalone());
+        assert!(!default.harness().has_overrides());
+
+        let disabled =
+            Config::parse("identity:\n  persona: bot\nharness:\n  standalone: false\n").unwrap();
+        assert!(!disabled.harness().standalone());
+        assert!(!disabled.harness().has_overrides());
+
+        let enabled =
+            Config::parse("identity:\n  persona: bot\nharness:\n  standalone: true\n").unwrap();
+        assert!(enabled.harness().standalone());
+    }
+
+    #[test]
+    fn validates_and_resolves_harness_model_and_agent_environment_references() {
+        let yaml = r#"identity:
+  persona: bot
+harness:
+  model: $HARNESS_MODEL
+  agent: ${HARNESS_AGENT:-build}
+"#;
+        let config = Config::parse(yaml).unwrap();
+        assert_eq!(config.harness().model(), Some("$HARNESS_MODEL"));
+        assert_eq!(config.harness().agent(), Some("${HARNESS_AGENT:-build}"));
+
+        let resolved = config
+            .resolve_env(lookup(&[("HARNESS_MODEL", "anthropic/claude-sonnet-4-5")]))
+            .unwrap();
+        assert_eq!(
+            resolved.harness().model(),
+            Some("anthropic/claude-sonnet-4-5")
+        );
+        assert_eq!(resolved.harness().agent(), Some("build"));
+
+        let explicit = config
+            .resolve_env(lookup(&[
+                ("HARNESS_MODEL", "opencode/test"),
+                ("HARNESS_AGENT", "plan"),
+            ]))
+            .unwrap();
+        assert_eq!(explicit.harness().model(), Some("opencode/test"));
+        assert_eq!(explicit.harness().agent(), Some("plan"));
+    }
+
+    #[test]
+    fn rejects_invalid_harness_environment_references() {
+        for field in ["model", "agent"] {
+            let malformed =
+                format!("identity:\n  persona: bot\nharness:\n  {field}: \"${{UNCLOSED\"\n");
+            assert_eq!(
+                Config::parse(&malformed).unwrap_err(),
+                ConfigParseError::Env(EnvError::Unclosed),
+                "{field}"
+            );
+
+            let missing = Config::parse(&format!(
+                "identity:\n  persona: bot\nharness:\n  {field}: $MISSING\n"
+            ))
+            .unwrap();
+            assert_eq!(
+                missing.resolve_env(lookup(&[])).unwrap_err(),
+                ConfigParseError::Env(EnvError::MissingVariable {
+                    name: "MISSING".to_owned()
+                }),
+                "{field}"
+            );
+
+            let whitespace = Config::parse(&format!(
+                "identity:\n  persona: bot\nharness:\n  {field}: $VALUE\n"
+            ))
+            .unwrap();
+            assert_eq!(
+                whitespace
+                    .resolve_env(lookup(&[("VALUE", "   ")]))
+                    .unwrap_err(),
+                ConfigParseError::EmptyField {
+                    field: if field == "model" {
+                        "harness.model"
+                    } else {
+                        "harness.agent"
+                    }
+                },
+                "{field}"
+            );
+
+            let resolved_malformed = Config::parse(&format!(
+                "identity:\n  persona: bot\nharness:\n  {field}: $VALUE\n"
+            ))
+            .unwrap();
+            assert_eq!(
+                resolved_malformed
+                    .resolve_env(lookup(&[("VALUE", "${UNCLOSED")]))
+                    .unwrap_err(),
+                ConfigParseError::Env(EnvError::Unclosed),
+                "{field}"
+            );
+        }
     }
 
     #[test]
@@ -1130,5 +1270,7 @@ sources:
         assert!(harness.get("agent").is_some());
         assert!(harness.get("permission").is_some());
         assert!(harness.get("env_passthrough").is_some());
+        assert_eq!(harness["standalone"]["type"], "boolean");
+        assert_eq!(harness["standalone"]["default"], true);
     }
 }

@@ -250,29 +250,37 @@ impl Process {
         self.remove_spools();
     }
 
-    /// Everything the process has written to standard output so far.
-    pub(crate) fn stdout(&self) -> String {
-        read_text(&self.stdout)
+    /// Where standard output is spooled inside the Workspace.
+    pub(crate) fn stdout_path(&self) -> &Path {
+        &self.stdout
     }
 
-    /// Everything the process has written to standard error so far.
-    pub(crate) fn stderr(&self) -> String {
-        read_text(&self.stderr)
+    /// The last `limit` bytes the process wrote to standard output, decoded.
+    pub(crate) fn stdout_tail(&self, limit: usize) -> String {
+        read_tail(&self.stdout, limit)
     }
 
-    /// Append standard-output bytes written since `offset` to `buffer`.
-    pub(crate) fn read_stdout_growth(
+    /// The last `limit` bytes the process wrote to standard error, decoded.
+    pub(crate) fn stderr_tail(&self, limit: usize) -> String {
+        read_tail(&self.stderr, limit)
+    }
+
+    /// Read at most `limit` bytes of standard output written since `offset`.
+    ///
+    /// The bytes replace `buffer` instead of accumulating, so a caller
+    /// scanning a chatty child never holds more than one bounded chunk.
+    pub(crate) fn read_stdout_chunk(
         &self,
         offset: &mut u64,
-        buffer: &mut String,
-    ) -> io::Result<()> {
+        limit: usize,
+        buffer: &mut Vec<u8>,
+    ) -> io::Result<usize> {
         let mut file = File::open(&self.stdout)?;
         file.seek(SeekFrom::Start(*offset))?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        *offset += bytes.len() as u64;
-        buffer.push_str(&String::from_utf8_lossy(&bytes));
-        Ok(())
+        buffer.clear();
+        let read = file.by_ref().take(limit as u64).read_to_end(buffer)?;
+        *offset += read as u64;
+        Ok(read)
     }
 
     /// Remove the standard output and error spools.
@@ -282,16 +290,85 @@ impl Process {
     }
 }
 
-fn read_text(path: &Path) -> String {
-    match fs::read(path) {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-        Err(_) => String::new(),
+/// Read at most the last `limit` bytes of `path`, decoded lossily.
+///
+/// A missing or unreadable file reads as empty. When the tail starts inside a
+/// UTF-8 character, the leading continuation bytes are dropped so the result
+/// stays bounded and starts on a character boundary.
+fn read_tail(path: &Path, limit: usize) -> String {
+    let Ok(mut file) = File::open(path) else {
+        return String::new();
+    };
+    let Ok(metadata) = file.metadata() else {
+        return String::new();
+    };
+    let start = metadata.len().saturating_sub(limit as u64);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
     }
+    let mut bytes = Vec::new();
+    if file
+        .by_ref()
+        .take(limit as u64)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return String::new();
+    }
+    let skip = if start == 0 {
+        0
+    } else {
+        bytes
+            .iter()
+            .position(|byte| (byte & 0b1100_0000) != 0b1000_0000)
+            .unwrap_or(bytes.len())
+    };
+    String::from_utf8_lossy(&bytes[skip..]).into_owned()
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
     use super::*;
+
+    static NEXT_SPOOL: AtomicU32 = AtomicU32::new(0);
+
+    fn temp_spool(bytes: &[u8]) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "ruche-spool-{}-{}.tmp",
+            std::process::id(),
+            NEXT_SPOOL.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_bounded_tail_keeps_small_output_exact() {
+        let path = temp_spool(b"hello\n");
+        assert_eq!(read_tail(&path, 8 * 1024), "hello\n");
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_bounded_tail_stays_bounded_and_skips_a_split_utf8_character() {
+        let mut bytes = vec![b'a'];
+        bytes.extend("é".repeat(10).as_bytes());
+        let path = temp_spool(&bytes);
+
+        let tail = read_tail(&path, 9);
+        assert_eq!(tail, "é".repeat(4));
+        assert!(tail.len() <= 9);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_bounded_tail_decodes_invalid_utf8_lossily() {
+        let path = temp_spool(b"ok\xff\xfeend");
+        assert_eq!(read_tail(&path, 64), "ok\u{fffd}\u{fffd}end");
+        let _ = fs::remove_file(path);
+    }
 
     #[test]
     fn an_overflowing_timeout_falls_back_to_a_far_future_deadline() {

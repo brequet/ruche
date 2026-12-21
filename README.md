@@ -124,9 +124,9 @@ in-flight Harness Run is recorded as `Interrupted`.
 | `ruche validate <paths...>` | Check Playbook files and `config.yaml` offline; exits non-zero on failure. |
 | `ruche preview [--config config.yaml] [--state-dir .ruche] [--show-prompt] <playbooks...>` | Poll Sources once and print each Candidate's decision read-only, without starting Runs or writing `.ruche/`. Reads live history when a reachable Daemon owns the same state directory, otherwise reads the selected directory offline. |
 | `ruche serve [--config config.yaml] [--playbooks playbooks] [--state-dir .ruche] [--port 7420]` | Start the Daemon: poll Sources, run Playbooks and serve the loopback HTTP API. |
-| `ruche link [--from <FROM>] <RESOURCE_KEY> <RESOURCE_KEY>` | Record a Correlation between two ResourceKeys. With `--from` or `$RUCHE_RESOURCE_KEY`, only the linked key is positional. |
-| `ruche runs [--resource <RESOURCE_KEY>] [--playbook <NAME>]` | List Runs stored by the Daemon. |
-| `ruche run-summary <RUN_ID>` | Print one Run in detail, including its Harness session and usage. |
+| `ruche link [--from <FROM>] [--json] <RESOURCE_KEY> <RESOURCE_KEY>` | Record a Correlation between two ResourceKeys. With `--from` or `$RUCHE_RESOURCE_KEY`, only the linked key is positional. |
+| `ruche runs [--resource <RESOURCE_KEY>] [--playbook <NAME>] [--json]` | List Runs stored by the Daemon. |
+| `ruche run-summary [--json] [--transcript] <RUN_ID>` | Print one Run in detail, including its Harness session and usage; `--transcript` adds the bounded Run transcript. |
 | `ruche run <PLAYBOOK> --resource <RESOURCE_KEY> [--json]` | Start a Run of one Playbook against one ResourceKey on demand. |
 | `ruche cancel <RUN_ID> [--json]` | Cancel an active Run; it ends `Cancelled` and is not retried. |
 | `ruche reload [--json]` | Re-read and validate Playbooks from the Daemon's Playbooks directory. |

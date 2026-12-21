@@ -71,10 +71,15 @@ supports for those reads and prefer a dedicated bot account.
 
 The Daemon binds its HTTP API to `127.0.0.1` only (port 7420 by default, changed
 with `--port`). The API has no authentication or authorization layer. Its
-endpoints read Runs, trigger audits, state and schema, and `POST
-/api/correlations` records a Correlation. Any process or local user that can
-reach the loopback port can call it. Do not port-forward, proxy or expose the
-port; run the Daemon on a host and account you trust.
+endpoints read Runs, trigger audits, state, schema, bounded Run transcripts
+(`GET /api/runs/:id/transcript`) and Correlations (`GET /api/correlations`),
+and they also change local state: `POST /api/playbooks/:name/run` starts a Run
+of a loaded Playbook (running its Hooks, Runner body or Harness),
+`POST /api/runs/:id/cancel` cancels an active Run, `POST /api/reload` re-reads
+the Playbooks directory, and `POST /api/correlations` records a Correlation.
+Any process or local user that can reach the loopback port can call these
+endpoints, including starting local Playbook execution. Do not port-forward,
+proxy or expose the port; run the Daemon on a host and account you trust.
 
 ### Secrets by reference, never logged
 

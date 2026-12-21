@@ -23,6 +23,12 @@ pub(crate) const TRANSCRIPT_FILE: &str = ".ruche.transcript.jsonl";
 /// Maximum bytes of text kept from one stream entry; longer text keeps its tail.
 pub(crate) const MAX_ENTRY_BYTES: usize = 8 * 1024;
 
+/// Maximum bytes read from the tail of a spool for outcomes and transcripts.
+///
+/// A few bytes more than [`MAX_ENTRY_BYTES`] so a UTF-8 boundary trim cannot
+/// shrink a large read below the transcript cap and truncation stays visible.
+pub(crate) const MAX_SPOOL_TAIL_BYTES: usize = MAX_ENTRY_BYTES + 4;
+
 /// Maximum bytes of the serialized transcript artifact.
 pub(crate) const MAX_TRANSCRIPT_BYTES: usize = 256 * 1024;
 
