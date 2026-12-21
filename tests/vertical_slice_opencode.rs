@@ -102,6 +102,19 @@ timeout: 2s
 # Implement {{event.key}}
 "#;
 
+const SESSION_REUSE_PLAYBOOK: &str = r#"---
+name: maintain-session
+runner: opencode
+on:
+  - source: jira
+    jql: "project = SAM"
+max_attempts: 2
+timeout: 5s
+session_reuse: true
+---
+# Continue {{event.key}}
+"#;
+
 /// The happy-path Harness: proves its environment and template, links through
 /// the live Daemon, then reports a summary, tokens and cost.
 const SUCCESS_MOCK: &str = r#"#!/bin/sh
@@ -129,6 +142,15 @@ set -eu
 printf '%s\n' '{"type":"step_start","timestamp":1,"sessionID":"ses_mock_slow","part":{"type":"step-start"}}'
 printf '%s\n' '{"type":"step_finish","timestamp":2,"sessionID":"ses_mock_slow","part":{"type":"step-finish","reason":"stop","tokens":{"total":400,"input":300,"output":100,"reasoning":0,"cache":{"read":0,"write":0}},"cost":0.0013}}'
 sleep 5
+"#;
+
+/// Records its arguments and reports a stable session id for reuse checks.
+const SESSION_MOCK: &str = r#"#!/bin/sh
+set -eu
+printf '%s\n' "$@" > args.txt
+cat > prompt.txt
+printf '%s\n' '{"type":"step_start","timestamp":1,"sessionID":"ses_mock_prev","part":{"type":"step-start"}}'
+printf '%s\n' '{"type":"text","timestamp":2,"sessionID":"ses_mock_prev","part":{"type":"text","text":"session work"}}'
 "#;
 
 struct TempDir {
@@ -242,6 +264,10 @@ impl Clock for FakeClock {
 }
 
 fn jira_candidate() -> Candidate {
+    jira_candidate_with("fp-1")
+}
+
+fn jira_candidate_with(fingerprint: &str) -> Candidate {
     let mut payload = BTreeMap::new();
     payload.insert("key".to_owned(), "SAM-123".to_owned());
     payload.insert("title".to_owned(), "Fix login [SAM-123]".to_owned());
@@ -251,7 +277,7 @@ fn jira_candidate() -> Candidate {
     );
     Candidate::new(
         ResourceKey::jira("SAM-123").unwrap(),
-        StateFingerprint::new("fp-1").unwrap(),
+        StateFingerprint::new(fingerprint).unwrap(),
         vec!["status_changed".to_owned()],
         payload,
         HYDRATED.to_owned(),
@@ -292,12 +318,20 @@ fn index_of(haystack: &str, needle: &str) -> usize {
 }
 
 fn cycle(fixture: &Fixture, execution: &mut OpenCodeAdapter, run_id: &str) -> CycleOutcome {
+    cycle_with_candidate(fixture, execution, run_id, jira_candidate())
+}
+
+fn cycle_with_candidate(
+    fixture: &Fixture,
+    execution: &mut OpenCodeAdapter,
+    run_id: &str,
+    candidate: Candidate,
+) -> CycleOutcome {
     let playbook = fixture.playbook();
     let config = fixture.daemon.config().clone();
     let mut store = fixture.daemon.store();
     let mut shell = ShellRunner::under(&fixture.state_dir());
     let base_url = fixture.daemon.base_url().to_owned();
-    let candidate = jira_candidate();
     let clock = FakeClock::advancing(1_000, 50);
     let cancel = CancellationToken::new();
 
@@ -496,6 +530,72 @@ fn an_opencode_playbook_runs_end_to_end_and_reports_usage() {
     let audits = client.list_audits(Some("implement-ticket")).unwrap();
     assert_eq!(audits.len(), 1);
     assert_eq!(audits[0].run_id.as_deref(), Some("run-1"));
+}
+
+#[test]
+fn session_reuse_starts_fresh_then_passes_the_previous_session() {
+    let fixture = Fixture::new(SESSION_REUSE_PLAYBOOK);
+    let mut execution = fixture.execution(SESSION_MOCK);
+
+    let first = cycle_with_candidate(
+        &fixture,
+        &mut execution,
+        "run-1",
+        jira_candidate_with("fp-1"),
+    );
+    let CycleOutcome::Finished(first_run) = first else {
+        panic!("expected the first cycle to finish, got {first:?}");
+    };
+    assert_eq!(first_run.harness_session_id(), Some("ses_mock_prev"));
+    let first_args = fs::read_to_string(fixture.state_dir().join("runs/run-1/args.txt")).unwrap();
+    assert_eq!(
+        first_args.lines().collect::<Vec<_>>(),
+        ["run", "--standalone", "--format", "json"]
+    );
+
+    let second = cycle_with_candidate(
+        &fixture,
+        &mut execution,
+        "run-2",
+        jira_candidate_with("fp-2"),
+    );
+    assert!(
+        matches!(&second, CycleOutcome::Finished(run) if matches!(run.state(), RunState::Succeeded { .. })),
+        "unexpected second cycle: {second:?}"
+    );
+    let second_args = fs::read_to_string(fixture.state_dir().join("runs/run-2/args.txt")).unwrap();
+    assert_eq!(
+        second_args.lines().collect::<Vec<_>>(),
+        [
+            "run",
+            "--standalone",
+            "--format",
+            "json",
+            "--session",
+            "ses_mock_prev"
+        ]
+    );
+}
+
+#[test]
+fn session_reuse_false_never_passes_a_session_flag() {
+    let fixture = Fixture::new(PLAYBOOK);
+    let mut execution = fixture.execution(SUCCESS_MOCK);
+
+    let first = cycle(&fixture, &mut execution, "run-1");
+    assert!(matches!(first, CycleOutcome::Finished(_)));
+    let second = cycle_with_candidate(
+        &fixture,
+        &mut execution,
+        "run-2",
+        jira_candidate_with("fp-2"),
+    );
+    assert!(matches!(second, CycleOutcome::Finished(_)));
+    let args = fs::read_to_string(fixture.state_dir().join("runs/run-2/args.txt")).unwrap();
+    assert_eq!(
+        args.lines().collect::<Vec<_>>(),
+        ["run", "--standalone", "--format", "json"]
+    );
 }
 
 #[test]

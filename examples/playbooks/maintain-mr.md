@@ -13,6 +13,7 @@ on:
 max_attempts: 3
 cooldown: 5m
 timeout: 45m
+session_reuse: true
 ---
 # Maintain {{event.key}}
 

@@ -9,6 +9,7 @@ on:
 max_attempts: 2
 cooldown: 10m
 timeout: 45m
+session_reuse: false
 ---
 # Review {{event.key}}
 

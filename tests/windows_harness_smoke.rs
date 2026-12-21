@@ -94,6 +94,7 @@ fn request<'a>(
         run: run_id(),
         workspace,
         prompt: "windows smoke",
+        resume_session_id: None,
         env: env(),
         env_passthrough: &[],
         harness: harness(),
