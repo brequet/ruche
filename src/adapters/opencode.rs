@@ -31,6 +31,7 @@ use crate::app::{
 use crate::domain::{HarnessConfig, RunId};
 
 use super::subprocess::{POLL_INTERVAL, Process, WaitOutcome, configure_child_env, deadline_after};
+use super::transcript::{self, RUNNER_OPENCODE};
 
 /// Where a Harness' standard output is spooled inside its Workspace.
 const STDOUT_FILE: &str = ".ruche.opencode.stdout";
@@ -77,6 +78,7 @@ impl OpenCodeAdapter {
     fn register(
         &mut self,
         run: &RunId,
+        workspace: &Path,
         session_id: String,
         mut process: Process,
         deadline: Instant,
@@ -85,7 +87,8 @@ impl OpenCodeAdapter {
         let handle = match ExecutionHandle::new(run.clone(), session_id) {
             Ok(handle) => handle,
             Err(error) => {
-                process.shutdown();
+                let status = format!("cannot register the harness handle: {error}");
+                record_and_stop(workspace, &mut process, &status);
                 return Err(error);
             }
         };
@@ -94,6 +97,7 @@ impl OpenCodeAdapter {
             run.clone(),
             Running {
                 process,
+                workspace: workspace.to_path_buf(),
                 deadline,
                 cancelled: false,
                 cancel,
@@ -106,7 +110,12 @@ impl OpenCodeAdapter {
 impl Drop for OpenCodeAdapter {
     fn drop(&mut self) {
         for mut running in std::mem::take(&mut self.running).into_values() {
-            running.process.shutdown();
+            let status = if running.cancelled {
+                "cancelled when the adapter was dropped"
+            } else {
+                "stopped when the adapter was dropped"
+            };
+            record_and_stop(&running.workspace, &mut running.process, status);
         }
     }
 }
@@ -114,10 +123,15 @@ impl Drop for OpenCodeAdapter {
 impl ExecutionPort for OpenCodeAdapter {
     fn start(&mut self, request: ExecutionRequest<'_>) -> Result<ExecutionHandle, ExecutionError> {
         // The spools are truncated before the new process starts, so retire a
-        // previous execution (usually a retained cancelled one) first: shutting
-        // it down afterwards would remove the new execution's spools.
+        // previous Harness (usually a retained cancelled one) first: shutting it
+        // down afterwards would remove the new Harness' spools.
         if let Some(mut previous) = self.running.remove(request.run) {
-            previous.process.shutdown();
+            let status = if previous.cancelled {
+                "cancelled when a new harness start replaced it"
+            } else {
+                "stopped when a new harness start replaced it"
+            };
+            record_and_stop(&previous.workspace, &mut previous.process, status);
         }
 
         let workspace = request.workspace.path();
@@ -129,25 +143,53 @@ impl ExecutionPort for OpenCodeAdapter {
         let deadline = deadline_after(started, timeout);
         let cancel = request.cancel.clone();
         if cancel.is_cancelled() {
+            let _ = transcript::record_step(
+                workspace,
+                RUNNER_OPENCODE,
+                "",
+                "",
+                "cancelled before the harness started",
+            );
             return Err(ExecutionError::Cancelled);
         }
 
         let prompt_path = workspace.join(PROMPT_FILE);
-        fs::write(&prompt_path, request.prompt)
-            .map_err(|error| start_error("cannot write the harness prompt", &error))?;
-        write_opencode_config(workspace, request.harness)
-            .map_err(|error| start_error("cannot write the harness configuration", &error))?;
-        let prompt_file = File::open(&prompt_path)
-            .map_err(|error| start_error("cannot open the harness prompt", &error))?;
+        if let Err(error) = fs::write(&prompt_path, request.prompt) {
+            let status = format!("cannot write the harness prompt: {error}");
+            let _ = transcript::record_step(workspace, RUNNER_OPENCODE, "", "", &status);
+            return Err(start_error("cannot write the harness prompt", &error));
+        }
+        if let Err(error) = write_opencode_config(workspace, request.harness) {
+            let status = format!("cannot write the harness configuration: {error}");
+            let _ = transcript::record_step(workspace, RUNNER_OPENCODE, "", "", &status);
+            return Err(start_error(
+                "cannot write the harness configuration",
+                &error,
+            ));
+        }
+        let prompt_file = match File::open(&prompt_path) {
+            Ok(file) => file,
+            Err(error) => {
+                let status = format!("cannot open the harness prompt: {error}");
+                let _ = transcript::record_step(workspace, RUNNER_OPENCODE, "", "", &status);
+                return Err(start_error("cannot open the harness prompt", &error));
+            }
+        };
 
-        let mut process = Process::spawn_with_stdin(
+        let mut process = match Process::spawn_with_stdin(
             harness_command(&self.binary, request, workspace),
             workspace,
             STDOUT_FILE,
             STDERR_FILE,
             Stdio::from(prompt_file),
-        )
-        .map_err(|error| start_error("cannot start the harness", &error))?;
+        ) {
+            Ok(process) => process,
+            Err(error) => {
+                let status = format!("cannot start the harness: {error}");
+                let _ = transcript::record_step(workspace, RUNNER_OPENCODE, "", "", &status);
+                return Err(start_error("cannot start the harness", &error));
+            }
+        };
 
         let mut buffer = String::new();
         let mut offset = 0;
@@ -156,17 +198,29 @@ impl ExecutionPort for OpenCodeAdapter {
             // session leaves no handle to store: stop the process group and
             // report a cancellation the orchestrator can record cleanly.
             if cancel.is_cancelled() {
-                process.shutdown();
+                record_and_stop(
+                    workspace,
+                    &mut process,
+                    "cancelled before the harness named its session",
+                );
                 return Err(ExecutionError::Cancelled);
             }
 
             if let Err(error) = process.read_stdout_growth(&mut offset, &mut buffer) {
-                process.shutdown();
+                let status = format!("cannot read the harness output: {error}");
+                record_and_stop(workspace, &mut process, &status);
                 return Err(start_error("cannot read the harness output", &error));
             }
 
             if let Some(session_id) = session_id_in_complete_lines(&buffer) {
-                return self.register(request.run, session_id, process, deadline, cancel);
+                return self.register(
+                    request.run,
+                    workspace,
+                    session_id,
+                    process,
+                    deadline,
+                    cancel,
+                );
             }
 
             match process.try_wait() {
@@ -175,21 +229,41 @@ impl ExecutionPort for OpenCodeAdapter {
                     // between two polls; read everything before giving up.
                     let stdout_text = process.stdout();
                     if let Some(session_id) = session_id_in_lines(&stdout_text) {
-                        return self.register(request.run, session_id, process, deadline, cancel);
+                        return self.register(
+                            request.run,
+                            workspace,
+                            session_id,
+                            process,
+                            deadline,
+                            cancel,
+                        );
                     }
                     let stderr_text = process.stderr();
+                    let error = exit_without_session(status, &stdout_text, &stderr_text);
+                    let _ = transcript::record_step(
+                        workspace,
+                        RUNNER_OPENCODE,
+                        &stdout_text,
+                        &stderr_text,
+                        &error.to_string(),
+                    );
                     process.remove_spools();
-                    return Err(exit_without_session(status, &stdout_text, &stderr_text));
+                    return Err(error);
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    process.shutdown();
+                    let status = format!("cannot wait for the harness: {error}");
+                    record_and_stop(workspace, &mut process, &status);
                     return Err(start_error("cannot wait for the harness", &error));
                 }
             }
 
             if Instant::now() >= deadline {
-                process.shutdown();
+                record_and_stop(
+                    workspace,
+                    &mut process,
+                    "timed out before the harness named its session",
+                );
                 return Err(ExecutionError::TimedOut);
             }
             sleep(POLL_INTERVAL);
@@ -207,32 +281,38 @@ impl ExecutionPort for OpenCodeAdapter {
         {
             Ok(completion) => completion,
             Err(error) => {
-                running.process.shutdown();
-                return Err(ExecutionError::Transport(format!(
-                    "cannot wait for the harness: {error}"
-                )));
+                let status = format!("cannot wait for the harness: {error}");
+                record_and_stop(&running.workspace, &mut running.process, &status);
+                return Err(ExecutionError::Transport(status));
             }
         };
 
-        let report = parse_report(&running.process.stdout());
+        let stdout_text = running.process.stdout();
+        let stderr_text = running.process.stderr();
+        let report = parse_report(&stdout_text);
         // Only a cancellation observed while the process was still running may
         // rewrite its status. A token cancelled after a successful exit must
         // not turn the work into an interruption.
         let cancelled = running.cancelled || matches!(completion, WaitOutcome::Cancelled);
         let status = if cancelled {
-            // A cancellation is a request: the execution reports Cancelled
+            // A cancellation is a request: the Harness reports Cancelled
             // even if the killed process has a status of its own. The
             // orchestrator records the Run itself as Interrupted.
             ExecutionStatus::Cancelled
         } else {
             match completion {
                 WaitOutcome::TimedOut => ExecutionStatus::TimedOut,
-                WaitOutcome::Exited(status) => {
-                    exit_status(status, &running.process.stderr(), &report)
-                }
+                WaitOutcome::Exited(status) => exit_status(status, &stderr_text, &report),
                 WaitOutcome::Cancelled => ExecutionStatus::Cancelled,
             }
         };
+        let _ = transcript::record_step(
+            &running.workspace,
+            RUNNER_OPENCODE,
+            &stdout_text,
+            &stderr_text,
+            &describe_status(&status),
+        );
         running.process.remove_spools();
         let harness_session_id = report
             .session_id
@@ -253,7 +333,7 @@ impl ExecutionPort for OpenCodeAdapter {
         if running.cancelled {
             return Ok(());
         }
-        // An execution that already ended keeps its real status; cancelling it
+        // A Harness that already ended keeps its real status; cancelling it
         // afterwards must not rewrite that status to Cancelled.
         if matches!(running.process.try_wait(), Ok(Some(_))) {
             return Ok(());
@@ -267,11 +347,12 @@ impl ExecutionPort for OpenCodeAdapter {
     }
 }
 
-/// One Harness execution retained until `wait`, running or cancelled, with
-/// everything `wait` needs after it.
+/// One Harness retained until `wait`, running or cancelled, with everything
+/// `wait` needs after it.
 #[derive(Debug)]
 struct Running {
     process: Process,
+    workspace: PathBuf,
     deadline: Instant,
     cancelled: bool,
     /// The cycle's cancellation flag, observed while waiting.
@@ -594,6 +675,25 @@ fn start_error(context: &str, error: &io::Error) -> ExecutionError {
     ExecutionError::Start(format!("{context}: {error}"))
 }
 
+/// Stop a Harness, persist what its spools observed so far, then drop them.
+fn record_and_stop(workspace: &Path, process: &mut Process, status: &str) {
+    process.stop();
+    let stdout = process.stdout();
+    let stderr = process.stderr();
+    let _ = transcript::record_step(workspace, RUNNER_OPENCODE, &stdout, &stderr, status);
+    process.shutdown();
+}
+
+/// Describe a finished Harness status for the transcript.
+fn describe_status(status: &ExecutionStatus) -> String {
+    match status {
+        ExecutionStatus::Succeeded => "succeeded".to_owned(),
+        ExecutionStatus::Failed(message) => format!("failed: {message}"),
+        ExecutionStatus::TimedOut => "timed out".to_owned(),
+        ExecutionStatus::Cancelled => "cancelled".to_owned(),
+    }
+}
+
 #[cfg(test)]
 #[cfg(unix)]
 mod tests {
@@ -660,6 +760,20 @@ mod tests {
     /// The Workspace the orchestrator would pass in an `ExecutionRequest`.
     fn run_workspace(temp: &TempDir) -> Workspace {
         Workspace::under(&temp.path.join("runs"), run_id())
+    }
+
+    fn assert_transcript_has(workspace: &Workspace, stream: &str, needle: &str) {
+        let reading = transcript::read(workspace.path()).unwrap();
+        assert!(reading.exists, "no transcript was persisted");
+        assert!(
+            reading.entries.iter().any(|entry| {
+                entry.runner == transcript::RUNNER_OPENCODE
+                    && entry.stream == stream
+                    && entry.text.contains(needle)
+            }),
+            "transcript has no {stream} entry containing `{needle}`: {:?}",
+            reading.entries
+        );
     }
 
     fn env() -> BTreeMap<String, String> {
@@ -801,6 +915,17 @@ echo '{"type":"step_finish","part":{"tokens":{"total":100},"cost":0.5}}'
 
         assert!(!workspace.path().join(STDOUT_FILE).exists());
         assert!(!workspace.path().join(STDERR_FILE).exists());
+        assert_transcript_has(
+            &workspace,
+            transcript::STREAM_STDOUT,
+            "\"sessionID\":\"session-1\"",
+        );
+        assert_transcript_has(
+            &workspace,
+            transcript::STREAM_STDOUT,
+            "\"text\":\"  final answer  \"",
+        );
+        assert_transcript_has(&workspace, transcript::STREAM_STATUS, "succeeded");
     }
 
     #[test]
@@ -975,6 +1100,10 @@ exit 3
         assert_eq!(outcome.cost, Some(0.5));
         assert!(!workspace.path().join(STDOUT_FILE).exists());
         assert!(!workspace.path().join(STDERR_FILE).exists());
+        assert_transcript_has(&workspace, transcript::STREAM_STDOUT, "\"type\":\"error\"");
+        assert_transcript_has(&workspace, transcript::STREAM_STDERR, "boom");
+        assert_transcript_has(&workspace, transcript::STREAM_STATUS, "failed:");
+        assert_transcript_has(&workspace, transcript::STREAM_STATUS, "exited with code 3");
     }
 
     #[test]
@@ -1194,6 +1323,11 @@ exit 0
         assert_eq!(error, ExecutionError::TimedOut);
         assert!(!workspace.path().join(STDOUT_FILE).exists());
         assert!(!workspace.path().join(STDERR_FILE).exists());
+        assert_transcript_has(
+            &workspace,
+            transcript::STREAM_STATUS,
+            "timed out before the harness named its session",
+        );
     }
 
     #[test]
@@ -1214,6 +1348,12 @@ exit 0
         assert_eq!(outcome.status, ExecutionStatus::TimedOut);
         assert!(!workspace.path().join(STDOUT_FILE).exists());
         assert!(!workspace.path().join(STDERR_FILE).exists());
+        assert_transcript_has(
+            &workspace,
+            transcript::STREAM_STDOUT,
+            "\"sessionID\":\"session-1\"",
+        );
+        assert_transcript_has(&workspace, transcript::STREAM_STATUS, "timed out");
     }
 
     #[test]
@@ -1243,6 +1383,8 @@ sleep 5
         assert_eq!(outcome.cost, Some(0.25));
         assert!(!workspace.path().join(STDOUT_FILE).exists());
         assert!(!workspace.path().join(STDERR_FILE).exists());
+        assert_transcript_has(&workspace, transcript::STREAM_STDOUT, "half done");
+        assert_transcript_has(&workspace, transcript::STREAM_STATUS, "timed out");
     }
 
     #[test]
@@ -1267,6 +1409,12 @@ sleep 5
         assert_eq!(outcome.harness_session_id, "session-1");
         assert!(!workspace.path().join(STDOUT_FILE).exists());
         assert!(!workspace.path().join(STDERR_FILE).exists());
+        assert_transcript_has(
+            &workspace,
+            transcript::STREAM_STDOUT,
+            "\"sessionID\":\"session-1\"",
+        );
+        assert_transcript_has(&workspace, transcript::STREAM_STATUS, "cancelled");
     }
 
     #[test]
@@ -1301,6 +1449,12 @@ sleep 30
         );
         assert!(!workspace.path().join(STDOUT_FILE).exists());
         assert!(!workspace.path().join(STDERR_FILE).exists());
+        assert_transcript_has(
+            &workspace,
+            transcript::STREAM_STDOUT,
+            "\"sessionID\":\"session-1\"",
+        );
+        assert_transcript_has(&workspace, transcript::STREAM_STATUS, "cancelled");
     }
 
     #[test]
@@ -1329,6 +1483,11 @@ sleep 30
         );
         assert!(!workspace.path().join(STDOUT_FILE).exists());
         assert!(!workspace.path().join(STDERR_FILE).exists());
+        assert_transcript_has(
+            &workspace,
+            transcript::STREAM_STATUS,
+            "cancelled before the harness named its session",
+        );
     }
 
     #[test]
@@ -1581,6 +1740,16 @@ echo $$ > harness.pid
 
         assert!(!workspace.path().join(STDOUT_FILE).exists());
         assert!(!workspace.path().join(STDERR_FILE).exists());
+        assert_transcript_has(
+            &workspace,
+            transcript::STREAM_STDOUT,
+            "\"sessionID\":\"session-1\"",
+        );
+        assert_transcript_has(
+            &workspace,
+            transcript::STREAM_STATUS,
+            "stopped when the adapter was dropped",
+        );
         let process_dir = PathBuf::from(format!("/proc/{pid}"));
         let deadline = Instant::now() + Duration::from_secs(2);
         while process_dir.exists() {
@@ -1612,6 +1781,12 @@ exit 0
         assert!(matches!(error, ExecutionError::Start(_)), "{error:?}");
         assert!(!workspace.path().join(STDOUT_FILE).exists());
         assert!(!workspace.path().join(STDERR_FILE).exists());
+        assert_transcript_has(&workspace, transcript::STREAM_STDOUT, "no session");
+        assert_transcript_has(
+            &workspace,
+            transcript::STREAM_STATUS,
+            "without a session id",
+        );
     }
 
     #[test]
@@ -1638,6 +1813,12 @@ exit 0
         assert!(
             message.contains("harness error: model exploded"),
             "{message}"
+        );
+        assert_transcript_has(&workspace, transcript::STREAM_STDOUT, "model exploded");
+        assert_transcript_has(
+            &workspace,
+            transcript::STREAM_STATUS,
+            "without a session id",
         );
     }
 

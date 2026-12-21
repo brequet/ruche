@@ -39,6 +39,9 @@ pub const RUNS_PATH: &str = "/api/runs";
 /// Route pattern for fetching one Run by id.
 pub const RUN_BY_ID_PATH: &str = "/api/runs/:id";
 
+/// Route pattern for fetching one Run's transcript by id.
+pub const RUN_TRANSCRIPT_PATH: &str = "/api/runs/:id/transcript";
+
 /// Route for creating and listing Correlations.
 pub const CORRELATIONS_PATH: &str = "/api/correlations";
 
@@ -141,6 +144,32 @@ impl From<&Run> for RunDto {
             cost: run.cost(),
         }
     }
+}
+
+/// One bounded entry of a Run's transcript.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptEntryDto {
+    /// Runner that produced the entry (`shell` or `opencode`).
+    pub runner: String,
+    /// Stream label (`stdout`, `stderr`, `status` or `truncated`).
+    pub stream: String,
+    /// Bounded observed text.
+    pub text: String,
+    /// Whether this entry's text was cut to the per-entry bound.
+    pub truncated: bool,
+}
+
+/// Response body of `GET /api/runs/:id/transcript`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptDto {
+    /// Run identifier.
+    pub run_id: String,
+    /// Whether a non-empty transcript is stored for the Run.
+    pub exists: bool,
+    /// Whether the transcript or an entry was cut at a cap.
+    pub truncated: bool,
+    /// Bounded entries in observation order.
+    pub entries: Vec<TranscriptEntryDto>,
 }
 
 /// Request body of `POST /api/correlations`.

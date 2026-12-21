@@ -426,7 +426,7 @@ fn an_opencode_playbook_runs_end_to_end_and_reports_usage() {
     assert_eq!(stored.tokens(), Some(1_500));
     assert_eq!(stored.cost(), Some(0.0042));
 
-    // --- the CLI reads the usage back from the live Daemon -------------
+    // --- the CLI reads the usage and transcript back from the live Daemon
     let output = ruche(&["run-summary", "run-1"], &base_url);
     assert!(
         output.status.success(),
@@ -448,8 +448,42 @@ fn an_opencode_playbook_runs_end_to_end_and_reports_usage() {
         assert!(stdout.contains(line), "missing `{line}` in: {stdout}");
     }
 
+    let output = ruche(&["run-summary", "run-1", "--transcript"], &base_url);
+    assert!(
+        output.status.success(),
+        "run-summary --transcript failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in [
+        "transcript: ",
+        "[opencode/stdout] ",
+        "\"sessionID\":\"ses_mock_123\"",
+        "opened MR !42",
+    ] {
+        assert!(stdout.contains(line), "missing `{line}` in: {stdout}");
+    }
+
     // --- the Harness linked through the live API -----------------------
     let client = HttpClient::new(base_url.as_str()).unwrap();
+    let transcript = client.transcript(&RunId::new("run-1").unwrap()).unwrap();
+    assert_eq!(transcript.run_id, "run-1");
+    assert!(transcript.exists);
+    assert!(!transcript.truncated);
+    assert!(transcript.entries.iter().any(|entry| {
+        entry.runner == "opencode"
+            && entry.stream == "stdout"
+            && entry.text.contains("\"sessionID\":\"ses_mock_123\"")
+    }));
+    assert!(transcript.entries.iter().any(|entry| {
+        entry.runner == "opencode"
+            && entry.stream == "stdout"
+            && entry.text.contains("opened MR !42")
+    }));
+    assert!(transcript.entries.iter().any(|entry| {
+        entry.runner == "opencode" && entry.stream == "status" && entry.text == "succeeded"
+    }));
+
     let candidate = jira_candidate();
     let correlations = client.list_correlations(&candidate.resource_key).unwrap();
     assert!(
@@ -540,6 +574,20 @@ fn a_harness_start_failure_leaves_a_terminal_failed_run() {
     );
     assert_eq!(stored.tokens(), None);
     assert_eq!(stored.cost(), None);
+
+    let client = HttpClient::new(fixture.daemon.base_url()).unwrap();
+    let transcript = client.transcript(&RunId::new("run-1").unwrap()).unwrap();
+    assert!(transcript.exists);
+    assert!(transcript.entries.iter().any(|entry| {
+        entry.runner == "opencode"
+            && entry.stream == "stdout"
+            && entry.text.contains("I forgot my session")
+    }));
+    assert!(transcript.entries.iter().any(|entry| {
+        entry.runner == "opencode"
+            && entry.stream == "status"
+            && entry.text.contains("without a session id")
+    }));
 }
 
 #[test]
@@ -580,4 +628,70 @@ fn a_timed_out_harness_run_still_persists_the_usage_it_reported() {
     ));
     assert_eq!(stored.tokens(), Some(400));
     assert_eq!(stored.cost(), Some(0.0013));
+
+    let client = HttpClient::new(fixture.daemon.base_url()).unwrap();
+    let transcript = client.transcript(&RunId::new("run-1").unwrap()).unwrap();
+    assert!(transcript.exists);
+    assert!(transcript.entries.iter().any(|entry| {
+        entry.runner == "opencode"
+            && entry.stream == "stdout"
+            && entry.text.contains("ses_mock_slow")
+    }));
+    assert!(transcript.entries.iter().any(|entry| {
+        entry.runner == "opencode" && entry.stream == "status" && entry.text == "timed out"
+    }));
+}
+
+#[test]
+fn a_cancelled_harness_run_keeps_its_transcript() {
+    let fixture = Fixture::new(SLOW_PLAYBOOK);
+    let mut execution = fixture.execution(SLOW_MOCK);
+    let playbook = fixture.playbook();
+    let config = fixture.daemon.config().clone();
+    let mut store = fixture.daemon.store();
+    let mut shell = ShellRunner::under(&fixture.state_dir());
+    let base_url = fixture.daemon.base_url().to_owned();
+    let candidate = jira_candidate();
+    let clock = FakeClock::advancing(1_000, 50);
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+
+    let outcome = evaluate_and_run_playbook(
+        &mut store,
+        &mut shell,
+        &mut execution,
+        &clock,
+        &CycleRequest {
+            playbook: &playbook,
+            candidate: &candidate,
+            config: &config,
+            run_id: RunId::new("run-1").unwrap(),
+            ruche_url: &base_url,
+            cancel: &cancel,
+        },
+    )
+    .unwrap();
+    let CycleOutcome::Finished(run) = outcome else {
+        panic!("expected the cancelled cycle to finish, got {outcome:?}");
+    };
+    assert!(
+        matches!(run.state(), RunState::Interrupted { .. }),
+        "expected an interrupted Run, got {:?}",
+        run.state()
+    );
+
+    let stored = store
+        .get_run(&RunId::new("run-1").unwrap())
+        .unwrap()
+        .expect("the cancelled run must be persisted");
+    assert!(matches!(stored.state(), RunState::Interrupted { .. }));
+
+    let client = HttpClient::new(base_url.as_str()).unwrap();
+    let transcript = client.transcript(&RunId::new("run-1").unwrap()).unwrap();
+    assert!(transcript.exists);
+    assert!(transcript.entries.iter().any(|entry| {
+        entry.runner == "opencode"
+            && entry.stream == "status"
+            && entry.text.contains("cancelled before the harness started")
+    }));
 }

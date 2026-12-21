@@ -18,6 +18,7 @@ pub mod sqlite;
 mod subprocess;
 #[cfg(test)]
 mod test_support;
+mod transcript;
 mod workspace;
 
 pub use loader::LoadError;

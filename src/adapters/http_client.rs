@@ -13,7 +13,7 @@ use thiserror::Error;
 use crate::adapters::api::{
     ApiErrorResponse, AuditDto, AuditsQuery, CORRELATIONS_PATH, CorrelationDto,
     CreateCorrelationRequest, HEALTH_PATH, HealthResponse, RUCHE_URL_ENV, RUNS_PATH, RunDto,
-    STATE_PATH, StateResponse, default_ruche_url,
+    STATE_PATH, StateResponse, TranscriptDto, default_ruche_url,
 };
 use crate::domain::{ResourceKey, RunId};
 
@@ -176,6 +176,23 @@ impl HttpClient {
     /// [`HttpClientError::Unreachable`] or [`HttpClientError::Api`] otherwise.
     pub fn get_run(&self, id: &RunId) -> Result<RunDto, HttpClientError> {
         let response = self.send(self.client.get(self.route(&format!("{RUNS_PATH}/{id}"))))?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Err(HttpClientError::NotFound { id: id.to_string() });
+        }
+        self.decode(response)
+    }
+
+    /// Fetch one Run's bounded transcript (`GET /api/runs/:id/transcript`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HttpClientError::NotFound`] when no Run has that id, and
+    /// [`HttpClientError::Unreachable`] or [`HttpClientError::Api`] otherwise.
+    pub fn transcript(&self, id: &RunId) -> Result<TranscriptDto, HttpClientError> {
+        let response = self.send(
+            self.client
+                .get(self.route(&format!("{RUNS_PATH}/{id}/transcript"))),
+        )?;
         if response.status() == StatusCode::NOT_FOUND {
             return Err(HttpClientError::NotFound { id: id.to_string() });
         }
@@ -379,6 +396,54 @@ mod tests {
         match client.get_run(&id) {
             Err(HttpClientError::NotFound { id }) => assert_eq!(id, "run-1"),
             other => panic!("expected NotFound, got {other:?}"),
+        }
+        handle.join().expect("join mock Daemon");
+    }
+
+    #[test]
+    fn parses_the_transcript_payload() {
+        let (url, handle) = mock_daemon(
+            "200 OK",
+            r#"{"run_id":"run-1","exists":true,"truncated":false,"entries":[{"runner":"shell","stream":"stdout","text":"hello\n","truncated":false}]}"#,
+        );
+        let client = HttpClient::new(url).expect("build client");
+        let id = RunId::new("run-1").expect("valid run id");
+
+        let transcript = client.transcript(&id).expect("transcript response");
+        assert_eq!(transcript.run_id, "run-1");
+        assert!(transcript.exists);
+        assert!(!transcript.truncated);
+        assert_eq!(transcript.entries.len(), 1);
+        assert_eq!(transcript.entries[0].stream, "stdout");
+        assert_eq!(transcript.entries[0].text, "hello\n");
+        handle.join().expect("join mock Daemon");
+    }
+
+    #[test]
+    fn maps_a_missing_run_transcript_to_not_found() {
+        let (url, handle) = mock_daemon("404 Not Found", r#"{"error":"run not found"}"#);
+        let client = HttpClient::new(url).expect("build client");
+        let id = RunId::new("run-1").expect("valid run id");
+
+        match client.transcript(&id) {
+            Err(HttpClientError::NotFound { id }) => assert_eq!(id, "run-1"),
+            other => panic!("expected NotFound, got {other:?}"),
+        }
+        handle.join().expect("join mock Daemon");
+    }
+
+    #[test]
+    fn maps_a_transcript_api_failure_to_api() {
+        let (url, handle) = mock_daemon("500 Internal Server Error", r#"{"error":"boom"}"#);
+        let client = HttpClient::new(url).expect("build client");
+        let id = RunId::new("run-1").expect("valid run id");
+
+        match client.transcript(&id) {
+            Err(HttpClientError::Api { status, message }) => {
+                assert_eq!(status, 500);
+                assert_eq!(message, "boom");
+            }
+            other => panic!("expected Api, got {other:?}"),
         }
         handle.join().expect("join mock Daemon");
     }

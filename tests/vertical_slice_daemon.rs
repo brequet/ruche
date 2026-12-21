@@ -20,16 +20,18 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use ruche::adapters::api::{ApiErrorResponse, CorrelationDto, RunDto, TranscriptDto};
 use ruche::adapters::daemon::{RunningDaemon, ServeOptions};
 use ruche::adapters::http_client::HttpClient;
 use ruche::adapters::lockfile::LOCK_FILE;
 use ruche::adapters::shell::ShellRunner;
 use ruche::app::{
     CancellationToken, Clock, CycleOutcome, CycleRequest, ExecutionError, ExecutionHandle,
-    ExecutionOutcome, ExecutionPort, ExecutionRequest, evaluate_and_run_playbook,
+    ExecutionOutcome, ExecutionPort, ExecutionRequest, StorePort, evaluate_and_run_playbook,
 };
 use ruche::domain::{
-    Candidate, Config, ResourceKey, RunId, RunState, StateFingerprint, TriggerDecision,
+    Candidate, Config, ResourceKey, Run, RunId, RunSpec, RunState, RunnerKind, StartPhase,
+    StateFingerprint, TriggerDecision,
 };
 
 #[cfg(unix)]
@@ -174,6 +176,25 @@ fn ruche(args: &[&str], base_url: &str) -> Output {
         .unwrap()
 }
 
+fn empty_run() -> Run {
+    let mut run = Run::start(
+        RunSpec {
+            id: RunId::new("run-empty").unwrap(),
+            playbook: "deploy-ticket",
+            runner_kind: RunnerKind::Shell,
+            harness_session_id: None,
+            resource_key: ResourceKey::jira("SAM-1").unwrap(),
+            state_fingerprint: StateFingerprint::new("fp-empty").unwrap(),
+            started_at: 900,
+            tokens: None,
+            cost: None,
+        },
+        StartPhase::Executing,
+    );
+    run.succeed(901, Some("done".to_owned())).unwrap();
+    run
+}
+
 #[test]
 fn the_daemon_http_api_and_cli_form_one_vertical_slice() {
     let temp = TempDir::new();
@@ -254,6 +275,19 @@ fn the_daemon_http_api_and_cli_form_one_vertical_slice() {
     );
 
     let output = ruche(
+        &["link", "--json", "jira:SAM-123", "gitlab:mr:group/json!7"],
+        &base_url,
+    );
+    assert!(
+        output.status.success(),
+        "link --json failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let linked: CorrelationDto = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(linked.from, "jira:SAM-123");
+    assert_eq!(linked.to, "gitlab:mr:group/json!7");
+
+    let output = ruche(
         &[
             "runs",
             "--playbook",
@@ -278,6 +312,18 @@ fn the_daemon_http_api_and_cli_form_one_vertical_slice() {
         "unexpected runs output: {stdout}"
     );
 
+    let output = ruche(&["runs", "--json"], &base_url);
+    assert!(
+        output.status.success(),
+        "runs --json failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let runs: Vec<RunDto> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].id, "run-1");
+    assert_eq!(runs[0].state, "succeeded");
+    assert_eq!(runs[0].summary.as_deref(), Some("deployed SAM-123"));
+
     let output = ruche(&["run-summary", "run-1"], &base_url);
     assert!(
         output.status.success(),
@@ -295,6 +341,68 @@ fn the_daemon_http_api_and_cli_form_one_vertical_slice() {
         assert!(stdout.contains(line), "missing `{line}` in: {stdout}");
     }
 
+    let output = ruche(&["run-summary", "run-1", "--transcript"], &base_url);
+    assert!(
+        output.status.success(),
+        "run-summary --transcript failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in [
+        "id: run-1",
+        "state: succeeded",
+        "[shell/stdout] deployed SAM-123",
+        "[shell/stdout] linked jira:SAM-123 -> gitlab:mr:group/project!42",
+    ] {
+        assert!(stdout.contains(line), "missing `{line}` in: {stdout}");
+    }
+    assert!(
+        stdout.contains("transcript: "),
+        "missing transcript header in: {stdout}"
+    );
+
+    let output = ruche(&["run-summary", "run-1", "--json"], &base_url);
+    assert!(
+        output.status.success(),
+        "run-summary --json failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let run: RunDto = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(run.id, "run-1");
+    assert_eq!(run.playbook, "deploy-ticket");
+    assert_eq!(run.state, "succeeded");
+
+    let output = ruche(
+        &["run-summary", "run-1", "--json", "--transcript"],
+        &base_url,
+    );
+    assert!(
+        output.status.success(),
+        "run-summary --json --transcript failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let combined: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let object = combined.as_object().unwrap();
+    assert_eq!(object.len(), 2, "unexpected shape: {combined}");
+    assert!(object.contains_key("run"), "missing run in: {combined}");
+    assert!(
+        object.contains_key("transcript"),
+        "missing transcript in: {combined}"
+    );
+    assert_eq!(combined["run"]["id"], "run-1");
+    assert_eq!(combined["run"]["state"], "succeeded");
+    assert_eq!(combined["transcript"]["run_id"], "run-1");
+    assert_eq!(combined["transcript"]["exists"], true);
+    let entries = combined["transcript"]["entries"].as_array().unwrap();
+    assert!(entries.iter().any(|entry| {
+        entry["runner"] == "shell"
+            && entry["stream"] == "stdout"
+            && entry
+                .get("text")
+                .and_then(|text| text.as_str())
+                .is_some_and(|text| text.contains("deployed SAM-123"))
+    }));
+
     let output = ruche(&["run-summary", "run-missing"], &base_url);
     assert!(!output.status.success(), "a missing Run must fail the CLI");
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -303,17 +411,80 @@ fn the_daemon_http_api_and_cli_form_one_vertical_slice() {
         "unexpected stderr: {stderr}"
     );
 
-    // --- the HTTP client sees the same durable state --------------------
+    // --- the HTTP API exposes the same durable transcript ---------------
     let client = HttpClient::new(base_url.as_str()).unwrap();
     assert_eq!(client.health().unwrap().status, "ok");
 
+    let transcript = client.transcript(&RunId::new("run-1").unwrap()).unwrap();
+    assert_eq!(transcript.run_id, "run-1");
+    assert!(transcript.exists);
+    assert!(!transcript.truncated);
+    assert!(transcript.entries.iter().any(|entry| {
+        entry.runner == "shell"
+            && entry.stream == "stdout"
+            && entry.text.contains("deployed SAM-123")
+    }));
+    assert!(transcript.entries.iter().any(|entry| {
+        entry.runner == "shell"
+            && entry.stream == "stdout"
+            && entry
+                .text
+                .contains("linked jira:SAM-123 -> gitlab:mr:group/project!42")
+    }));
+    assert!(transcript.entries.iter().any(|entry| {
+        entry.runner == "shell" && entry.stream == "status" && entry.text == "succeeded"
+    }));
+
+    let http = reqwest::blocking::Client::new();
+    let response = http
+        .get(format!("{base_url}/api/runs/bad%20id/transcript"))
+        .send()
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 400);
+    let body: ApiErrorResponse = response.json().unwrap();
+    assert!(!body.error.is_empty());
+
+    let response = http
+        .get(format!("{base_url}/api/runs/run-missing/transcript"))
+        .send()
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 404);
+    let body: ApiErrorResponse = response.json().unwrap();
+    assert!(body.error.contains("`run-missing`"), "{}", body.error);
+
+    {
+        let store = daemon.store();
+        store.lock().unwrap().save_run(&empty_run()).unwrap();
+    }
+    let response = http
+        .get(format!("{base_url}/api/runs/run-empty/transcript"))
+        .send()
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let body: TranscriptDto = response.json().unwrap();
+    assert_eq!(body.run_id, "run-empty");
+    assert!(!body.exists);
+    assert!(!body.truncated);
+    assert!(body.entries.is_empty());
+
+    let response = http
+        .get(format!("{base_url}/api/runs/run-1/transcript"))
+        .send()
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let body: TranscriptDto = response.json().unwrap();
+    assert_eq!(body.run_id, "run-1");
+    assert!(body.exists);
+    assert!(!body.entries.is_empty());
+
+    // --- the HTTP client sees the same durable state --------------------
     let key = ResourceKey::jira("SAM-123").unwrap();
     let correlations = client.list_correlations(&key).unwrap();
     let pairs: Vec<(String, String)> = correlations
         .iter()
         .map(|correlation| (correlation.from.clone(), correlation.to.clone()))
         .collect();
-    assert_eq!(pairs.len(), 2, "unexpected Correlations: {pairs:?}");
+    assert_eq!(pairs.len(), 3, "unexpected Correlations: {pairs:?}");
     assert!(
         pairs.contains(&(
             "jira:SAM-123".to_owned(),
@@ -327,6 +498,13 @@ fn the_daemon_http_api_and_cli_form_one_vertical_slice() {
             "gitlab:mr:group/other!99".to_owned()
         )),
         "the CLI's explicit link is missing: {pairs:?}"
+    );
+    assert!(
+        pairs.contains(&(
+            "jira:SAM-123".to_owned(),
+            "gitlab:mr:group/json!7".to_owned()
+        )),
+        "the CLI's JSON link is missing: {pairs:?}"
     );
 
     let audits = client.list_audits(Some("deploy-ticket")).unwrap();
