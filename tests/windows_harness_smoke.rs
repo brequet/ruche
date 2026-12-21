@@ -1,11 +1,11 @@
 //! Model-free smoke test for the Windows Harness subprocess path.
 //!
-//! `OpenCodeAdapter` runs `<binary> run --format json -- <prompt>`. On Windows
-//! a `.cmd` stub works as that binary, so these tests exercise the real adapter
-//! and the real Job Object without a model, a network or credentials. They
-//! cover a successful NDJSON stream, a non-zero exit, a timeout after the
-//! session started, and the Job Object reaping a long-lived grandchild on
-//! timeout, cancellation and adapter drop.
+//! `OpenCodeAdapter` runs `<binary> run --format json` with the prompt on
+//! standard input. On Windows a `.cmd` stub works as that binary, so these
+//! tests exercise the real adapter and the real Job Object without a model, a
+//! network or credentials. They cover a successful NDJSON stream, a non-zero
+//! exit, a timeout after the session started, and the Job Object reaping a
+//! long-lived grandchild on timeout, cancellation and adapter drop.
 
 #![cfg(windows)]
 // Test helpers build fixtures; clippy only recognizes `#[test]` bodies.
@@ -23,7 +23,7 @@ use ruche::adapters::opencode::OpenCodeAdapter;
 use ruche::app::{
     CancellationToken, ExecutionHandle, ExecutionPort, ExecutionRequest, ExecutionStatus, Workspace,
 };
-use ruche::domain::{DurationSpec, RunId};
+use ruche::domain::{DurationSpec, HarnessConfig, RunId};
 
 const STDOUT_FILE: &str = ".ruche.opencode.stdout";
 const STDERR_FILE: &str = ".ruche.opencode.stderr";
@@ -80,6 +80,11 @@ fn env() -> &'static BTreeMap<String, String> {
     })
 }
 
+fn harness() -> &'static HarnessConfig {
+    static HARNESS: OnceLock<HarnessConfig> = OnceLock::new();
+    HARNESS.get_or_init(HarnessConfig::default)
+}
+
 fn request<'a>(
     workspace: &'a Workspace,
     cancel: &'a CancellationToken,
@@ -90,6 +95,8 @@ fn request<'a>(
         workspace,
         prompt: "windows smoke",
         env: env(),
+        env_passthrough: &[],
+        harness: harness(),
         timeout: DurationSpec::from_secs(timeout_secs),
         cancel,
     }
@@ -114,6 +121,7 @@ fn assert_spools_removed(workspace: &Workspace) {
 /// A Harness stream that names its session, answers and reports usage.
 const SUCCESS_STUB: &str = r#"@echo off
 echo %* > args.txt
+powershell.exe -NoProfile -NonInteractive -Command "[IO.File]::WriteAllText('prompt.txt', [Console]::In.ReadToEnd())"
 echo {"type":"step_start","sessionID":"ses_win_1"}
 echo {"type":"text","part":{"text":"windows answer"}}
 echo {"type":"step_finish","part":{"tokens":{"total":42},"cost":0.125}}
@@ -161,9 +169,10 @@ fn a_cmd_stub_runs_and_reports_its_session_summary_and_usage() {
     assert_eq!(outcome.cost, Some(0.125));
 
     let args = fs::read_to_string(workspace.path().join("args.txt")).unwrap();
-    // `cmd.exe` quotes the prompt when Rust hands the batch file its arguments.
-    assert!(args.contains("run --format json --"), "{args}");
-    assert!(args.contains("windows smoke"), "{args}");
+    assert!(args.contains("run --format json"), "{args}");
+    assert!(!args.contains("windows smoke"), "{args}");
+    let prompt = fs::read_to_string(workspace.path().join("prompt.txt")).unwrap();
+    assert_eq!(prompt, "windows smoke");
     assert_spools_removed(&workspace);
 }
 

@@ -17,7 +17,7 @@ pub mod template;
 pub use audit::TriggerAudit;
 pub use candidate::{Candidate, Correlation};
 pub use config::{
-    Config, ConfigParseError, Identity, Limits, RepoEntry, SourceConnection, Sources,
+    Config, ConfigParseError, HarnessConfig, Identity, Limits, RepoEntry, SourceConnection, Sources,
 };
 pub use decision::{SkipReason, TriggerDecision, TriggerPolicy, TriggerPolicyError, decide};
 pub use duration::{DurationParseError, DurationSpec};

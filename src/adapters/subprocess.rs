@@ -6,6 +6,8 @@
 //! inside the Workspace, poll the child, and kill the whole process group on
 //! timeout or cancellation. The mechanics live here so both share one copy.
 
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -34,6 +36,92 @@ pub(crate) fn deadline_after(started: Instant, timeout: Duration) -> Instant {
         .checked_add(timeout)
         .or_else(|| started.checked_add(FALLBACK_TIMEOUT))
         .unwrap_or(started)
+}
+
+/// Replace the inherited environment of `command` with a curated allowlist.
+///
+/// The child sees only:
+/// 1. platform essentials copied from the current process when present,
+/// 2. explicitly allowlisted daemon variables when present, and
+/// 3. the trigger variables Ruche supplies for this step.
+///
+/// Everything else, including daemon source tokens, is cleared first and
+/// never reaches the child. Trigger variables are applied last so they win a
+/// name collision.
+pub(crate) fn configure_child_env(
+    command: &mut Command,
+    env_passthrough: &[String],
+    trigger: &BTreeMap<String, String>,
+) {
+    configure_child_env_from(command, std::env::vars_os(), env_passthrough, trigger);
+}
+
+fn configure_child_env_from(
+    command: &mut Command,
+    parent_env: impl IntoIterator<Item = (OsString, OsString)>,
+    env_passthrough: &[String],
+    trigger: &BTreeMap<String, String>,
+) {
+    command.env_clear();
+    for (name, value) in parent_env {
+        let Some(name_text) = name.to_str() else {
+            continue;
+        };
+        if is_platform_essential(name_text) || is_passthrough(name_text, env_passthrough) {
+            command.env(&name, &value);
+        }
+    }
+    for (name, value) in trigger {
+        command.env(name, value);
+    }
+}
+
+fn is_passthrough(name: &str, env_passthrough: &[String]) -> bool {
+    env_passthrough
+        .iter()
+        .any(|allowed| env_name_eq(allowed, name))
+}
+
+#[cfg(not(windows))]
+fn is_platform_essential(name: &str) -> bool {
+    matches!(name, "PATH" | "HOME" | "TMPDIR" | "TMP" | "TEMP" | "LANG") || name.starts_with("LC_")
+}
+
+#[cfg(windows)]
+fn is_platform_essential(name: &str) -> bool {
+    const ESSENTIALS: [&str; 17] = [
+        "PATH",
+        "PATHEXT",
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "SYSTEMDRIVE",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "TEMP",
+        "TMP",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "PROGRAMDATA",
+        "LANG",
+    ];
+    ESSENTIALS
+        .iter()
+        .any(|essential| name.eq_ignore_ascii_case(essential))
+}
+
+fn env_name_eq(allowed: &str, actual: &str) -> bool {
+    #[cfg(windows)]
+    {
+        allowed.eq_ignore_ascii_case(actual)
+    }
+    #[cfg(not(windows))]
+    {
+        allowed == actual
+    }
 }
 
 /// One started child process, with its output spooled inside the Workspace.
@@ -71,10 +159,24 @@ impl Process {
     /// Output goes to `stdout` and `stderr` inside `workspace`; stdin is
     /// closed. The spool files are removed when starting fails.
     pub(crate) fn spawn(
+        command: Command,
+        workspace: &Path,
+        stdout: &str,
+        stderr: &str,
+    ) -> io::Result<Self> {
+        Self::spawn_with_stdin(command, workspace, stdout, stderr, Stdio::null())
+    }
+
+    /// Spool the command's output into `workspace`, then start it at the head
+    /// of its own process group with `stdin` attached.
+    ///
+    /// The spool files are removed when starting fails.
+    pub(crate) fn spawn_with_stdin(
         mut command: Command,
         workspace: &Path,
         stdout: &str,
         stderr: &str,
+        stdin: Stdio,
     ) -> io::Result<Self> {
         let stdout = workspace.join(stdout);
         let stderr = workspace.join(stderr);
@@ -88,7 +190,7 @@ impl Process {
         };
 
         command
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stdout(Stdio::from(stdout_file))
             .stderr(Stdio::from(stderr_file));
 
@@ -221,5 +323,67 @@ mod tests {
 
         assert!(deadline > started);
         assert!(deadline >= started + FALLBACK_TIMEOUT);
+    }
+
+    #[test]
+    fn curated_environment_clears_secrets_and_keeps_only_the_allowlist() {
+        let mut command = Command::new("ignored");
+        let parent = [
+            (OsString::from("PATH"), OsString::from("/bin")),
+            (OsString::from("HOME"), OsString::from("/home/bot")),
+            (OsString::from("JIRA_API_TOKEN"), OsString::from("secret")),
+            (
+                OsString::from("RUCHE_TEST_ALLOWED"),
+                OsString::from("visible"),
+            ),
+        ];
+        let trigger = BTreeMap::from([("RUCHE_RUN_ID".to_owned(), "run-1".to_owned())]);
+        configure_child_env_from(
+            &mut command,
+            parent,
+            &["RUCHE_TEST_ALLOWED".to_owned()],
+            &trigger,
+        );
+
+        let envs: BTreeMap<String, String> = command
+            .get_envs()
+            .filter_map(|(name, value)| {
+                Some((name.to_str()?.to_owned(), value?.to_str()?.to_owned()))
+            })
+            .collect();
+        assert_eq!(envs.get("PATH").map(String::as_str), Some("/bin"));
+        assert_eq!(
+            envs.get("HOME").map(String::as_str),
+            if cfg!(windows) {
+                None
+            } else {
+                Some("/home/bot")
+            }
+        );
+        assert!(!envs.contains_key("JIRA_API_TOKEN"));
+        assert_eq!(
+            envs.get("RUCHE_TEST_ALLOWED").map(String::as_str),
+            Some("visible")
+        );
+        assert_eq!(envs.get("RUCHE_RUN_ID").map(String::as_str), Some("run-1"));
+    }
+
+    #[test]
+    fn trigger_variables_win_over_allowlisted_parent_variables() {
+        let mut command = Command::new("ignored");
+        let parent = [(
+            OsString::from("RUCHE_RUN_ID"),
+            OsString::from("parent-value"),
+        )];
+        let trigger = BTreeMap::from([("RUCHE_RUN_ID".to_owned(), "run-1".to_owned())]);
+        configure_child_env_from(&mut command, parent, &["RUCHE_RUN_ID".to_owned()], &trigger);
+
+        let envs: BTreeMap<String, String> = command
+            .get_envs()
+            .filter_map(|(name, value)| {
+                Some((name.to_str()?.to_owned(), value?.to_str()?.to_owned()))
+            })
+            .collect();
+        assert_eq!(envs.get("RUCHE_RUN_ID").map(String::as_str), Some("run-1"));
     }
 }

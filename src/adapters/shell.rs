@@ -1,9 +1,10 @@
 //! Deterministic shell execution: Playbook hooks and `runner: shell` bodies.
 //!
 //! Every command runs as `<interpreter> -c <script>` inside the Run's
-//! Workspace, with the trigger environment added to the inherited one. Output
-//! is spooled to files so a chatty command cannot deadlock on a full pipe while
-//! its timeout is being enforced.
+//! Workspace, with the trigger environment added to a curated environment:
+//! platform essentials plus explicitly allowlisted daemon variables only.
+//! Output is spooled to files so a chatty command cannot deadlock on a full
+//! pipe while its timeout is being enforced.
 
 use std::fs;
 use std::io;
@@ -16,7 +17,7 @@ use crate::app::{
 };
 use crate::domain::RunId;
 
-use super::subprocess::{Completion, Process, deadline_after};
+use super::subprocess::{Completion, Process, configure_child_env, deadline_after};
 
 /// Directory of per-Run Workspaces inside `.ruche/`.
 pub const RUNS_DIR: &str = "runs";
@@ -109,11 +110,8 @@ impl ShellPort for ShellRunner {
 
 fn command_line(command: ShellCommand<'_>, workspace: &Path) -> Command {
     let mut process = Command::new(command.interpreter);
-    process
-        .arg("-c")
-        .arg(command.script)
-        .current_dir(workspace)
-        .envs(command.env);
+    process.arg("-c").arg(command.script).current_dir(workspace);
+    configure_child_env(&mut process, command.env_passthrough, command.env);
     process
 }
 
@@ -205,6 +203,7 @@ mod tests {
             interpreter: "sh",
             script,
             env,
+            env_passthrough: &[],
             timeout: DurationSpec::from_secs(10),
         }
     }
@@ -309,6 +308,7 @@ mod tests {
                 interpreter: "sh",
                 script: "sleep 5",
                 env: &env,
+                env_passthrough: &[],
                 timeout: DurationSpec::from_secs(1),
             })
             .unwrap();
@@ -332,6 +332,7 @@ mod tests {
                 interpreter: "sh",
                 script: "sleep 5 & echo $! > grandchild.pid; wait",
                 env: &env,
+                env_passthrough: &[],
                 timeout: DurationSpec::from_secs(1),
             })
             .unwrap();
@@ -368,6 +369,7 @@ mod tests {
                 interpreter: "ruche-interpreter-that-does-not-exist",
                 script: "true",
                 env: &env,
+                env_passthrough: &[],
                 timeout: DurationSpec::from_secs(10),
             })
             .unwrap_err();
@@ -392,6 +394,7 @@ mod tests {
                 interpreter: "powershell.exe",
                 script,
                 env,
+                env_passthrough: &[],
                 timeout: DurationSpec::from_secs(10),
             }
         }
@@ -483,6 +486,7 @@ mod tests {
                     interpreter: "powershell.exe",
                     script: "Start-Sleep -Seconds 5",
                     env: &env,
+                    env_passthrough: &[],
                     timeout: DurationSpec::from_secs(1),
                 })
                 .unwrap();

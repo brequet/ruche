@@ -1,17 +1,24 @@
 //! Harness execution through the `opencode` command-line runner.
 //!
-//! A Run's Harness is started as `opencode run --format json -- <prompt>`
-//! inside its Workspace. The adapter spools standard output and error to files
-//! so the Harness can be chatty without filling a pipe, waits for the first
-//! stream line that names the Harness session, and parses the remaining NDJSON
-//! lines once the process exits. Standard output is deliberately kept away from
-//! the caller: only the Run summary, token count and cost cross the port.
+//! A Run's Harness is started as `opencode run --format json` inside its
+//! Workspace, with the rendered prompt written to `.ruche.prompt.md` and
+//! attached as the child's standard input. Keeping the prompt off argv avoids
+//! the Windows command-line length limit and preserves its text unchanged.
+//! When the `harness` configuration sets a model, agent or permission, the
+//! adapter writes a workspace-local `opencode.json` only when the Workspace
+//! does not already contain one: a template-provided file always wins.
+//!
+//! The adapter spools standard output and error to files so the Harness can be
+//! chatty without filling a pipe, waits for the first stream line that names
+//! the Harness session, and parses the remaining NDJSON lines once the process
+//! exits. Standard output is deliberately kept away from the caller: only the
+//! Run summary, token count and cost cross the port.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus};
+use std::process::{Command, ExitStatus, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -21,15 +28,24 @@ use crate::app::{
     CancellationToken, ExecutionError, ExecutionHandle, ExecutionOutcome, ExecutionPort,
     ExecutionRequest, ExecutionStatus,
 };
-use crate::domain::RunId;
+use crate::domain::{HarnessConfig, RunId};
 
-use super::subprocess::{POLL_INTERVAL, Process, WaitOutcome, deadline_after};
+use super::subprocess::{POLL_INTERVAL, Process, WaitOutcome, configure_child_env, deadline_after};
 
 /// Where a Harness' standard output is spooled inside its Workspace.
 const STDOUT_FILE: &str = ".ruche.opencode.stdout";
 
 /// Where a Harness' standard error is spooled inside its Workspace.
 const STDERR_FILE: &str = ".ruche.opencode.stderr";
+
+/// Where the rendered prompt is written before being attached as stdin.
+const PROMPT_FILE: &str = ".ruche.prompt.md";
+
+/// Workspace-local OpenCode configuration generated from `harness` settings.
+const OPENCODE_CONFIG_FILE: &str = "opencode.json";
+
+/// Schema reference written to a generated `opencode.json`.
+const OPENCODE_SCHEMA: &str = "https://opencode.ai/config.json";
 
 /// Longest summary kept from the last line of the last text stream line.
 const SUMMARY_LIMIT: usize = 200;
@@ -115,11 +131,21 @@ impl ExecutionPort for OpenCodeAdapter {
         if cancel.is_cancelled() {
             return Err(ExecutionError::Cancelled);
         }
-        let mut process = Process::spawn(
+
+        let prompt_path = workspace.join(PROMPT_FILE);
+        fs::write(&prompt_path, request.prompt)
+            .map_err(|error| start_error("cannot write the harness prompt", &error))?;
+        write_opencode_config(workspace, request.harness)
+            .map_err(|error| start_error("cannot write the harness configuration", &error))?;
+        let prompt_file = File::open(&prompt_path)
+            .map_err(|error| start_error("cannot open the harness prompt", &error))?;
+
+        let mut process = Process::spawn_with_stdin(
             harness_command(&self.binary, request, workspace),
             workspace,
             STDOUT_FILE,
             STDERR_FILE,
+            Stdio::from(prompt_file),
         )
         .map_err(|error| start_error("cannot start the harness", &error))?;
 
@@ -270,11 +296,67 @@ fn harness_command(binary: &Path, request: ExecutionRequest<'_>, workspace: &Pat
         .arg("run")
         .arg("--format")
         .arg("json")
-        .arg("--")
-        .arg(request.prompt)
-        .current_dir(workspace)
-        .envs(request.env);
+        .current_dir(workspace);
+    configure_child_env(&mut process, request.env_passthrough, request.env);
     process
+}
+
+/// Write a workspace-local `opencode.json` when `harness` sets any override.
+///
+/// Precedence: a file already present in the Workspace (typically copied from
+/// the Playbook's `workspace_template`, or created by a hook) is never
+/// overwritten. Ruche creates `opencode.json` only when it is absent.
+fn write_opencode_config(workspace: &Path, harness: &HarnessConfig) -> io::Result<()> {
+    let Some(config) = opencode_config(harness) else {
+        return Ok(());
+    };
+    let mut contents = serde_json::to_string_pretty(&config)
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    contents.push('\n');
+
+    let path = workspace.join(OPENCODE_CONFIG_FILE);
+    let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if let Err(error) = file.write_all(contents.as_bytes()) {
+        let _ = fs::remove_file(&path);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Build the OpenCode configuration document from `harness`.
+///
+/// The field names follow the OpenCode configuration schema: `model` selects
+/// the default model, `default_agent` selects the primary agent, and the
+/// permission profile uses `permissions` for an ordered rule list (OpenCode
+/// v2) or `permission` for a legacy action/object profile.
+fn opencode_config(harness: &HarnessConfig) -> Option<Value> {
+    if !harness.has_overrides() {
+        return None;
+    }
+    let mut object = serde_json::Map::new();
+    object.insert(
+        "$schema".to_owned(),
+        Value::String(OPENCODE_SCHEMA.to_owned()),
+    );
+    if let Some(model) = harness.model() {
+        object.insert("model".to_owned(), Value::String(model.to_owned()));
+    }
+    if let Some(agent) = harness.agent() {
+        object.insert("default_agent".to_owned(), Value::String(agent.to_owned()));
+    }
+    if let Some(permission) = harness.permission() {
+        let key = if permission.is_array() {
+            "permissions"
+        } else {
+            "permission"
+        };
+        object.insert(key.to_owned(), permission.clone());
+    }
+    Some(Value::Object(object))
 }
 
 /// The first session id among complete lines, ignoring a partially written one.
@@ -523,7 +605,7 @@ mod tests {
     use super::*;
     use crate::adapters::test_support::serialize_processes;
     use crate::app::Workspace;
-    use crate::domain::DurationSpec;
+    use crate::domain::{Config, DurationSpec};
 
     /// A test directory that also serializes tests starting child processes.
     struct TempDir {
@@ -603,6 +685,11 @@ mod tests {
         )
     }
 
+    fn empty_harness() -> &'static HarnessConfig {
+        static HARNESS: std::sync::OnceLock<HarnessConfig> = std::sync::OnceLock::new();
+        HARNESS.get_or_init(HarnessConfig::default)
+    }
+
     fn request_with_token<'a>(
         workspace: &'a Workspace,
         prompt: &'a str,
@@ -615,10 +702,41 @@ mod tests {
             workspace,
             prompt,
             env,
+            env_passthrough: &[],
+            harness: empty_harness(),
             timeout: DurationSpec::from_secs(timeout_secs),
             cancel,
         }
     }
+
+    fn request_with_harness<'a>(
+        workspace: &'a Workspace,
+        prompt: &'a str,
+        env: &'a BTreeMap<String, String>,
+        harness: &'a HarnessConfig,
+        env_passthrough: &'a [String],
+        timeout_secs: u64,
+    ) -> ExecutionRequest<'a> {
+        static CANCEL: std::sync::OnceLock<CancellationToken> = std::sync::OnceLock::new();
+        ExecutionRequest {
+            run: run_id(),
+            workspace,
+            prompt,
+            env,
+            env_passthrough,
+            harness,
+            timeout: DurationSpec::from_secs(timeout_secs),
+            cancel: CANCEL.get_or_init(CancellationToken::new),
+        }
+    }
+
+    /// A minimal fake Harness that reports one session and text line.
+    const MINIMAL_MOCK: &str = r#"#!/bin/sh
+set -eu
+cat > prompt.txt
+printf '%s\n' '{"type":"step_start","sessionID":"session-min"}'
+printf '%s\n' '{"type":"text","part":{"text":"done"}}'
+"#;
 
     #[test]
     fn runs_the_harness_and_parses_its_stream_lines() {
@@ -628,6 +746,7 @@ mod tests {
             r#"#!/bin/sh
 set -eu
 printf '%s\n' "$@" > args.txt
+cat > prompt.txt
 printf '%s|%s\n' "${RUCHE_RUN_ID:-}" "${EVENT_KEY:-}" > env.txt
 pwd > cwd.txt
 echo '{"type":"step_start","sessionID":"session-1"}'
@@ -663,7 +782,15 @@ echo '{"type":"step_finish","part":{"tokens":{"total":100},"cost":0.5}}'
         let args = fs::read_to_string(workspace.path().join("args.txt")).unwrap();
         assert_eq!(
             args.lines().collect::<Vec<_>>(),
-            ["run", "--format", "json", "--", prompt]
+            ["run", "--format", "json"]
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.path().join("prompt.txt")).unwrap(),
+            prompt
+        );
+        assert_eq!(
+            fs::read_to_string(workspace.path().join(PROMPT_FILE)).unwrap(),
+            prompt
         );
         assert_eq!(
             fs::read_to_string(workspace.path().join("cwd.txt"))
@@ -674,6 +801,147 @@ echo '{"type":"step_finish","part":{"tokens":{"total":100},"cost":0.5}}'
 
         assert!(!workspace.path().join(STDOUT_FILE).exists());
         assert!(!workspace.path().join(STDERR_FILE).exists());
+    }
+
+    #[test]
+    fn sends_a_large_prompt_through_stdin_and_the_prompt_file() {
+        let temp = TempDir::new();
+        let mut adapter = adapter(
+            &temp,
+            r#"#!/bin/sh
+set -eu
+printf '%s\n' "$@" > args.txt
+cat > prompt.txt
+printf '%s\n' '{"type":"step_start","sessionID":"session-large"}'
+printf '%s\n' '{"type":"text","part":{"text":"large prompt done"}}'
+"#,
+        );
+        let workspace = run_workspace(&temp);
+        let env = env();
+        let prompt = format!(
+            "BEGIN-LARGE-PROMPT\n{}\nEND-LARGE-PROMPT\n",
+            "0123456789abcdef".repeat(3_000)
+        );
+        assert!(prompt.len() > 40_000);
+
+        let handle = adapter
+            .start(request(&workspace, &prompt, &env, 10))
+            .unwrap();
+        let outcome = adapter.wait(&handle).unwrap();
+
+        assert_eq!(outcome.status, ExecutionStatus::Succeeded);
+        let received = fs::read_to_string(workspace.path().join("prompt.txt")).unwrap();
+        assert_eq!(received.len(), prompt.len());
+        assert!(received.starts_with("BEGIN-LARGE-PROMPT\n"));
+        assert!(received.ends_with("\nEND-LARGE-PROMPT\n"));
+        assert_eq!(
+            fs::read_to_string(workspace.path().join(PROMPT_FILE)).unwrap(),
+            prompt
+        );
+        let args = fs::read_to_string(workspace.path().join("args.txt")).unwrap();
+        assert_eq!(
+            args.lines().collect::<Vec<_>>(),
+            ["run", "--format", "json"]
+        );
+    }
+
+    #[test]
+    fn writes_opencode_json_when_the_harness_is_configured() {
+        let temp = TempDir::new();
+        let mut adapter = adapter(&temp, MINIMAL_MOCK);
+        let workspace = run_workspace(&temp);
+        let env = env();
+        let config = Config::parse(
+            r#"identity:
+  persona: ruche-bot
+harness:
+  model: opencode/test-model
+  agent: build
+  permission:
+    edit: deny
+"#,
+        )
+        .unwrap();
+        let harness = config.harness();
+        let handle = adapter
+            .start(request_with_harness(
+                &workspace,
+                "do it",
+                &env,
+                harness,
+                harness.env_passthrough(),
+                10,
+            ))
+            .unwrap();
+        let outcome = adapter.wait(&handle).unwrap();
+        assert_eq!(outcome.status, ExecutionStatus::Succeeded);
+
+        let written: Value = serde_json::from_str(
+            &fs::read_to_string(workspace.path().join(OPENCODE_CONFIG_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(written["$schema"], OPENCODE_SCHEMA);
+        assert_eq!(written["model"], "opencode/test-model");
+        assert_eq!(written["default_agent"], "build");
+        assert_eq!(written["permission"]["edit"], "deny");
+    }
+
+    #[test]
+    fn writes_no_opencode_json_without_harness_overrides() {
+        let temp = TempDir::new();
+        let mut adapter = adapter(&temp, MINIMAL_MOCK);
+        let workspace = run_workspace(&temp);
+        let env = env();
+        let handle = adapter
+            .start(request(&workspace, "do it", &env, 10))
+            .unwrap();
+        let outcome = adapter.wait(&handle).unwrap();
+        assert_eq!(outcome.status, ExecutionStatus::Succeeded);
+        assert!(!workspace.path().join(OPENCODE_CONFIG_FILE).exists());
+    }
+
+    #[test]
+    fn keeps_a_template_provided_opencode_json() {
+        let temp = TempDir::new();
+        let mut adapter = adapter(&temp, MINIMAL_MOCK);
+        let workspace = run_workspace(&temp);
+        fs::create_dir_all(workspace.path()).unwrap();
+        let existing = "{\"model\":\"template/model\"}\n";
+        fs::write(workspace.path().join(OPENCODE_CONFIG_FILE), existing).unwrap();
+
+        let env = env();
+        let config = Config::parse(
+            "identity:\n  persona: bot\nharness:\n  model: ruche/model\n  agent: build\n",
+        )
+        .unwrap();
+        let harness = config.harness();
+        let handle = adapter
+            .start(request_with_harness(
+                &workspace,
+                "do it",
+                &env,
+                harness,
+                harness.env_passthrough(),
+                10,
+            ))
+            .unwrap();
+        let outcome = adapter.wait(&handle).unwrap();
+        assert_eq!(outcome.status, ExecutionStatus::Succeeded);
+        assert_eq!(
+            fs::read_to_string(workspace.path().join(OPENCODE_CONFIG_FILE)).unwrap(),
+            existing
+        );
+    }
+
+    #[test]
+    fn maps_an_array_permission_profile_to_opencode_permissions() {
+        let config = Config::parse(
+            "identity:\n  persona: bot\nharness:\n  permission:\n    - action: edit\n      resource: \"*\"\n      effect: deny\n",
+        )
+        .unwrap();
+        let value = opencode_config(config.harness()).unwrap();
+        assert!(value.get("permissions").is_some());
+        assert!(value.get("permission").is_none());
     }
 
     #[test]

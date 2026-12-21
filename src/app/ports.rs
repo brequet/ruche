@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use thiserror::Error;
 
 use crate::domain::{
-    Candidate, Correlation, DurationSpec, Playbook, ResourceKey, Run, RunId, TriggerAudit,
-    TriggerSpec,
+    Candidate, Correlation, DurationSpec, HarnessConfig, Playbook, ResourceKey, Run, RunId,
+    TriggerAudit, TriggerSpec,
 };
 
 /// Current time as the application sees it.
@@ -222,8 +222,10 @@ pub struct ShellCommand<'a> {
     pub interpreter: &'a str,
     /// The command string handed to the interpreter.
     pub script: &'a str,
-    /// Variables added to the inherited environment.
+    /// Trigger variables added to the curated child environment.
     pub env: &'a BTreeMap<String, String>,
+    /// Daemon environment variables explicitly allowlisted for this step.
+    pub env_passthrough: &'a [String],
     /// Wall-clock budget for the command.
     pub timeout: DurationSpec,
 }
@@ -290,8 +292,12 @@ pub struct ExecutionRequest<'a> {
     pub workspace: &'a Workspace,
     /// The fully rendered agent prompt.
     pub prompt: &'a str,
-    /// Variables added to the inherited environment.
+    /// Trigger variables added to the curated child environment.
     pub env: &'a BTreeMap<String, String>,
+    /// Daemon environment variables explicitly allowlisted for this execution.
+    pub env_passthrough: &'a [String],
+    /// Harness settings for the workspace-local `opencode.json`.
+    pub harness: &'a HarnessConfig,
     /// Wall-clock budget for the execution.
     pub timeout: DurationSpec,
     /// The cycle's cancellation flag; the Harness stops when it is cancelled.

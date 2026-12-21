@@ -160,7 +160,7 @@ fn split_reference(inner: &str) -> (String, Option<String>) {
     }
 }
 
-fn is_valid_name(name: &str) -> bool {
+pub(super) fn is_valid_name(name: &str) -> bool {
     let mut characters = name.chars();
     match characters.next() {
         Some(first) if first == '_' || first.is_ascii_alphabetic() => {

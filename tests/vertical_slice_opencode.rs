@@ -4,10 +4,11 @@
 //!
 //! Drives the real Playbook parser, the real SQLite store, the live Daemon HTTP
 //! API and the real `OpenCodeAdapter` against a mock `opencode` executable. The
-//! mocks emit the NDJSON stream a real `opencode run` produces, call the real
-//! `ruche link` binary from inside the Harness and hang after reporting usage,
-//! so the slice proves the Harness environment, the Workspace template copy,
-//! Source-context Hydration, timeout usage and the CLI summary all meet.
+//! mocks emit the NDJSON stream a real `opencode run` produces, read the prompt
+//! from stdin, call the real `ruche link` binary from inside the Harness and
+//! hang after reporting usage, so the slice proves the Harness environment, the
+//! Workspace template copy, Source-context Hydration, timeout usage and the CLI
+//! summary all meet.
 
 // Test helpers build fixtures; the workspace policy already allows `unwrap`
 // inside tests, and clippy only recognizes `#[test]` bodies, not helpers.
@@ -38,6 +39,19 @@ repos:
   - name: backend
     path: /srv/backend
     description: The backend service
+"#;
+
+const HARNESS_CONFIG: &str = r#"identity:
+  persona: ruche-bot
+repos:
+  - name: backend
+    path: /srv/backend
+    description: The backend service
+harness:
+  model: opencode/test-model
+  agent: build
+  permission:
+    edit: deny
 "#;
 
 /// The Candidate context must reach the prompt under `## Source context`.
@@ -94,6 +108,7 @@ const SUCCESS_MOCK: &str = r#"#!/bin/sh
 set -eu
 printf '%s|%s|%s|%s\n' "$RUCHE_RUN_ID" "$RUCHE_RESOURCE_KEY" "$RUCHE_PLAYBOOK" "$RUCHE_ATTEMPT" > env.txt
 printf '%s\n' "$@" > args.txt
+cat > prompt.txt
 test -f template-marker.txt || { echo "missing workspace template" >&2; exit 9; }
 __RUCHE__ link "gitlab:mr:group/project!42"
 printf '%s\n' '{"type":"step_start","timestamp":1,"sessionID":"ses_mock_123","part":{"type":"step-start"}}'
@@ -152,6 +167,10 @@ struct Fixture {
 
 impl Fixture {
     fn new(playbook: &str) -> Self {
+        Self::with_config(playbook, CONFIG, &[])
+    }
+
+    fn with_config(playbook: &str, config: &str, template_files: &[(&str, &str)]) -> Self {
         let temp = TempDir::new();
         let config_path = temp.path.join("config.yaml");
         let playbooks_dir = temp.path.join("playbooks");
@@ -159,13 +178,16 @@ impl Fixture {
 
         fs::create_dir_all(&playbooks_dir).unwrap();
         fs::create_dir_all(template_dir.join("nested")).unwrap();
-        fs::write(&config_path, CONFIG).unwrap();
+        fs::write(&config_path, config).unwrap();
         fs::write(
             template_dir.join("template-marker.txt"),
             "seeded-by-template\n",
         )
         .unwrap();
         fs::write(template_dir.join("nested/notes.txt"), "nested\n").unwrap();
+        for (name, contents) in template_files {
+            fs::write(template_dir.join(name), contents).unwrap();
+        }
         fs::write(
             playbooks_dir.join("playbook.md"),
             playbook.replace("__TEMPLATE__", template_dir.to_str().unwrap()),
@@ -344,10 +366,16 @@ fn an_opencode_playbook_runs_end_to_end_and_reports_usage() {
     );
 
     let args = fs::read_to_string(workspace.join("args.txt")).unwrap();
+    assert_eq!(
+        args.lines().collect::<Vec<_>>(),
+        ["run", "--format", "json"]
+    );
+    let prompt = fs::read_to_string(workspace.join("prompt.txt")).unwrap();
+    assert_eq!(
+        fs::read_to_string(workspace.join(".ruche.prompt.md")).unwrap(),
+        prompt
+    );
     for expected in [
-        "run",
-        "--format",
-        "json",
         "# Implement SAM-123",
         "Title: Fix login [SAM-123]",
         "Persona: ruche-bot",
@@ -356,32 +384,35 @@ fn an_opencode_playbook_runs_end_to_end_and_reports_usage() {
         "## Repositories",
         "- backend: /srv/backend",
     ] {
-        assert!(args.contains(expected), "missing `{expected}` in: {args}");
+        assert!(
+            prompt.contains(expected),
+            "missing `{expected}` in: {prompt}"
+        );
     }
 
     // `{{event.key}}` is the Source payload key, not the canonical
     // `ResourceKey`: the agent must not see `jira:SAM-1`.
     assert!(
-        args.contains("# Implement SAM-123\n"),
-        "the event key must render without its source prefix: {args}"
+        prompt.contains("# Implement SAM-123\n"),
+        "the event key must render without its source prefix: {prompt}"
     );
     assert!(
-        !args.contains("# Implement jira:SAM-123"),
-        "`event.key` must not render the canonical ResourceKey: {args}"
+        !prompt.contains("# Implement jira:SAM-123"),
+        "`event.key` must not render the canonical ResourceKey: {prompt}"
     );
 
     // The Candidate Hydration reaches the prompt as its own section, before
     // the Past runs section.
-    let source = index_of(&args, "## Source context");
-    let hydrated = index_of(&args, HYDRATED);
-    let past = index_of(&args, "## Past runs");
+    let source = index_of(&prompt, "## Source context");
+    let hydrated = index_of(&prompt, HYDRATED);
+    let past = index_of(&prompt, "## Past runs");
     assert!(
         source < hydrated,
-        "the Candidate Hydration must sit under `## Source context`: {args}"
+        "the Candidate Hydration must sit under `## Source context`: {prompt}"
     );
     assert!(
         hydrated < past,
-        "`## Source context` must precede `## Past runs`: {args}"
+        "`## Source context` must precede `## Past runs`: {prompt}"
     );
 
     // --- the Run is durable, including its Harness usage ---------------
@@ -431,6 +462,32 @@ fn an_opencode_playbook_runs_end_to_end_and_reports_usage() {
     let audits = client.list_audits(Some("implement-ticket")).unwrap();
     assert_eq!(audits.len(), 1);
     assert_eq!(audits[0].run_id.as_deref(), Some("run-1"));
+}
+
+#[test]
+fn the_harness_config_writes_opencode_json_and_a_template_copy_wins() {
+    let fixture = Fixture::with_config(PLAYBOOK, HARNESS_CONFIG, &[]);
+    let mut execution = fixture.execution(SUCCESS_MOCK);
+    let outcome = cycle(&fixture, &mut execution, "run-1");
+    assert!(matches!(outcome, CycleOutcome::Finished(_)));
+
+    let workspace = fixture.state_dir().join("runs/run-1");
+    let written: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(workspace.join("opencode.json")).unwrap())
+            .unwrap();
+    assert_eq!(written["model"], "opencode/test-model");
+    assert_eq!(written["default_agent"], "build");
+    assert_eq!(written["permission"]["edit"], "deny");
+
+    let template = "{\"model\":\"template/model\"}\n";
+    let fixture = Fixture::with_config(PLAYBOOK, HARNESS_CONFIG, &[("opencode.json", template)]);
+    let mut execution = fixture.execution(SUCCESS_MOCK);
+    let outcome = cycle(&fixture, &mut execution, "run-1");
+    assert!(matches!(outcome, CycleOutcome::Finished(_)));
+    assert_eq!(
+        fs::read_to_string(fixture.state_dir().join("runs/run-1/opencode.json")).unwrap(),
+        template
+    );
 }
 
 #[test]
