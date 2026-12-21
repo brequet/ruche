@@ -101,6 +101,7 @@ fn curated_env_child_helper() {
     // --- shell hooks and runners ---------------------------------------
     let mut shell = ShellRunner::under(&result_dir.join("shell/.ruche"));
     let shell_workspace = shell.workspace(&run);
+    let shell_cancel = CancellationToken::new();
     let outcome = shell
         .run(ShellCommand {
             run: &run,
@@ -110,6 +111,7 @@ fn curated_env_child_helper() {
             env: &trigger,
             env_passthrough: &passthrough,
             timeout: DurationSpec::from_secs(10),
+            cancel: &shell_cancel,
         })
         .unwrap();
     assert_eq!(

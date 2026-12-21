@@ -1,19 +1,22 @@
 //! `axum` HTTP listener for the Daemon.
 
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 
 use crate::adapters::api::{
     AUDITS_PATH, ApiErrorResponse, AuditDto, AuditsQuery, CORRELATIONS_PATH, CorrelationDto,
-    CorrelationsQuery, CreateCorrelationRequest, HEALTH_PATH, HealthResponse, RUN_BY_ID_PATH,
-    RUN_TRANSCRIPT_PATH, RUNS_PATH, RunDto, RunsQuery, SCHEMA_PATH, STATE_PATH, SchemasResponse,
-    StateResponse, TranscriptDto, TranscriptEntryDto,
+    CorrelationsQuery, CreateCorrelationRequest, HEALTH_PATH, HealthResponse, PLAYBOOK_RUN_PATH,
+    RELOAD_PATH, RUN_BY_ID_PATH, RUN_CANCEL_PATH, RUN_TRANSCRIPT_PATH, RUNS_PATH,
+    ReloadErrorResponse, ReloadFileErrorDto, ReloadResponse, RunDto, RunsQuery, SCHEMA_PATH,
+    STATE_PATH, SchemasResponse, StateResponse, TranscriptDto, TranscriptEntryDto,
+    TriggerRunRequest,
 };
+use crate::adapters::control::{CancelError, DaemonControl, TriggerError};
+use crate::adapters::sqlite::SqliteStore;
 use crate::adapters::transcript;
 use crate::app::{StoreError, StorePort};
 use crate::domain::{Config, Correlation, Playbook, ResourceKey, Run, RunId, TriggerAudit};
@@ -21,15 +24,11 @@ use crate::domain::{Config, Correlation, Playbook, ResourceKey, Run, RunId, Trig
 /// Thread-safe handle to a synchronous [`StorePort`].
 pub type SharedStore<S> = Arc<Mutex<S>>;
 
-/// The Daemon facts `GET /api/state` reports besides the store.
-#[derive(Debug, Clone)]
-struct DaemonState {
-    /// Canonical path of the `.ruche/` directory.
-    state_dir: PathBuf,
-}
-
 /// JSON error envelope with its HTTP status.
 type ApiError = (StatusCode, Json<ApiErrorResponse>);
+
+/// JSON error envelope of a rejected reload with its HTTP status.
+type ReloadApiError = (StatusCode, Json<ReloadErrorResponse>);
 
 fn failure(status: StatusCode, error: impl Into<String>) -> ApiError {
     (
@@ -160,24 +159,24 @@ where
     }
 }
 
-/// Build the HTTP API router backed by `store` for the canonical `state_dir`.
-pub fn router<S>(store: SharedStore<S>, state_dir: PathBuf) -> Router
-where
-    S: StorePort + Send + 'static,
-{
+/// Build the HTTP API router backed by `store` and the shared `control`.
+pub(crate) fn router(store: SharedStore<SqliteStore>, control: Arc<DaemonControl>) -> Router {
     Router::new()
         .route(HEALTH_PATH, get(health))
         .route(SCHEMA_PATH, get(schema))
         .route(STATE_PATH, get(state))
+        .route(RELOAD_PATH, post(reload))
         .route(RUNS_PATH, get(list_runs))
         .route(RUN_BY_ID_PATH, get(get_run))
+        .route(RUN_CANCEL_PATH, post(cancel_run))
         .route(RUN_TRANSCRIPT_PATH, get(get_run_transcript))
+        .route(PLAYBOOK_RUN_PATH, post(trigger_run))
         .route(
             CORRELATIONS_PATH,
             get(list_correlations).post(create_correlation),
         )
         .route(AUDITS_PATH, get(list_audits))
-        .layer(Extension(DaemonState { state_dir }))
+        .layer(Extension(control))
         .with_state(store)
 }
 
@@ -187,16 +186,13 @@ async fn health() -> Json<HealthResponse> {
     })
 }
 
-async fn state<S>(
-    State(store): State<SharedStore<S>>,
-    Extension(daemon): Extension<DaemonState>,
-) -> Result<Json<StateResponse>, ApiError>
-where
-    S: StorePort + Send + 'static,
-{
+async fn state(
+    State(store): State<SharedStore<SqliteStore>>,
+    Extension(control): Extension<Arc<DaemonControl>>,
+) -> Result<Json<StateResponse>, ApiError> {
     let active_run = store.has_active_run().map_err(store_failure)?;
     Ok(Json(StateResponse {
-        state_dir: daemon.state_dir.to_string_lossy().into_owned(),
+        state_dir: control.state_dir().to_string_lossy().into_owned(),
         active_run,
     }))
 }
@@ -209,13 +205,10 @@ async fn schema() -> Result<Json<SchemasResponse>, ApiError> {
     Ok(Json(SchemasResponse { playbook, config }))
 }
 
-async fn list_runs<S>(
-    State(store): State<SharedStore<S>>,
+async fn list_runs(
+    State(store): State<SharedStore<SqliteStore>>,
     Query(query): Query<RunsQuery>,
-) -> Result<Json<Vec<RunDto>>, ApiError>
-where
-    S: StorePort + Send + 'static,
-{
+) -> Result<Json<Vec<RunDto>>, ApiError> {
     let resource_key = match query.resource_key.as_deref() {
         Some(raw) => Some(
             raw.parse::<ResourceKey>()
@@ -230,13 +223,10 @@ where
     Ok(Json(runs.iter().map(RunDto::from).collect()))
 }
 
-async fn get_run<S>(
-    State(store): State<SharedStore<S>>,
+async fn get_run(
+    State(store): State<SharedStore<SqliteStore>>,
     Path(id): Path<String>,
-) -> Result<Json<RunDto>, ApiError>
-where
-    S: StorePort + Send + 'static,
-{
+) -> Result<Json<RunDto>, ApiError> {
     let run_id =
         RunId::new(&id).map_err(|error| failure(StatusCode::BAD_REQUEST, error.to_string()))?;
 
@@ -249,14 +239,11 @@ where
     }
 }
 
-async fn get_run_transcript<S>(
-    State(store): State<SharedStore<S>>,
-    Extension(daemon): Extension<DaemonState>,
+async fn get_run_transcript(
+    State(store): State<SharedStore<SqliteStore>>,
+    Extension(control): Extension<Arc<DaemonControl>>,
     Path(id): Path<String>,
-) -> Result<Json<TranscriptDto>, ApiError>
-where
-    S: StorePort + Send + 'static,
-{
+) -> Result<Json<TranscriptDto>, ApiError> {
     let run_id =
         RunId::new(&id).map_err(|error| failure(StatusCode::BAD_REQUEST, error.to_string()))?;
 
@@ -267,7 +254,7 @@ where
         ));
     }
 
-    let reading = transcript::read_for_run(&daemon.state_dir, &run_id).map_err(|error| {
+    let reading = transcript::read_for_run(control.state_dir(), &run_id).map_err(|error| {
         failure(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("cannot read the transcript of run `{run_id}`: {error}"),
@@ -290,13 +277,10 @@ where
     }))
 }
 
-async fn create_correlation<S>(
-    State(mut store): State<SharedStore<S>>,
+async fn create_correlation(
+    State(mut store): State<SharedStore<SqliteStore>>,
     Json(payload): Json<CreateCorrelationRequest>,
-) -> Result<(StatusCode, Json<CorrelationDto>), ApiError>
-where
-    S: StorePort + Send + 'static,
-{
+) -> Result<(StatusCode, Json<CorrelationDto>), ApiError> {
     let from = payload
         .from
         .parse::<ResourceKey>()
@@ -316,13 +300,10 @@ where
     ))
 }
 
-async fn list_correlations<S>(
-    State(store): State<SharedStore<S>>,
+async fn list_correlations(
+    State(store): State<SharedStore<SqliteStore>>,
     Query(query): Query<CorrelationsQuery>,
-) -> Result<Json<Vec<CorrelationDto>>, ApiError>
-where
-    S: StorePort + Send + 'static,
-{
+) -> Result<Json<Vec<CorrelationDto>>, ApiError> {
     let key = query
         .resource_key
         .parse::<ResourceKey>()
@@ -334,22 +315,107 @@ where
     ))
 }
 
-async fn list_audits<S>(
-    State(store): State<SharedStore<S>>,
+async fn list_audits(
+    State(store): State<SharedStore<SqliteStore>>,
     Query(query): Query<AuditsQuery>,
-) -> Result<Json<Vec<AuditDto>>, ApiError>
-where
-    S: StorePort + Send + 'static,
-{
+) -> Result<Json<Vec<AuditDto>>, ApiError> {
     let audits = store
         .list_audits(query.playbook.as_deref())
         .map_err(store_failure)?;
     Ok(Json(audits.iter().map(AuditDto::from).collect()))
 }
 
+async fn cancel_run(
+    Extension(control): Extension<Arc<DaemonControl>>,
+    Path(id): Path<String>,
+) -> Result<(StatusCode, Json<RunDto>), ApiError> {
+    let run_id =
+        RunId::new(&id).map_err(|error| failure(StatusCode::BAD_REQUEST, error.to_string()))?;
+    match control.cancel_run(&run_id).await {
+        Ok(result) => {
+            let status = if result.settled {
+                StatusCode::OK
+            } else {
+                StatusCode::ACCEPTED
+            };
+            Ok((status, Json(RunDto::from(&result.run))))
+        }
+        Err(CancelError::NotFound(_)) => Err(failure(
+            StatusCode::NOT_FOUND,
+            format!("run `{run_id}` was not found"),
+        )),
+        Err(CancelError::AlreadyTerminal { state, .. }) => Err(failure(
+            StatusCode::CONFLICT,
+            format!("run `{run_id}` already ended as `{state}`"),
+        )),
+        Err(CancelError::Store(error)) => Err(store_failure(error)),
+        Err(CancelError::Run(error)) => Err(failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            error.to_string(),
+        )),
+    }
+}
+
+async fn trigger_run(
+    Extension(control): Extension<Arc<DaemonControl>>,
+    Path(name): Path<String>,
+    Json(payload): Json<TriggerRunRequest>,
+) -> Result<(StatusCode, Json<RunDto>), ApiError> {
+    let resource_key = payload
+        .resource_key
+        .parse::<ResourceKey>()
+        .map_err(|error| failure(StatusCode::BAD_REQUEST, error.to_string()))?;
+    match control.trigger_manual(&name, resource_key).await {
+        Ok(run) => Ok((StatusCode::CREATED, Json(RunDto::from(&run)))),
+        Err(TriggerError::UnknownPlaybook(name)) => Err(failure(
+            StatusCode::NOT_FOUND,
+            format!("Playbook `{name}` was not found"),
+        )),
+        Err(TriggerError::Busy) => Err(failure(
+            StatusCode::CONFLICT,
+            "a Run already holds the execution slot",
+        )),
+        Err(TriggerError::ShuttingDown) => Err(failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the Daemon is shutting down",
+        )),
+        Err(TriggerError::Store(error)) => Err(store_failure(error)),
+        Err(error) => Err(failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            error.to_string(),
+        )),
+    }
+}
+
+async fn reload(
+    Extension(control): Extension<Arc<DaemonControl>>,
+) -> Result<Json<ReloadResponse>, ReloadApiError> {
+    match control.reload() {
+        Ok(playbooks) => Ok(Json(ReloadResponse { playbooks })),
+        Err(errors) => {
+            let errors: Vec<ReloadFileErrorDto> = errors
+                .into_iter()
+                .map(|error| ReloadFileErrorDto {
+                    path: error.path.to_string_lossy().into_owned(),
+                    error: error.error,
+                })
+                .collect();
+            let count = errors.len();
+            Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(ReloadErrorResponse {
+                    error: format!("reload rejected: {count} Playbook file(s) have errors"),
+                    errors,
+                }),
+            ))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -360,10 +426,12 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
-    use crate::adapters::sqlite::SqliteStore;
+    use crate::adapters::control::{ControlDeps, SharedClock, opencode_execution};
+    use crate::adapters::loader::SystemClock;
+    use crate::adapters::sources::SourceRegistry;
     use crate::domain::{
-        ActivePhase, FailurePhase, Run, RunSpec, RunState, RunnerKind, StateFingerprint,
-        TriggerAudit, TriggerDecision,
+        ActivePhase, FailurePhase, RunSpec, RunState, RunnerKind, StateFingerprint, TriggerAudit,
+        TriggerDecision,
     };
 
     type TestStore = Arc<Mutex<SqliteStore>>;
@@ -372,8 +440,39 @@ mod tests {
         Arc::new(Mutex::new(SqliteStore::in_memory().unwrap()))
     }
 
+    fn test_control(store: TestStore, state_dir: PathBuf) -> Arc<DaemonControl> {
+        control_with(
+            store,
+            state_dir,
+            PathBuf::from("/tmp/ruche-playbooks"),
+            Vec::new(),
+        )
+    }
+
+    fn control_with(
+        store: TestStore,
+        state_dir: PathBuf,
+        playbooks_dir: PathBuf,
+        playbooks: Vec<Playbook>,
+    ) -> Arc<DaemonControl> {
+        let config = Config::parse("identity:\n  persona: ruche-bot\n").unwrap();
+        Arc::new(DaemonControl::new(ControlDeps {
+            clock: SharedClock::new(Arc::new(SystemClock)),
+            registry: Arc::new(SourceRegistry::new()),
+            store,
+            config,
+            state_dir,
+            ruche_url: "http://127.0.0.1:7420".to_owned(),
+            playbooks_dir,
+            playbooks,
+            execution_factory: Arc::new(opencode_execution),
+        }))
+    }
+
     fn test_app(store: TestStore) -> Router {
-        router(store, PathBuf::from("/tmp/ruche-state"))
+        let state_dir = PathBuf::from("/tmp/ruche-state");
+        let control = test_control(store.clone(), state_dir);
+        router(store, control)
     }
 
     struct TempStateDir {
@@ -402,7 +501,8 @@ mod tests {
     }
 
     fn transcript_app(store: TestStore, state: &TempStateDir) -> Router {
-        router(store, state.path.clone())
+        let control = test_control(store.clone(), state.path.clone());
+        router(store, control)
     }
 
     fn run(id: &str, playbook: &str, resource: &str, started_at: u64, state: RunState) -> Run {
@@ -481,7 +581,8 @@ mod tests {
     async fn state_reports_the_canonical_directory_and_active_run() {
         let store = store();
         let state_dir = PathBuf::from("/tmp/ruche-state");
-        let app = router(store.clone(), state_dir.clone());
+        let control = test_control(store.clone(), state_dir.clone());
+        let app = router(store.clone(), control);
 
         let response = app.clone().oneshot(get(STATE_PATH)).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -886,6 +987,193 @@ mod tests {
         let audits: Vec<AuditDto> = json(response).await;
         assert_eq!(audits.len(), 1);
         assert_eq!(audits[0].playbook, "deploy");
+    }
+
+    fn post_empty(uri: &str) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cancel_rejects_invalid_unknown_and_terminal_runs() {
+        let store = store();
+        let app = test_app(store.clone());
+
+        let response = app
+            .clone()
+            .oneshot(post_empty("/api/runs/bad%20id/cancel"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let response = app
+            .clone()
+            .oneshot(post_empty("/api/runs/run-missing/cancel"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body: ApiErrorResponse = json(response).await;
+        assert!(body.error.contains("`run-missing`"), "{}", body.error);
+
+        save(
+            &store,
+            &run("run-1", "deploy", "SAM-1", 100, succeeded(101)),
+        );
+        let response = app
+            .oneshot(post_empty("/api/runs/run-1/cancel"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body: ApiErrorResponse = json(response).await;
+        assert!(body.error.contains("already ended"), "{}", body.error);
+    }
+
+    #[tokio::test]
+    async fn cancelling_an_active_seeded_run_records_cancelled() {
+        let store = store();
+        save(
+            &store,
+            &run(
+                "run-1",
+                "deploy",
+                "SAM-1",
+                100,
+                RunState::Active {
+                    phase: ActivePhase::Executing,
+                },
+            ),
+        );
+        let app = test_app(store.clone());
+
+        let response = app
+            .oneshot(post_empty("/api/runs/run-1/cancel"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: RunDto = json(response).await;
+        assert_eq!(body.id, "run-1");
+        assert_eq!(body.state, "cancelled");
+        assert!(body.ended_at.is_some());
+        let stored = store
+            .lock()
+            .unwrap()
+            .get_run(&RunId::new("run-1").unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(matches!(stored.state(), RunState::Cancelled { .. }));
+    }
+
+    #[tokio::test]
+    async fn reload_swaps_valid_playbooks_and_reports_per_file_errors() {
+        let store = store();
+        let state = TempStateDir::new();
+        let playbooks_dir = state.path.join("playbooks");
+        fs::create_dir_all(&playbooks_dir).unwrap();
+        fs::write(
+            playbooks_dir.join("deploy.md"),
+            "---\nname: deploy\nrunner: shell\non:\n  - source: cron\n    schedule: \"0 * * * *\"\n---\necho deploy\n",
+        )
+        .unwrap();
+        let control = control_with(
+            store.clone(),
+            state.path.clone(),
+            playbooks_dir.clone(),
+            Vec::new(),
+        );
+        let app = router(store, control.clone());
+
+        let response = app.clone().oneshot(post_empty(RELOAD_PATH)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: ReloadResponse = json(response).await;
+        assert_eq!(body.playbooks, ["deploy"]);
+        assert_eq!(control.playbooks().len(), 1);
+
+        fs::write(playbooks_dir.join("broken.md"), "# no frontmatter\n").unwrap();
+        fs::write(
+            playbooks_dir.join("duplicate.md"),
+            "---\nname: deploy\nrunner: shell\non:\n  - source: cron\n    schedule: \"0 * * * *\"\n---\necho duplicate\n",
+        )
+        .unwrap();
+        let response = app.oneshot(post_empty(RELOAD_PATH)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body: ReloadErrorResponse = json(response).await;
+        assert!(!body.error.is_empty());
+        assert_eq!(body.errors.len(), 2, "unexpected errors: {body:?}");
+        assert!(
+            body.errors
+                .iter()
+                .any(|error| error.path.ends_with("broken.md"))
+        );
+        assert!(body.errors.iter().any(|error| {
+            error.path.ends_with("duplicate.md")
+                && error.error.contains("duplicate Playbook name `deploy`")
+        }));
+        let names: Vec<String> = control
+            .playbooks()
+            .iter()
+            .map(|playbook| playbook.name().to_owned())
+            .collect();
+        assert_eq!(names, ["deploy"], "the failed reload must keep the old set");
+    }
+
+    #[tokio::test]
+    async fn a_manual_trigger_rejects_unknown_playbook_invalid_key_and_busy_slot() {
+        let store = store();
+        let playbook = Playbook::parse(
+            "---\nname: deploy\nrunner: shell\non:\n  - source: cron\n    schedule: \"0 * * * *\"\n---\necho deploy\n",
+        )
+        .unwrap();
+        let control = control_with(
+            store.clone(),
+            PathBuf::from("/tmp/ruche-state"),
+            PathBuf::from("/tmp/ruche-playbooks"),
+            vec![playbook],
+        );
+        let app = router(store.clone(), control);
+
+        let response = app
+            .clone()
+            .oneshot(post_json(
+                "/api/playbooks/missing/run",
+                &serde_json::json!({ "resource_key": "jira:SAM-1" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        let response = app
+            .clone()
+            .oneshot(post_json(
+                "/api/playbooks/deploy/run",
+                &serde_json::json!({ "resource_key": "not-a-key" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        save(
+            &store,
+            &run(
+                "run-busy",
+                "other",
+                "SAM-1",
+                100,
+                RunState::Active {
+                    phase: ActivePhase::Executing,
+                },
+            ),
+        );
+        let response = app
+            .oneshot(post_json(
+                "/api/playbooks/deploy/run",
+                &serde_json::json!({ "resource_key": "jira:SAM-2" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
     }
 
     #[tokio::test]

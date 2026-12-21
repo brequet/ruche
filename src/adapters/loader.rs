@@ -51,6 +51,71 @@ pub(crate) fn load_playbooks(directory: &Path) -> Result<Vec<Playbook>, LoadErro
     deduplicate(load_playbook_files(&paths)?)
 }
 
+/// One Playbook file that failed while reloading a directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PlaybookFileError {
+    /// File (or directory) that failed.
+    pub(crate) path: PathBuf,
+    /// Why it failed.
+    pub(crate) error: String,
+}
+
+/// Load every Playbook of a directory, reporting every invalid file.
+///
+/// Unlike [`load_playbooks`], which stops at the first error, this keeps
+/// checking so a reload can report every bad file and every duplicate name.
+/// On success the Playbooks are returned in sorted path order.
+///
+/// # Errors
+///
+/// Returns one [`PlaybookFileError`] per unreadable directory, invalid file or
+/// duplicate Playbook name.
+pub(crate) fn load_playbooks_reporting(
+    directory: &Path,
+) -> Result<Vec<Playbook>, Vec<PlaybookFileError>> {
+    let paths = match playbook_paths(directory) {
+        Ok(paths) => paths,
+        Err(error) => {
+            return Err(vec![PlaybookFileError {
+                path: directory.to_path_buf(),
+                error: error.to_string(),
+            }]);
+        }
+    };
+
+    let mut errors = Vec::new();
+    let mut loaded = Vec::with_capacity(paths.len());
+    let mut first_use: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for path in paths {
+        match load_playbook(&path) {
+            Ok(playbook) => {
+                if let Some(first) = claim_name(&mut first_use, playbook.name(), &path) {
+                    errors.push(PlaybookFileError {
+                        path,
+                        error: format!(
+                            "duplicate Playbook name `{}` (already declared in `{}`)",
+                            playbook.name(),
+                            first.display()
+                        ),
+                    });
+                } else {
+                    loaded.push(playbook);
+                }
+            }
+            Err(error) => errors.push(PlaybookFileError {
+                path,
+                error: error.to_string(),
+            }),
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(loaded)
+    } else {
+        Err(errors)
+    }
+}
+
 /// Load every Playbook of a `ruche preview` selection.
 ///
 /// A file is loaded as is; a directory contributes its direct `*.md` children.
@@ -527,6 +592,50 @@ mod tests {
 
         assert_eq!(playbooks.len(), 1);
         assert_eq!(playbooks[0].name(), "a");
+    }
+
+    #[test]
+    fn reporting_load_collects_every_invalid_file_and_duplicate_name() {
+        let directory = TempDir::new();
+        directory.write("a.md", "---\nname: a\nrunner: shell\non: [\n---\n");
+        directory.write("b.md", &playbook("b"));
+        directory.write("c.md", "---\nname: b\nrunner: shell\non:\n  - source: cron\n    schedule: \"0 * * * *\"\n---\necho c\n");
+        directory.write("d.md", &playbook("d"));
+
+        let errors = load_playbooks_reporting(&directory.path).unwrap_err();
+
+        assert_eq!(
+            errors.len(),
+            2,
+            "both the parse error and the duplicate: {errors:?}"
+        );
+        assert_eq!(errors[0].path, directory.path.join("a.md"));
+        assert!(
+            errors[0].error.contains("invalid Playbook frontmatter"),
+            "unexpected parse error: {}",
+            errors[0].error
+        );
+        assert_eq!(errors[1].path, directory.path.join("c.md"));
+        assert!(
+            errors[1].error.contains("duplicate Playbook name `b`")
+                && errors[1]
+                    .error
+                    .contains(&directory.path.join("b.md").display().to_string()),
+            "unexpected duplicate error: {}",
+            errors[1].error
+        );
+    }
+
+    #[test]
+    fn reporting_load_reports_a_missing_directory_as_one_error() {
+        let directory = TempDir::new();
+        let missing = directory.path.join("missing");
+
+        let errors = load_playbooks_reporting(&missing).unwrap_err();
+
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].path, missing);
+        assert!(!errors[0].error.is_empty());
     }
 
     #[test]

@@ -194,9 +194,9 @@ impl ExecutionPort for OpenCodeAdapter {
         let mut buffer = String::new();
         let mut offset = 0;
         loop {
-            // A Daemon shutdown that lands before the Harness named its
-            // session leaves no handle to store: stop the process group and
-            // report a cancellation the orchestrator can record cleanly.
+            // A stop that lands before the Harness named its session leaves
+            // no handle to store: stop the process group and report a
+            // cancellation the orchestrator can record cleanly.
             if cancel.is_cancelled() {
                 record_and_stop(
                     workspace,
@@ -297,7 +297,7 @@ impl ExecutionPort for OpenCodeAdapter {
         let status = if cancelled {
             // A cancellation is a request: the Harness reports Cancelled
             // even if the killed process has a status of its own. The
-            // orchestrator records the Run itself as Interrupted.
+            // orchestrator records the Run itself from the token's stop reason.
             ExecutionStatus::Cancelled
         } else {
             match completion {

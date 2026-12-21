@@ -132,15 +132,6 @@ pub(crate) struct Process {
     stderr: PathBuf,
 }
 
-/// How waiting for a process ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Completion {
-    /// The process exited with this status.
-    Exited(ExitStatus),
-    /// The deadline passed and the process group was killed.
-    TimedOut,
-}
-
 /// Why [`Process::wait_until_cancelled`] stopped polling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WaitOutcome {
@@ -213,20 +204,6 @@ impl Process {
                 let _ = fs::remove_file(&stderr);
                 Err(error)
             }
-        }
-    }
-
-    /// Poll until the process exits, or kill its group once `deadline` passes.
-    pub(crate) fn wait_until(&mut self, deadline: Instant) -> io::Result<Completion> {
-        loop {
-            if let Some(status) = self.try_wait()? {
-                return Ok(Completion::Exited(status));
-            }
-            if Instant::now() >= deadline {
-                self.stop();
-                return Ok(Completion::TimedOut);
-            }
-            sleep(POLL_INTERVAL);
         }
     }
 

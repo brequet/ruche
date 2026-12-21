@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use thiserror::Error;
 
@@ -228,6 +228,9 @@ pub struct ShellCommand<'a> {
     pub env_passthrough: &'a [String],
     /// Wall-clock budget for the command.
     pub timeout: DurationSpec,
+    /// The cycle's cancellation token; a human cancellation stops the command,
+    /// while a Daemon shutdown lets shell steps finish or reach their timeout.
+    pub cancel: &'a CancellationToken,
 }
 
 /// How a shell command ended.
@@ -255,31 +258,79 @@ pub trait ShellPort {
     fn run(&mut self, command: ShellCommand<'_>) -> Result<ShellOutcome, ShellError>;
 }
 
-/// A one-way flag that asks in-flight work to stop.
+/// Why in-flight work was asked to stop.
 ///
-/// The Daemon installs one token per cycle and cancels it on shutdown. Clones
-/// share the same flag, so cancelling any clone stops every holder. This stays
-/// in the application layer with `std` only: the inner layers never depend on
-/// an async runtime.
+/// The distinction is durable: a `Shutdown` stop records an `Interrupted` Run
+/// that may be retried, while a `HumanCancel` stop records a `Cancelled` Run
+/// that is a human decision and is never retried for that StateFingerprint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    /// The Daemon is shutting down.
+    Shutdown,
+    /// A human cancelled the Run.
+    HumanCancel,
+}
+
+impl StopReason {
+    fn code(self) -> u8 {
+        match self {
+            Self::Shutdown => 1,
+            Self::HumanCancel => 2,
+        }
+    }
+
+    fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Shutdown),
+            2 => Some(Self::HumanCancel),
+            _ => None,
+        }
+    }
+}
+
+/// A one-way flag that asks in-flight work to stop, with the first reason kept.
+///
+/// The Daemon claims one token per cycle and stops it either on shutdown or
+/// when a human cancels the Run. Clones share the same flag, so stopping any
+/// clone stops every holder. The first stop reason wins: a shutdown that races
+/// a human cancellation cannot rewrite the cause. This stays in the
+/// application layer with `std` only: the inner layers never depend on an
+/// async runtime.
 #[derive(Debug, Clone, Default)]
 pub struct CancellationToken {
-    cancelled: Arc<AtomicBool>,
+    reason: Arc<AtomicU8>,
 }
 
 impl CancellationToken {
-    /// A token that is not cancelled yet.
+    /// A token that is not stopped yet.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Ask every holder to stop. Idempotent.
-    pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
+    /// Ask every holder to stop for `reason`. Idempotent; the first reason wins.
+    pub fn stop(&self, reason: StopReason) {
+        let _ = self
+            .reason
+            .compare_exchange(0, reason.code(), Ordering::SeqCst, Ordering::SeqCst);
     }
 
-    /// Has anyone called [`Self::cancel`] on this token or a clone?
+    /// Ask every holder to stop as on Daemon shutdown.
+    ///
+    /// This preserves the original meaning of the token for callers that do
+    /// not distinguish a human cancellation.
+    pub fn cancel(&self) {
+        self.stop(StopReason::Shutdown);
+    }
+
+    /// Why the token was stopped, when it was stopped.
+    pub fn stop_reason(&self) -> Option<StopReason> {
+        StopReason::from_code(self.reason.load(Ordering::SeqCst))
+    }
+
+    /// Has anyone called [`Self::stop`] or [`Self::cancel`] on this token or a
+    /// clone?
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst)
+        self.stop_reason().is_some()
     }
 }
 
@@ -458,13 +509,29 @@ mod tests {
         let token = CancellationToken::new();
         let clone = token.clone();
         assert!(!token.is_cancelled());
+        assert_eq!(token.stop_reason(), None);
 
         clone.cancel();
 
         assert!(token.is_cancelled());
         assert!(clone.is_cancelled());
+        assert_eq!(token.stop_reason(), Some(StopReason::Shutdown));
         token.cancel();
         assert!(token.is_cancelled());
+    }
+
+    #[test]
+    fn the_first_stop_reason_wins() {
+        let human_first = CancellationToken::new();
+        human_first.stop(StopReason::HumanCancel);
+        human_first.stop(StopReason::Shutdown);
+        human_first.cancel();
+        assert_eq!(human_first.stop_reason(), Some(StopReason::HumanCancel));
+
+        let shutdown_first = CancellationToken::new();
+        shutdown_first.cancel();
+        shutdown_first.stop(StopReason::HumanCancel);
+        assert_eq!(shutdown_first.stop_reason(), Some(StopReason::Shutdown));
     }
 
     #[test]

@@ -20,18 +20,24 @@ Rust 2024, one Cargo package, three layers.
 - `cargo run -- runs [--resource <RESOURCE_KEY>] [--playbook <NAME>]` — list
   Runs recorded by the Daemon.
 - `cargo run -- run-summary <RUN_ID>` — print one Run in detail.
+- `cargo run -- run <PLAYBOOK> --resource <RESOURCE_KEY> [--json]` — start a
+  Run of one Playbook against one ResourceKey on demand.
+- `cargo run -- cancel <RUN_ID> [--json]` — cancel an active Run.
+- `cargo run -- reload [--json]` — reload Playbooks from the Daemon's
+  Playbooks directory.
 - `cargo run -- preview [--config config.yaml] [--state-dir .ruche]
   [--show-prompt] <playbooks...>` — poll Sources once and print each
   Candidate's decision read-only, without starting Runs.
 
-`link`, `runs` and `run-summary` are CLI clients: they call the Daemon API
-through `$RUCHE_URL` and fail fast when it is down. `schema` and `validate`
-run without a Daemon. `preview` asks a reachable Daemon for its canonical
-state directory (`GET /api/state`): it reads history over the API when that
-directory matches `--state-dir`, and otherwise reads the selected directory
-offline, including committed WAL data, without mutating it. On SIGINT/SIGTERM,
-`serve` cancels an in-flight Harness Run; shell hooks and `runner: shell`
-bodies still finish or reach their shell timeout.
+`link`, `runs`, `run-summary`, `run`, `cancel` and `reload` are CLI clients:
+they call the Daemon API through `$RUCHE_URL` and fail fast when it is down.
+`schema` and `validate` run without a Daemon. `preview` asks a reachable
+Daemon for its canonical state directory (`GET /api/state`): it reads history
+over the API when that directory matches `--state-dir`, and otherwise reads
+the selected directory offline, including committed WAL data, without
+mutating it. On SIGINT/SIGTERM, `serve` cancels an in-flight Harness Run;
+shell hooks and `runner: shell` bodies still finish or reach their shell
+timeout. On Unix, SIGHUP reloads Playbooks without stopping the Daemon.
 
 The toolchain is pinned in `rust-toolchain.toml`; the flake reads it.
 With direnv + nix-direnv (already enabled), `.envrc` loads the shell on `cd`;
@@ -101,7 +107,8 @@ Agent prompts are rendered by Ruche and stay interpreter-independent.
 - Parse, don't validate: an invalid Playbook must not exist in memory.
 - A Run whose Harness is stopped by Daemon shutdown is recorded as
   `Interrupted`, not `Cancelled`: a stop is retryable, while `Cancelled` is
-  reserved for a human decision.
+  reserved for a human decision (`POST /api/runs/:id/cancel`). The stop reason
+  lives on the `CancellationToken` and the first reason wins.
 
 ## Vocabulary
 

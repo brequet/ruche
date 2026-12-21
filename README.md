@@ -127,10 +127,14 @@ in-flight Harness Run is recorded as `Interrupted`.
 | `ruche link [--from <FROM>] <RESOURCE_KEY> <RESOURCE_KEY>` | Record a Correlation between two ResourceKeys. With `--from` or `$RUCHE_RESOURCE_KEY`, only the linked key is positional. |
 | `ruche runs [--resource <RESOURCE_KEY>] [--playbook <NAME>]` | List Runs stored by the Daemon. |
 | `ruche run-summary <RUN_ID>` | Print one Run in detail, including its Harness session and usage. |
+| `ruche run <PLAYBOOK> --resource <RESOURCE_KEY> [--json]` | Start a Run of one Playbook against one ResourceKey on demand. |
+| `ruche cancel <RUN_ID> [--json]` | Cancel an active Run; it ends `Cancelled` and is not retried. |
+| `ruche reload [--json]` | Re-read and validate Playbooks from the Daemon's Playbooks directory. |
 
-`link`, `runs` and `run-summary` are CLI clients: they call the Daemon HTTP
-API through `$RUCHE_URL` (default `http://127.0.0.1:7420`) and fail fast when
-the Daemon is down.
+`link`, `runs`, `run-summary`, `run`, `cancel` and `reload` are CLI clients:
+they call the Daemon HTTP API through `$RUCHE_URL` (default
+`http://127.0.0.1:7420`) and fail fast when the Daemon is down. On Unix,
+`SIGHUP` makes the running Daemon reload its Playbooks without stopping.
 
 ## Documentation
 

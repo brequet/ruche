@@ -12,8 +12,9 @@ use thiserror::Error;
 
 use crate::adapters::api::{
     ApiErrorResponse, AuditDto, AuditsQuery, CORRELATIONS_PATH, CorrelationDto,
-    CreateCorrelationRequest, HEALTH_PATH, HealthResponse, RUCHE_URL_ENV, RUNS_PATH, RunDto,
-    STATE_PATH, StateResponse, TranscriptDto, default_ruche_url,
+    CreateCorrelationRequest, HEALTH_PATH, HealthResponse, RELOAD_PATH, RUCHE_URL_ENV, RUNS_PATH,
+    ReloadErrorResponse, ReloadFileErrorDto, ReloadResponse, RunDto, STATE_PATH, StateResponse,
+    TranscriptDto, TriggerRunRequest, default_ruche_url, playbook_run_path, run_cancel_path,
 };
 use crate::domain::{ResourceKey, RunId};
 
@@ -199,6 +200,80 @@ impl HttpClient {
         self.decode(response)
     }
 
+    /// Cancel one active Run (`POST /api/runs/:id/cancel`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HttpClientError::NotFound`] when no Run has that id, and
+    /// [`HttpClientError::Unreachable`] or [`HttpClientError::Api`] otherwise
+    /// (an already terminal Run is a 409).
+    pub fn cancel_run(&self, id: &RunId) -> Result<RunDto, HttpClientError> {
+        let response = self.send(self.client.post(self.route(&run_cancel_path(id))))?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Err(HttpClientError::NotFound { id: id.to_string() });
+        }
+        self.decode(response)
+    }
+
+    /// Manually start a Playbook against one ResourceKey
+    /// (`POST /api/playbooks/:name/run`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HttpClientError`] when the Daemon is unreachable, the
+    /// Playbook is unknown (404), the ResourceKey is invalid (400) or the
+    /// execution slot is busy (409).
+    pub fn trigger_run(
+        &self,
+        playbook: &str,
+        resource_key: &ResourceKey,
+    ) -> Result<RunDto, HttpClientError> {
+        let body = TriggerRunRequest {
+            resource_key: resource_key.to_string(),
+        };
+        let response = self.send(
+            self.client
+                .post(self.route(&playbook_run_path(playbook)))
+                .json(&body),
+        )?;
+        self.decode(response)
+    }
+
+    /// Reload Playbooks from the Daemon's directory (`POST /api/reload`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HttpClientError::ReloadRejected`] with the per-file errors
+    /// when the Daemon rejects the reload (422), and
+    /// [`HttpClientError::Unreachable`] or [`HttpClientError::Api`] otherwise.
+    pub fn reload(&self) -> Result<ReloadResponse, HttpClientError> {
+        let response = self.send(self.client.post(self.route(RELOAD_PATH)))?;
+        let status = response.status();
+        if status.is_success() {
+            return response
+                .json::<ReloadResponse>()
+                .map_err(|error| HttpClientError::Api {
+                    status: status.as_u16(),
+                    message: error.to_string(),
+                });
+        }
+        let body = response.text().unwrap_or_default();
+        if let Ok(rejection) = serde_json::from_str::<ReloadErrorResponse>(&body) {
+            return Err(HttpClientError::ReloadRejected {
+                status: status.as_u16(),
+                message: rejection.error,
+                errors: rejection.errors,
+            });
+        }
+        let message = serde_json::from_str::<ApiErrorResponse>(&body)
+            .map(|error| error.error)
+            .unwrap_or_else(|_| fallback_error_message(&body, status));
+        Err(HttpClientError::Api {
+            status: status.as_u16(),
+            message,
+        })
+    }
+
     /// List trigger audits (`GET /api/audits`), optionally filtered by
     /// Playbook name.
     ///
@@ -256,6 +331,10 @@ fn error_message(response: Response, status: StatusCode) -> String {
     if let Ok(api_error) = serde_json::from_str::<ApiErrorResponse>(&body) {
         return api_error.error;
     }
+    fallback_error_message(&body, status)
+}
+
+fn fallback_error_message(body: &str, status: StatusCode) -> String {
     let body = body.trim();
     if body.is_empty() {
         status
@@ -291,6 +370,16 @@ pub enum HttpClientError {
         status: u16,
         /// Error message from the Daemon.
         message: String,
+    },
+    /// The Daemon rejected a Playbook reload with per-file errors.
+    #[error("daemon rejected reload ({status}): {message}")]
+    ReloadRejected {
+        /// HTTP status code.
+        status: u16,
+        /// Summary error from the Daemon.
+        message: String,
+        /// Per-file validation errors.
+        errors: Vec<ReloadFileErrorDto>,
     },
 }
 
@@ -444,6 +533,58 @@ mod tests {
                 assert_eq!(message, "boom");
             }
             other => panic!("expected Api, got {other:?}"),
+        }
+        handle.join().expect("join mock Daemon");
+    }
+
+    #[test]
+    fn parses_a_manual_run_and_maps_cancel_conflicts() {
+        let (url, handle) = mock_daemon(
+            "201 Created",
+            r#"{"id":"run-1","playbook":"deploy","runner_kind":"shell","harness_session_id":null,"resource_key":"jira:SAM-1","state_fingerprint":"abcdef","state":"active","phase":"executing","started_at":1,"ended_at":null,"summary":null,"error":null,"tokens":null,"cost":null}"#,
+        );
+        let client = HttpClient::new(url).expect("build client");
+        let key = ResourceKey::jira("SAM-1").expect("valid key");
+
+        let run = client
+            .trigger_run("deploy", &key)
+            .expect("trigger response");
+        assert_eq!(run.id, "run-1");
+        assert_eq!(run.state, "active");
+        handle.join().expect("join mock Daemon");
+
+        let (url, handle) = mock_daemon("409 Conflict", r#"{"error":"already ended"}"#);
+        let client = HttpClient::new(url).expect("build client");
+        let id = RunId::new("run-1").expect("valid run id");
+        match client.cancel_run(&id) {
+            Err(HttpClientError::Api { status, message }) => {
+                assert_eq!(status, 409);
+                assert_eq!(message, "already ended");
+            }
+            other => panic!("expected Api, got {other:?}"),
+        }
+        handle.join().expect("join mock Daemon");
+    }
+
+    #[test]
+    fn maps_a_rejected_reload_to_its_per_file_errors() {
+        let body = r#"{"error":"reload rejected: 1 Playbook file(s) have errors","errors":[{"path":"/tmp/broken.md","error":"bad frontmatter"}]}"#;
+        let (url, handle) = mock_daemon("422 Unprocessable Entity", body);
+        let client = HttpClient::new(url).expect("build client");
+
+        match client.reload() {
+            Err(HttpClientError::ReloadRejected {
+                status,
+                message,
+                errors,
+            }) => {
+                assert_eq!(status, 422);
+                assert!(message.contains("reload rejected"), "{message}");
+                assert_eq!(errors.len(), 1);
+                assert_eq!(errors[0].path, "/tmp/broken.md");
+                assert_eq!(errors[0].error, "bad frontmatter");
+            }
+            other => panic!("expected ReloadRejected, got {other:?}"),
         }
         handle.join().expect("join mock Daemon");
     }
